@@ -15,6 +15,8 @@ import { useRoute } from 'vue-router';
 import { api } from '@/api/endpoints';
 import CountdownModal from '@/components/CountdownModal.vue';
 import EventModal from '@/components/EventModal.vue';
+import TimelineDragOverlay from '@/components/TimelineDragOverlay.vue';
+import { useTimelineDragSelect } from '@/composables/useTimelineDragSelect';
 import {
   addDays,
   formatChineseDateFull,
@@ -53,6 +55,30 @@ const defaultEventEnd = ref('10:00');
 
 const countdownModalOpen = ref(false);
 const editingCountdown = ref<CountdownWithDays | null>(null);
+const gridScrollRef = ref<HTMLElement | null>(null);
+
+const {
+  selection: dragSelection,
+  isDragging,
+  handleColumnPointerDown,
+  shouldIgnoreClick,
+  cancelDrag,
+} = useTimelineDragSelect({
+  startHour: START_HOUR,
+  endHour: END_HOUR,
+  hourHeight: HOUR_HEIGHT,
+  stepMinutes: 15,
+  scrollContainer: gridScrollRef,
+  onSelect: ({ date, startTime, endTime }) => {
+    openCreateEventRange(date, startTime, endTime);
+  },
+});
+
+const dragAnnouncement = computed(() =>
+  dragSelection.value
+    ? `已选择 ${dragSelection.value.startTime} 至 ${dragSelection.value.endTime}，时长 ${dragSelection.value.durationLabel}`
+    : '',
+);
 
 const todayStr = computed(() => formatLocalDate());
 const hours = computed(() =>
@@ -145,12 +171,21 @@ function jumpToday(): void {
   anchorDate.value = formatLocalDate();
 }
 
-function openCreateEvent(date: string, hour = 9): void {
+function openCreateEventRange(date: string, startTime: string, endTime: string): void {
   editingEvent.value = null;
   defaultEventDate.value = date;
-  defaultEventStart.value = `${pad2(hour)}:00`;
-  defaultEventEnd.value = `${pad2(Math.min(23, hour + 1))}:00`;
+  defaultEventStart.value = startTime;
+  defaultEventEnd.value = endTime;
   eventModalOpen.value = true;
+}
+
+function openCreateEvent(date: string, hour = 9): void {
+  openCreateEventRange(date, `${pad2(hour)}:00`, `${pad2(Math.min(23, hour + 1))}:00`);
+}
+
+function handleSlotClick(date: string, hour: number): void {
+  if (shouldIgnoreClick()) return;
+  openCreateEvent(date, hour);
 }
 
 function openEditEvent(ev: Event): void {
@@ -188,6 +223,7 @@ async function deleteCountdown(id: string): Promise<void> {
 }
 
 watch([anchorDate, viewMode], () => {
+  cancelDrag();
   void loadEvents();
 });
 
@@ -210,7 +246,7 @@ onMounted(() => {
     <div class="page-header">
       <div>
         <h1 class="page-title">日程时间线</h1>
-        <p class="page-subtitle">按日 / 周安排时间块，并管理重要节点倒计时。</p>
+        <p class="page-subtitle">按日 / 周点击或按住竖向拖选安排时间块，并管理重要节点倒计时。</p>
       </div>
       <div class="header-btns">
         <NButton secondary @click="openCreateCountdown">
@@ -261,7 +297,12 @@ onMounted(() => {
 
         <NSkeleton v-if="eventsLoading && events.length === 0" text :repeat="8" />
 
-        <div v-else class="grid-scroll">
+        <div
+          v-else
+          ref="gridScrollRef"
+          class="grid-scroll"
+          :class="{ 'is-dragging': isDragging }"
+        >
           <div class="grid-inner" :class="{ 'is-day': viewMode === 'day' }">
             <!-- Day Header Row -->
             <div class="grid-header">
@@ -312,18 +353,19 @@ onMounted(() => {
               </div>
 
               <div
-                v-for="date in visibleDates"
+                v-for="(date, colIdx) in visibleDates"
                 :key="`col-${date}`"
                 class="day-column"
                 :class="{ today: date === todayStr }"
                 :style="{ height: `${hours.length * HOUR_HEIGHT}px` }"
+                @pointerdown="handleColumnPointerDown($event, date)"
               >
                 <div
                   v-for="hour in hours"
                   :key="hour"
                   class="hour-slot"
                   :style="{ height: `${HOUR_HEIGHT}px` }"
-                  @click="openCreateEvent(date, hour)"
+                  @click="handleSlotClick(date, hour)"
                 />
 
                 <div
@@ -333,6 +375,12 @@ onMounted(() => {
                 >
                   <span class="now-dot" />
                 </div>
+
+                <TimelineDragOverlay
+                  v-if="dragSelection && dragSelection.date === date"
+                  :selection="dragSelection"
+                  :align-right="visibleDates.length > 1 && colIdx === visibleDates.length - 1"
+                />
 
                 <button
                   v-for="ev in timedEventsFor(date)"
@@ -349,6 +397,7 @@ onMounted(() => {
             </div>
           </div>
         </div>
+        <div class="sr-only" aria-live="polite">{{ dragAnnouncement }}</div>
       </section>
 
       <!-- Countdowns Sidebar -->
@@ -640,6 +689,40 @@ onMounted(() => {
 
 .hour-slot:hover {
   background: var(--bg-hover);
+}
+
+.grid-scroll.is-dragging {
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: ns-resize;
+}
+
+.grid-scroll.is-dragging .day-column {
+  touch-action: none;
+}
+
+.grid-scroll.is-dragging .hour-slot {
+  cursor: ns-resize;
+}
+
+.grid-scroll.is-dragging .hour-slot:hover {
+  background: transparent;
+}
+
+.grid-scroll.is-dragging .ev-block {
+  pointer-events: none;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .now-indicator {

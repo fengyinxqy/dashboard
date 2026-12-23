@@ -2,8 +2,10 @@
 import type { Event } from '@dashboard/shared';
 import { CalendarClock, Plus } from 'lucide-vue-next';
 import { NButton } from 'naive-ui';
-import { computed } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
+import TimelineDragOverlay from '@/components/TimelineDragOverlay.vue';
+import { useTimelineDragSelect } from '@/composables/useTimelineDragSelect';
 import { pad2, timeToMinutes } from '@/utils/date';
 
 const props = defineProps<{
@@ -19,6 +21,38 @@ const emit = defineEmits<{
 const START_HOUR = 8;
 const END_HOUR = 22;
 const HOUR_HEIGHT = 36;
+
+const timelineScrollRef = ref<HTMLElement | null>(null);
+
+const {
+  selection: dragSelection,
+  isDragging,
+  handleColumnPointerDown,
+  shouldIgnoreClick,
+  cancelDrag,
+} = useTimelineDragSelect({
+  startHour: START_HOUR,
+  endHour: END_HOUR,
+  hourHeight: HOUR_HEIGHT,
+  stepMinutes: 15,
+  scrollContainer: timelineScrollRef,
+  onSelect: ({ startTime, endTime }) => {
+    emit('create-at', startTime, endTime);
+  },
+});
+
+const dragAnnouncement = computed(() =>
+  dragSelection.value
+    ? `已选择 ${dragSelection.value.startTime} 至 ${dragSelection.value.endTime}，时长 ${dragSelection.value.durationLabel}`
+    : '',
+);
+
+watch(
+  () => props.date,
+  () => {
+    cancelDrag();
+  },
+);
 
 const hours = computed(() =>
   Array.from({ length: END_HOUR - START_HOUR + 1 }, (_, i) => START_HOUR + i),
@@ -55,6 +89,7 @@ function eventStyle(ev: Event): Record<string, string> {
 }
 
 function handleSlotClick(hour: number): void {
+  if (shouldIgnoreClick()) return;
   const start = `${pad2(hour)}:00`;
   const end = `${pad2(Math.min(23, hour + 1))}:00`;
   emit('create-at', start, end);
@@ -91,8 +126,16 @@ function handleSlotClick(hour: number): void {
       </button>
     </div>
 
-    <div class="timeline-scroll">
-      <div class="timeline-canvas" :style="{ height: `${hours.length * HOUR_HEIGHT}px` }">
+    <div
+      ref="timelineScrollRef"
+      class="timeline-scroll"
+      :class="{ 'is-dragging': isDragging }"
+    >
+      <div
+        class="timeline-canvas"
+        :style="{ height: `${hours.length * HOUR_HEIGHT}px` }"
+        @pointerdown="handleColumnPointerDown($event, props.date)"
+      >
         <div
           v-for="hour in hours"
           :key="hour"
@@ -112,6 +155,13 @@ function handleSlotClick(hour: number): void {
           <span class="now-dot" />
         </div>
 
+        <TimelineDragOverlay
+          v-if="dragSelection"
+          :selection="dragSelection"
+          layout="inline"
+          style="--drag-inset-left: 50px; --drag-inset-right: 2px"
+        />
+
         <button
           v-for="ev in timedEvents"
           :key="ev.id"
@@ -127,8 +177,9 @@ function handleSlotClick(hour: number): void {
     </div>
 
     <div v-if="events.length === 0" class="empty-hint">
-      点击任意整点空白处快速安排今日时间块
+      点击或按住竖向拖动空白处，快速安排今日时间块
     </div>
+    <div class="sr-only" aria-live="polite">{{ dragAnnouncement }}</div>
   </section>
 </template>
 
@@ -200,6 +251,40 @@ function handleSlotClick(hour: number): void {
 
 .hour-row:hover .hour-line {
   background: var(--bg-hover);
+}
+
+.timeline-scroll.is-dragging {
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: ns-resize;
+}
+
+.timeline-scroll.is-dragging .timeline-canvas {
+  touch-action: none;
+}
+
+.timeline-scroll.is-dragging .hour-row {
+  cursor: ns-resize;
+}
+
+.timeline-scroll.is-dragging .hour-row:hover .hour-line {
+  background: transparent;
+}
+
+.timeline-scroll.is-dragging .event-block {
+  pointer-events: none;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .hour-label {

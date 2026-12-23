@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { buildApp } from './app';
 import { checkpointAndClose, openDb } from './db';
 import { ensureDailyBackup } from './db/backup';
+import { MulticaCliDispatcher, resolveMulticaCliConfig } from './services/multica-dispatcher';
 
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
 const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(repoRoot, 'data');
@@ -18,6 +19,7 @@ const app = buildApp({
   dataDir,
   staticDir,
   logger: { level: process.env.LOG_LEVEL ?? 'info' },
+  dispatcher: new MulticaCliDispatcher(resolveMulticaCliConfig({ searchDir: repoRoot, workDir: dataDir })),
 });
 
 if (snapshot) app.log.info({ snapshot }, 'created daily snapshot');

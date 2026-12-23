@@ -7,6 +7,7 @@ import {
   FileText,
   LayoutDashboard,
   Menu,
+  MessageSquarePlus,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
@@ -20,6 +21,7 @@ import { RouterLink, useRoute, useRouter } from 'vue-router';
 import CommandPalette from '@/components/CommandPalette.vue';
 import DataBackupModal from '@/components/DataBackupModal.vue';
 import EventModal from '@/components/EventModal.vue';
+import FeatureRequestDrawer from '@/components/FeatureRequestDrawer.vue';
 import TaskModal from '@/components/TaskModal.vue';
 import { useDashboardStore } from '@/stores/dashboard';
 import { useFocusTimerStore } from '@/stores/focusTimer';
@@ -35,6 +37,7 @@ const collapsed = ref(false);
 const mobileNavOpen = ref(false);
 const paletteOpen = ref(false);
 const backupOpen = ref(false);
+const featureRequestOpen = ref(false);
 const quickTaskOpen = ref(false);
 const quickEventOpen = ref(false);
 
@@ -140,6 +143,20 @@ onUnmounted(() => {
         <div class="utility-row">
           <NTooltip trigger="hover" placement="right">
             <template #trigger>
+              <button
+                type="button"
+                class="utility-btn utility-btn-accent"
+                @click="featureRequestOpen = true"
+              >
+                <MessageSquarePlus :size="15" />
+                <span v-if="!collapsed">提需求</span>
+              </button>
+            </template>
+            提交想法或问题，自动创建工单并领取处理
+          </NTooltip>
+
+          <NTooltip trigger="hover" placement="right">
+            <template #trigger>
               <button type="button" class="utility-btn" @click="themeStore.toggle()">
                 <Sun v-if="themeStore.isDark" :size="15" />
                 <Moon v-else :size="15" />
@@ -171,6 +188,15 @@ onUnmounted(() => {
         <span class="mobile-title">Daily Cockpit</span>
       </div>
       <div class="mobile-right">
+        <NButton
+          quaternary
+          size="small"
+          aria-label="提需求"
+          title="提需求"
+          @click="featureRequestOpen = true"
+        >
+          <template #icon><MessageSquarePlus :size="16" /></template>
+        </NButton>
         <NButton quaternary size="small" @click="paletteOpen = true">
           <template #icon><Search :size="16" /></template>
         </NButton>
@@ -200,6 +226,17 @@ onUnmounted(() => {
           <div class="mobile-divider" />
           <button
             type="button"
+            class="utility-btn utility-btn-accent"
+            @click="
+              mobileNavOpen = false;
+              featureRequestOpen = true;
+            "
+          >
+            <MessageSquarePlus :size="15" />
+            <span>提需求</span>
+          </button>
+          <button
+            type="button"
             class="utility-btn"
             @click="
               mobileNavOpen = false;
@@ -222,7 +259,9 @@ onUnmounted(() => {
       @quick-new-task="quickTaskOpen = true"
       @quick-new-note="handleQuickNote"
       @quick-new-event="quickEventOpen = true"
+      @quick-feature-request="featureRequestOpen = true"
     />
+    <FeatureRequestDrawer v-model:show="featureRequestOpen" />
     <DataBackupModal v-model:show="backupOpen" />
     <TaskModal v-model:show="quickTaskOpen" @saved="handleQuickSaved" />
     <EventModal v-model:show="quickEventOpen" @saved="handleQuickSaved" />
@@ -449,6 +488,16 @@ onUnmounted(() => {
 .utility-btn:hover {
   background: var(--bg-hover);
   color: var(--text-primary);
+}
+
+.utility-btn-accent {
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.utility-btn-accent:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .main-stage {

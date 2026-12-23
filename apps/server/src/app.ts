@@ -1,0 +1,63 @@
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import fastifyStatic from '@fastify/static';
+import Fastify, { type FastifyInstance } from 'fastify';
+import { ZodError } from 'zod';
+import type { AppContext } from './context';
+import { AppError } from './errors';
+import { registerRoutes } from './routes';
+
+export interface BuildAppOptions extends AppContext {
+  staticDir?: string;
+  logger?: boolean | Record<string, unknown>;
+}
+
+export function buildApp(options: BuildAppOptions): FastifyInstance {
+  const app = Fastify({
+    logger: options.logger ?? false,
+    bodyLimit: 10 * 1024 * 1024,
+  });
+
+  const staticDir = options.staticDir;
+  const serveStatic = Boolean(staticDir && existsSync(path.join(staticDir, 'index.html')));
+  if (serveStatic && staticDir) {
+    app.register(fastifyStatic, { root: staticDir });
+  }
+
+  app.setErrorHandler((error, request, reply) => {
+    if (error instanceof AppError) {
+      return reply.status(error.statusCode).send({
+        error: {
+          code: error.code,
+          message: error.message,
+          ...(error.details !== undefined ? { details: error.details } : {}),
+        },
+      });
+    }
+    if (error instanceof ZodError) {
+      return reply.status(400).send({
+        error: { code: 'VALIDATION_ERROR', message: '请求参数校验失败', details: error.issues },
+      });
+    }
+    const clientError = error as { statusCode?: number; message?: string };
+    if (typeof clientError.statusCode === 'number' && clientError.statusCode >= 400 && clientError.statusCode < 500) {
+      return reply.status(clientError.statusCode).send({
+        error: { code: 'BAD_REQUEST', message: clientError.message ?? '请求错误' },
+      });
+    }
+    request.log.error({ err: error }, 'unhandled error');
+    return reply.status(500).send({
+      error: { code: 'INTERNAL_ERROR', message: '服务器内部错误' },
+    });
+  });
+
+  app.setNotFoundHandler((request, reply) => {
+    if (serveStatic && request.method === 'GET' && !request.url.startsWith('/api/')) {
+      return reply.sendFile('index.html');
+    }
+    return reply.status(404).send({ error: { code: 'NOT_FOUND', message: '接口不存在' } });
+  });
+
+  registerRoutes(app, { db: options.db, dataDir: options.dataDir });
+  return app;
+}

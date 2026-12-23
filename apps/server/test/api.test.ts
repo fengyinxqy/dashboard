@@ -1,0 +1,445 @@
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { FastifyInstance } from 'fastify';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { buildApp } from '../src/app';
+import { openDb, type Db } from '../src/db';
+import { addDays, todayLocal } from '../src/dates';
+
+interface TestContext {
+  app: FastifyInstance;
+  db: Db;
+  dataDir: string;
+}
+
+let ctx: TestContext;
+
+beforeEach(() => {
+  const dataDir = mkdtempSync(path.join(os.tmpdir(), 'dashboard-test-'));
+  const db = openDb(path.join(dataDir, 'dashboard.db'));
+  const app = buildApp({ db, dataDir });
+  ctx = { app, db, dataDir };
+});
+
+afterEach(async () => {
+  await ctx.app.close();
+  ctx.db.close();
+  rmSync(ctx.dataDir, { recursive: true, force: true });
+});
+
+async function call(method: string, url: string, payload?: unknown) {
+  const res = await ctx.app.inject({ method: method as 'GET', url, payload: payload as Record<string, unknown> | undefined });
+  const body = res.body ? JSON.parse(res.body) : undefined;
+  return { status: res.statusCode, body, headers: res.headers };
+}
+
+describe('基础响应与错误格式', () => {
+  it('返回健康检查、统一错误信封与 404', async () => {
+    const health = await call('GET', '/api/health');
+    expect(health.status).toBe(200);
+    expect(health.body).toEqual({ data: { status: 'ok' } });
+
+    const notFound = await call('GET', '/api/tasks/nope');
+    expect(notFound.status).toBe(404);
+    expect(notFound.body.error.code).toBe('NOT_FOUND');
+
+    const invalid = await call('POST', '/api/tasks', { title: '' });
+    expect(invalid.status).toBe(400);
+    expect(invalid.body.error.code).toBe('VALIDATION_ERROR');
+    expect(Array.isArray(invalid.body.error.details)).toBe(true);
+  });
+});
+
+describe('任务', () => {
+  it('创建、更新状态联动 completed_at、查询与删除', async () => {
+    const created = await call('POST', '/api/tasks', { title: '写周报', priority: 'high', is_today_focus: true });
+    expect(created.status).toBe(201);
+    expect(created.body.data).toMatchObject({
+      title: '写周报',
+      status: 'todo',
+      priority: 'high',
+      is_today_focus: true,
+      completed_at: null,
+      description: '',
+    });
+    const id = created.body.data.id as string;
+
+    const done = await call('PATCH', `/api/tasks/${id}`, { status: 'done' });
+    expect(done.status).toBe(200);
+    expect(done.body.data.status).toBe('done');
+    expect(done.body.data.completed_at).toBeTruthy();
+
+    const reopened = await call('PATCH', `/api/tasks/${id}`, { status: 'todo' });
+    expect(reopened.body.data.completed_at).toBeNull();
+
+    const list = await call('GET', '/api/tasks?scope=todo&priority=high');
+    expect(list.body.meta.total).toBe(1);
+    expect(list.body.data[0].id).toBe(id);
+
+    const del = await call('DELETE', `/api/tasks/${id}`);
+    expect(del.status).toBe(204);
+    const missing = await call('DELETE', `/api/tasks/${id}`);
+    expect(missing.status).toBe(404);
+  });
+
+  it('scope=today 返回今日待办（到期/逾期/今日聚焦）', async () => {
+    const today = todayLocal();
+    await call('POST', '/api/tasks', { title: '今天到期', due_date: today });
+    await call('POST', '/api/tasks', { title: '已逾期', due_date: addDays(today, -1) });
+    await call('POST', '/api/tasks', { title: '今日聚焦', is_today_focus: true });
+    await call('POST', '/api/tasks', { title: '未来任务', due_date: addDays(today, 2) });
+
+    const res = await call('GET', `/api/tasks?scope=today&date=${today}`);
+    const titles = res.body.data.map((t: { title: string }) => t.title).sort();
+    expect(titles).toEqual(['今天到期', '今日聚焦', '已逾期']);
+  });
+
+  it('拒绝未知字段与非法日期', async () => {
+    const extra = await call('POST', '/api/tasks', { title: 'x', unknown: 1 });
+    expect(extra.status).toBe(400);
+    const badDate = await call('POST', '/api/tasks', { title: 'x', due_date: '2026-02-30' });
+    expect(badDate.status).toBe(400);
+  });
+});
+
+describe('闪念与便签', () => {
+  it('标签过滤、PATCH 替换标签', async () => {
+    const n1 = await call('POST', '/api/notes', { title: '想法', content: '记录一下', tags: ['灵感', '工作'] });
+    expect(n1.status).toBe(201);
+    expect(n1.body.data.tags).toHaveLength(2);
+    expect(n1.body.data.tags).toEqual(expect.arrayContaining(['灵感', '工作']));
+    const id = n1.body.data.id as string;
+
+    await call('POST', '/api/notes', { content: '另一条', tags: ['生活'] });
+
+    const tagged = await call('GET', '/api/notes?tag=%E7%81%B5%E6%84%9F');
+    expect(tagged.body.data).toHaveLength(1);
+    expect(tagged.body.data[0].id).toBe(id);
+
+    const patched = await call('PATCH', `/api/notes/${id}`, { tags: ['工作'], pinned: true });
+    expect(patched.body.data.tags).toEqual(['工作']);
+    expect(patched.body.data.pinned).toBe(true);
+
+    const q = await call('GET', '/api/notes?q=%E8%AE%B0%E5%BD%95');
+    expect(q.body.data).toHaveLength(1);
+  });
+
+  it('一键转为任务并保留关联', async () => {
+    const n = await call('POST', '/api/notes', { content: '# 拆解需求\n补充细节' });
+    const id = n.body.data.id as string;
+    const converted = await call('POST', `/api/notes/${id}/convert-to-task`, { priority: 'high', archive_note: true });
+    expect(converted.status).toBe(201);
+    expect(converted.body.data.task).toMatchObject({
+      title: '拆解需求',
+      description: '# 拆解需求\n补充细节',
+      priority: 'high',
+      source_note_id: id,
+      status: 'todo',
+    });
+    expect(converted.body.data.note.archived).toBe(true);
+
+    const converted2 = await call('POST', `/api/notes/${id}/convert-to-task`, { title: '自定义标题' });
+    expect(converted2.body.data.task.title).toBe('自定义标题');
+  });
+});
+
+describe('习惯与打卡', () => {
+  it('幂等打卡、streak 计算与取消打卡', async () => {
+    const habit = await call('POST', '/api/habits', { name: '喝八杯水' });
+    expect(habit.status).toBe(201);
+    const id = habit.body.data.id as string;
+    const today = todayLocal();
+    const yesterday = addDays(today, -1);
+    const dayBefore = addDays(today, -2);
+
+    const first = await call('PUT', `/api/habits/${id}/checkins/${today}`);
+    expect(first.body.data).toEqual({ habit_id: id, date: today, checked: true, streak: 1 });
+    const again = await call('PUT', `/api/habits/${id}/checkins/${today}`);
+    expect(again.body.data.checked).toBe(true);
+
+    await call('PUT', `/api/habits/${id}/checkins/${yesterday}`);
+    await call('PUT', `/api/habits/${id}/checkins/${dayBefore}`);
+
+    const list = await call('GET', `/api/habits?from=${dayBefore}&to=${today}`);
+    expect(list.body.data[0]).toMatchObject({ id, streak: 3, checked_today: true });
+    expect(list.body.data[0].checkins).toEqual([dayBefore, yesterday, today]);
+
+    const uncheck = await call('DELETE', `/api/habits/${id}/checkins/${today}`);
+    expect(uncheck.body.data).toEqual({ habit_id: id, date: today, checked: false, streak: 2 });
+    const uncheckAgain = await call('DELETE', `/api/habits/${id}/checkins/${today}`);
+    expect(uncheckAgain.status).toBe(200);
+  });
+
+  it('拒绝未来日期打卡与非法区间', async () => {
+    const habit = await call('POST', '/api/habits', { name: '早睡' });
+    const id = habit.body.data.id as string;
+    const future = await call('PUT', `/api/habits/${id}/checkins/${addDays(todayLocal(), 1)}`);
+    expect(future.status).toBe(400);
+    expect(future.body.error.code).toBe('BAD_REQUEST');
+
+    const today = todayLocal();
+    const badRange = await call('GET', `/api/habits?from=${today}&to=${addDays(today, -1)}`);
+    expect(badRange.status).toBe(400);
+  });
+});
+
+describe('专注计时', () => {
+  it('创建会话、校验关联任务并可按范围查询', async () => {
+    const task = await call('POST', '/api/tasks', { title: '专注目标' });
+    const taskId = task.body.data.id as string;
+
+    const invalid = await call('POST', '/api/focus-sessions', {
+      task_id: 'missing',
+      planned_minutes: 25,
+      started_at: new Date().toISOString(),
+    });
+    expect(invalid.status).toBe(400);
+
+    const started = new Date(Date.now() - 25 * 60 * 1000).toISOString();
+    const session = await call('POST', '/api/focus-sessions', {
+      task_id: taskId,
+      planned_minutes: 25,
+      actual_minutes: 25,
+      started_at: started,
+    });
+    expect(session.status).toBe(201);
+    expect(session.body.data).toMatchObject({ mode: 'focus', status: 'completed', task_id: taskId });
+    expect(session.body.data.ended_at).toBeTruthy();
+
+    const list = await call('GET', `/api/focus-sessions?from=${todayLocal()}&to=${todayLocal()}&task_id=${taskId}`);
+    expect(list.body.meta.total).toBe(1);
+    expect(list.body.data[0].id).toBe(session.body.data.id);
+  });
+});
+
+describe('日程与倒计时', () => {
+  it('日程全天/时段校验与范围查询', async () => {
+    const missingTime = await call('POST', '/api/events', { title: '会议', date: '2026-12-24' });
+    expect(missingTime.status).toBe(400);
+
+    const badRange = await call('POST', '/api/events', {
+      title: '会议',
+      date: '2026-12-24',
+      start_time: '10:00',
+      end_time: '09:00',
+    });
+    expect(badRange.status).toBe(400);
+
+    const ok = await call('POST', '/api/events', {
+      title: '评审',
+      date: '2026-12-24',
+      start_time: '10:00',
+      end_time: '11:30',
+      color: '#2563EB',
+    });
+    expect(ok.status).toBe(201);
+    expect(ok.body.data.all_day).toBe(false);
+
+    const allDay = await call('POST', '/api/events', { title: '假期', date: '2026-12-25', all_day: true, start_time: '09:00' });
+    expect(allDay.status).toBe(201);
+    expect(allDay.body.data.start_time).toBeNull();
+
+    const ranged = await call('GET', '/api/events?from=2026-12-24&to=2026-12-24');
+    expect(ranged.body.data).toHaveLength(1);
+
+    // 全天日程下传入的时段被忽略
+    const patched = await call('PATCH', `/api/events/${allDay.body.data.id}`, { start_time: '08:00', end_time: '09:00' });
+    expect(patched.status).toBe(200);
+    expect(patched.body.data.start_time).toBeNull();
+    expect(patched.body.data.end_time).toBeNull();
+  });
+
+  it('倒计时返回 days_remaining 并按置顶排序', async () => {
+    const today = todayLocal();
+    const future = addDays(today, 10);
+    const c1 = await call('POST', '/api/countdowns', { title: '项目上线', target_date: future, pinned: true });
+    expect(c1.status).toBe(201);
+    expect(c1.body.data.days_remaining).toBe(10);
+
+    await call('POST', '/api/countdowns', { title: '普通', target_date: addDays(today, 1) });
+    const list = await call('GET', '/api/countdowns');
+    expect(list.body.data[0].title).toBe('项目上线');
+    expect(list.body.data[1].days_remaining).toBe(1);
+
+    const pinnedOnly = await call('GET', '/api/countdowns?pinned=true');
+    expect(pinnedOnly.body.data).toHaveLength(1);
+  });
+});
+
+describe('高频导航', () => {
+  it('分组、链接、删除分组保留未分组链接、批量排序', async () => {
+    const g1 = await call('POST', '/api/link-groups', { name: '开发' });
+    const g2 = await call('POST', '/api/link-groups', { name: '设计' });
+    const groupId = g1.body.data.id as string;
+
+    const link1 = await call('POST', '/api/links', { group_id: groupId, title: 'GitHub', url: 'https://github.com' });
+    await call('POST', '/api/links', { group_id: g1.body.data.id, title: 'MDN', url: 'https://developer.mozilla.org' });
+    await call('POST', '/api/links', { title: '未分组', url: 'https://example.com' });
+    expect(link1.status).toBe(201);
+
+    const badUrl = await call('POST', '/api/links', { title: 'bad', url: 'javascript:alert(1)' });
+    expect(badUrl.status).toBe(400);
+
+    const withLinks = await call('GET', '/api/link-groups?with_links=true');
+    const dev = withLinks.body.data.find((g: { id: string }) => g.id === groupId);
+    expect(dev.links).toHaveLength(2);
+
+    const ungrouped = await call('GET', '/api/links?group_id=');
+    expect(ungrouped.body.data).toHaveLength(1);
+    expect(ungrouped.body.data[0].title).toBe('未分组');
+
+    const reorderGroups = await call('PUT', '/api/link-groups/reorder', { ids: [g2.body.data.id, groupId] });
+    expect(reorderGroups.body.data[0].id).toBe(g2.body.data.id);
+
+    const reorderLinks = await call('PUT', '/api/links/reorder', {
+      items: [
+        { id: link1.body.data.id, group_id: g2.body.data.id, sort_order: 0 },
+      ],
+    });
+    expect(reorderLinks.status).toBe(200);
+    expect(reorderLinks.body.data[0].group_id).toBe(g2.body.data.id);
+
+    const del = await call('DELETE', `/api/link-groups/${g2.body.data.id}`);
+    expect(del.status).toBe(204);
+    const linksAfter = await call('GET', '/api/links?group_id=');
+    expect(linksAfter.body.data.map((l: { title: string }) => l.title).sort()).toEqual(['GitHub', '未分组']);
+  });
+});
+
+describe('今日聚合与搜索', () => {
+  it('dashboard/today 一次返回首屏聚合数据', async () => {
+    const today = todayLocal();
+    const focusTask = await call('POST', '/api/tasks', { title: '核心任务', is_today_focus: true, due_date: today });
+    await call('POST', '/api/tasks', { title: '今日到期', due_date: today });
+    const doneTask = await call('POST', '/api/tasks', { title: '已完成', status: 'done' });
+
+    const habit = await call('POST', '/api/habits', { name: '阅读' });
+    await call('PUT', `/api/habits/${habit.body.data.id}/checkins/${today}`);
+
+    await call('POST', '/api/events', { title: '站会', date: today, start_time: '09:30', end_time: '10:00' });
+    await call('POST', '/api/countdowns', { title: '发布日', target_date: addDays(today, 5), pinned: true });
+    await call('POST', '/api/notes', { title: '闪念', content: '一个想法' });
+    const group = await call('POST', '/api/link-groups', { name: '常用' });
+    await call('POST', '/api/links', { group_id: group.body.data.id, title: '首页', url: 'https://example.com' });
+    await call('POST', '/api/links', { title: '未分组', url: 'https://example.org' });
+
+    const started = new Date(Date.now() - 25 * 60 * 1000).toISOString();
+    await call('POST', '/api/focus-sessions', { planned_minutes: 25, actual_minutes: 25, started_at: started });
+
+    const res = await call('GET', '/api/dashboard/today');
+    const data = res.body.data;
+    expect(data.date).toBe(today);
+    expect(data.focus_tasks.map((t: { id: string }) => t.id)).toContain(focusTask.body.data.id);
+    expect(data.today_tasks.length).toBeGreaterThanOrEqual(2);
+    expect(data.today_completed.map((t: { id: string }) => t.id)).toContain(doneTask.body.data.id);
+    expect(data.habits[0]).toMatchObject({ checked_today: true, streak: 1 });
+    expect(data.events).toHaveLength(1);
+    expect(data.countdowns[0].days_remaining).toBe(5);
+    expect(data.recent_notes).toHaveLength(1);
+    expect(data.link_groups).toHaveLength(1);
+    expect(data.link_groups[0].links).toHaveLength(1);
+    expect(data.ungrouped_links).toHaveLength(1);
+    expect(data.focus_summary).toEqual({ completed_sessions: 1, focus_minutes: 25 });
+  });
+
+  it('search 跨模块分组返回，空关键字返回空集合', async () => {
+    await call('POST', '/api/tasks', { title: 'review PR' });
+    await call('POST', '/api/notes', { title: 'review 记录', content: '内容' });
+    await call('POST', '/api/links', { title: 'Review 工具', url: 'https://review.example.com' });
+
+    const empty = await call('GET', '/api/search?q=');
+    expect(empty.body.data).toEqual({ tasks: [], notes: [], events: [], links: [], habits: [] });
+
+    const res = await call('GET', '/api/search?q=review&limit=5');
+    expect(res.body.data.tasks).toHaveLength(1);
+    expect(res.body.data.notes).toHaveLength(1);
+    expect(res.body.data.links).toHaveLength(1);
+    expect(res.body.data.events).toHaveLength(0);
+  });
+});
+
+describe('导出与导入', () => {
+  async function seed() {
+    const task = await call('POST', '/api/tasks', { title: '导出任务', is_today_focus: true });
+    const habit = await call('POST', '/api/habits', { name: '导出习惯' });
+    await call('PUT', `/api/habits/${habit.body.data.id}/checkins/${todayLocal()}`);
+    const note = await call('POST', '/api/notes', { title: '导出便签', content: '内容', tags: ['导出'] });
+    const group = await call('POST', '/api/link-groups', { name: '导出分组' });
+    const link = await call('POST', '/api/links', { group_id: group.body.data.id, title: '导出链接', url: 'https://example.com' });
+    await call('POST', '/api/events', { title: '导出日程', date: '2026-12-24', start_time: '09:00', end_time: '10:00' });
+    const countdown = await call('POST', '/api/countdowns', { title: '导出倒计时', target_date: '2027-01-01', pinned: true });
+    return {
+      task: task.body.data,
+      habit: habit.body.data,
+      note: note.body.data,
+      group: group.body.data,
+      link: link.body.data,
+      countdown: countdown.body.data,
+    };
+  }
+
+  it('导出后可 replace 导入恢复，并在导入前生成快照', async () => {
+    const seeded = await seed();
+    const exported = await call('GET', '/api/export');
+    expect(exported.status).toBe(200);
+    expect(exported.body.version).toBe(1);
+    expect(exported.body.data.tasks).toHaveLength(1);
+    expect(exported.body.data.notes[0].tags).toEqual(['导出']);
+
+    await call('DELETE', `/api/tasks/${seeded.task.id}`);
+    await call('DELETE', `/api/notes/${seeded.note.id}`);
+    expect((await call('GET', '/api/tasks')).body.meta.total).toBe(0);
+
+    const imported = await call('POST', '/api/import?mode=replace', exported.body);
+    expect(imported.status).toBe(200);
+    expect(imported.body.data).toMatchObject({ mode: 'replace', counts: { tasks: 1, notes: 1, links: 1 } });
+
+    const tasks = await call('GET', '/api/tasks');
+    expect(tasks.body.data[0].id).toBe(seeded.task.id);
+    const notes = await call('GET', '/api/notes');
+    expect(notes.body.data[0].tags).toEqual(['导出']);
+
+    const backupDir = path.join(ctx.dataDir, 'backups');
+    expect(existsSync(backupDir)).toBe(true);
+    expect(readdirSync(backupDir).some((file) => file.startsWith('dashboard-pre-import-'))).toBe(true);
+  });
+
+  it('merge 导入按 id 更新且不删除其他数据', async () => {
+    const seeded = await seed();
+    const exported = await call('GET', '/api/export');
+    const other = await call('POST', '/api/tasks', { title: '保留任务' });
+
+    exported.body.data.tasks[0].title = '更新后的标题';
+    const imported = await call('POST', '/api/import?mode=merge', exported.body);
+    expect(imported.status).toBe(200);
+
+    const tasks = await call('GET', '/api/tasks');
+    const titles = tasks.body.data.map((t: { title: string }) => t.title).sort();
+    expect(titles).toEqual(['保留任务', '更新后的标题']);
+    expect(tasks.body.meta.total).toBe(2);
+    expect(tasks.body.data.find((t: { id: string }) => t.id === other.body.data.id)).toBeTruthy();
+    expect(tasks.body.data.find((t: { id: string }) => t.id === seeded.task.id).title).toBe('更新后的标题');
+  });
+
+  it('非法导入返回 400 且不产生部分写入', async () => {
+    await call('POST', '/api/tasks', { title: '原有任务' });
+    const before = await call('GET', '/api/export');
+
+    const invalidVersion = await call('POST', '/api/import?mode=replace', { ...before.body, version: 2 });
+    expect(invalidVersion.status).toBe(400);
+
+    const broken = structuredClone(before.body);
+    broken.data.tasks.push({
+      ...before.body.data.tasks[0],
+      id: 'new-task',
+      source_note_id: 'missing-note',
+    });
+    const failed = await call('POST', '/api/import?mode=replace', broken);
+    expect(failed.status).toBe(400);
+    expect(failed.body.error.code).toBe('BAD_REQUEST');
+
+    const after = await call('GET', '/api/export');
+    expect(after.body.data.tasks.map((t: { id: string }) => t.id)).toEqual(before.body.data.tasks.map((t: { id: string }) => t.id));
+  });
+});

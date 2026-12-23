@@ -1,0 +1,25 @@
+{
+  "name": "dashboard",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -k -n server,web \"npm:dev:server\" \"npm:dev:web\"",
+    "dev:server": "npm run dev -w @dashboard/server",
+    "dev:web": "npm run dev -w @dashboard/web --if-present",
+    "build": "npm run build --workspaces --if-present",
+    "start": "npm run build && npm run start -w @dashboard/server",
+    "test": "npm run test -w @dashboard/server",
+    "typecheck": "npm run typecheck -w @dashboard/server"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

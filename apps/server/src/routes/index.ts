@@ -1,0 +1,25 @@
+import type { FastifyInstance } from 'fastify';
+import type { AppContext } from '../context';
+import { registerCountdownRoutes } from './countdowns';
+import { registerDashboardRoutes } from './dashboard';
+import { registerEventRoutes } from './events';
+import { registerFocusRoutes } from './focus';
+import { registerHabitRoutes } from './habits';
+import { registerLinkRoutes } from './links';
+import { registerNoteRoutes } from './notes';
+import { registerSearchRoutes } from './search';
+import { registerSystemRoutes } from './system';
+import { registerTaskRoutes } from './tasks';
+
+export function registerRoutes(app: FastifyInstance, ctx: AppContext): void {
+  registerSystemRoutes(app, ctx);
+  registerDashboardRoutes(app, ctx);
+  registerTaskRoutes(app, ctx);
+  registerHabitRoutes(app, ctx);
+  registerFocusRoutes(app, ctx);
+  registerNoteRoutes(app, ctx);
+  registerEventRoutes(app, ctx);
+  registerCountdownRoutes(app, ctx);
+  registerLinkRoutes(app, ctx);
+  registerSearchRoutes(app, ctx);
+}

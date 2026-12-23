@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app';
 import { openDb, type Db } from '../src/db';
 import { addDays, todayLocal } from '../src/dates';
+import type { IssueDispatchInput, IssueDispatcher } from '../src/services/multica-dispatcher';
 
 interface TestContext {
   app: FastifyInstance;
@@ -14,11 +15,22 @@ interface TestContext {
 }
 
 let ctx: TestContext;
+let activeDispatcher: IssueDispatcher | null = null;
 
 beforeEach(() => {
   const dataDir = mkdtempSync(path.join(os.tmpdir(), 'dashboard-test-'));
   const db = openDb(path.join(dataDir, 'dashboard.db'));
-  const app = buildApp({ db, dataDir });
+  activeDispatcher = null;
+  const app = buildApp({
+    db,
+    dataDir,
+    dispatcher: {
+      dispatch(input) {
+        if (!activeDispatcher) throw new Error('测试未设置 dispatcher');
+        return activeDispatcher.dispatch(input);
+      },
+    },
+  });
   ctx = { app, db, dataDir };
 });
 
@@ -441,5 +453,106 @@ describe('导出与导入', () => {
 
     const after = await call('GET', '/api/export');
     expect(after.body.data.tasks.map((t: { id: string }) => t.id)).toEqual(before.body.data.tasks.map((t: { id: string }) => t.id));
+  });
+});
+
+describe('提需求与自动领取', () => {
+  it('提交需求后创建 issue 并标记 claimed，可按状态查询', async () => {
+    const seen: IssueDispatchInput[] = [];
+    activeDispatcher = {
+      async dispatch(input) {
+        seen.push(input);
+        return { issueId: 'issue-uuid-1', issueIdentifier: 'ARIE-99' };
+      },
+    };
+
+    const created = await call('POST', '/api/feature-requests', {
+      title: '加一个日历导出',
+      description: '支持导出 ics',
+    });
+    expect(created.status).toBe(201);
+    expect(created.body.data).toMatchObject({
+      title: '加一个日历导出',
+      description: '支持导出 ics',
+      status: 'claimed',
+      issue_id: 'issue-uuid-1',
+      issue_identifier: 'ARIE-99',
+      error: null,
+      attempts: 1,
+    });
+    expect(created.body.data.claimed_at).toBeTruthy();
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ requestId: created.body.data.id, title: '加一个日历导出', description: '支持导出 ics' });
+
+    const fetched = await call('GET', `/api/feature-requests/${created.body.data.id}`);
+    expect(fetched.status).toBe(200);
+    expect(fetched.body.data.status).toBe('claimed');
+
+    const list = await call('GET', '/api/feature-requests?status=claimed');
+    expect(list.status).toBe(200);
+    expect(list.body.meta.total).toBe(1);
+    expect(list.body.data[0].id).toBe(created.body.data.id);
+
+    const none = await call('GET', '/api/feature-requests?status=failed');
+    expect(none.body.meta.total).toBe(0);
+  });
+
+  it('自动领取失败时保留记录并支持重试', async () => {
+    activeDispatcher = {
+      async dispatch() {
+        throw new Error('CLI 不可用');
+      },
+    };
+    const created = await call('POST', '/api/feature-requests', { title: '导出功能' });
+    expect(created.status).toBe(201);
+    expect(created.body.data).toMatchObject({
+      status: 'failed',
+      error: 'CLI 不可用',
+      issue_id: null,
+      issue_identifier: null,
+      attempts: 1,
+    });
+    const id = created.body.data.id as string;
+
+    activeDispatcher = {
+      async dispatch() {
+        return { issueId: 'issue-uuid-2', issueIdentifier: 'ARIE-100' };
+      },
+    };
+    const retried = await call('POST', `/api/feature-requests/${id}/retry`);
+    expect(retried.status).toBe(200);
+    expect(retried.body.data).toMatchObject({
+      status: 'claimed',
+      issue_identifier: 'ARIE-100',
+      error: null,
+      attempts: 2,
+    });
+
+    const again = await call('POST', `/api/feature-requests/${id}/retry`);
+    expect(again.status).toBe(409);
+    expect(again.body.error.code).toBe('CONFLICT');
+  });
+
+  it('校验入参、404 与删除', async () => {
+    const empty = await call('POST', '/api/feature-requests', { title: '  ' });
+    expect(empty.status).toBe(400);
+    expect(empty.body.error.code).toBe('VALIDATION_ERROR');
+
+    const extra = await call('POST', '/api/feature-requests', { title: 'x', unknown: 1 });
+    expect(extra.status).toBe(400);
+
+    const missing = await call('GET', '/api/feature-requests/nope');
+    expect(missing.status).toBe(404);
+
+    activeDispatcher = {
+      async dispatch() {
+        return { issueId: 'issue-uuid-3', issueIdentifier: 'ARIE-101' };
+      },
+    };
+    const created = await call('POST', '/api/feature-requests', { title: '待删除' });
+    const id = created.body.data.id as string;
+    const del = await call('DELETE', `/api/feature-requests/${id}`);
+    expect(del.status).toBe(204);
+    expect((await call('DELETE', `/api/feature-requests/${id}`)).status).toBe(404);
   });
 });

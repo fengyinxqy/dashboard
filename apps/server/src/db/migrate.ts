@@ -8,7 +8,10 @@ interface Migration {
   file: string;
 }
 
-const MIGRATIONS: Migration[] = [{ version: 1, file: '001_init.sql' }];
+const MIGRATIONS: Migration[] = [
+  { version: 1, file: '001_init.sql' },
+  { version: 2, file: '002_feature_requests.sql' },
+];
 
 export function runMigrations(db: Db): void {
   const row = db.prepare('PRAGMA user_version').get() as { user_version: number } | undefined;

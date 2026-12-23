@@ -46,6 +46,7 @@ const offsetSchema = z.coerce.number().int().min(0).default(0);
 
 export const taskStatusSchema = z.enum(['todo', 'done']);
 export const taskPrioritySchema = z.enum(['low', 'medium', 'high']);
+export const featureRequestStatusSchema = z.enum(['pending', 'claimed', 'failed']);
 export const focusModeSchema = z.enum(['focus', 'break']);
 export const focusStatusSchema = z.enum(['completed', 'abandoned']);
 
@@ -149,7 +150,23 @@ export const linkEntitySchema = z.object({
   updated_at: datetimeSchema,
 });
 
+export const featureRequestEntitySchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  description: z.string(),
+  status: featureRequestStatusSchema,
+  issue_id: z.string().nullable(),
+  issue_identifier: z.string().nullable(),
+  error: z.string().nullable(),
+  attempts: z.number().int(),
+  created_at: datetimeSchema,
+  updated_at: datetimeSchema,
+  claimed_at: datetimeSchema.nullable(),
+});
+
 export type Task = z.infer<typeof taskEntitySchema>;
+export type FeatureRequest = z.infer<typeof featureRequestEntitySchema>;
+export type FeatureRequestStatus = z.infer<typeof featureRequestStatusSchema>;
 export type Habit = z.infer<typeof habitEntitySchema>;
 export type HabitCheckin = z.infer<typeof habitCheckinEntitySchema>;
 export type FocusSession = z.infer<typeof focusSessionEntitySchema>;
@@ -478,6 +495,23 @@ export const linkReorderSchema = z
       )
       .min(1)
       .max(500),
+  })
+  .strict();
+
+// ---------- 提需求（页面提交并自动领取） ----------
+
+export const featureRequestCreateSchema = z
+  .object({
+    title: titleSchema,
+    description: z.string().max(20000).optional(),
+  })
+  .strict();
+
+export const featureRequestListQuerySchema = z
+  .object({
+    status: featureRequestStatusSchema.optional(),
+    limit: limitSchema,
+    offset: offsetSchema,
   })
   .strict();
 

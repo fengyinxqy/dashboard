@@ -6,10 +6,13 @@ import { ZodError } from 'zod';
 import type { AppContext } from './context';
 import { AppError } from './errors';
 import { registerRoutes } from './routes';
+import { MulticaCliDispatcher, resolveMulticaCliConfig, type IssueDispatcher } from './services/multica-dispatcher';
 
-export interface BuildAppOptions extends AppContext {
+export interface BuildAppOptions extends Omit<AppContext, 'dispatcher'> {
   staticDir?: string;
   logger?: boolean | Record<string, unknown>;
+  /** 未传入时使用基于环境变量与 .multica/project/resources.json 的默认 Multica CLI 调度器 */
+  dispatcher?: IssueDispatcher | null;
 }
 
 export function buildApp(options: BuildAppOptions): FastifyInstance {
@@ -58,6 +61,10 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     return reply.status(404).send({ error: { code: 'NOT_FOUND', message: '接口不存在' } });
   });
 
-  registerRoutes(app, { db: options.db, dataDir: options.dataDir });
+  const dispatcher =
+    options.dispatcher === undefined
+      ? new MulticaCliDispatcher(resolveMulticaCliConfig({ searchDir: process.cwd(), workDir: options.dataDir }))
+      : options.dispatcher;
+  registerRoutes(app, { db: options.db, dataDir: options.dataDir, dispatcher });
   return app;
 }

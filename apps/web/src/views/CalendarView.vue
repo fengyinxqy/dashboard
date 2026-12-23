@@ -24,6 +24,7 @@ import {
   formatShortDate,
   getWeekdayLabel,
   getWeekDates,
+  isPastDate,
   pad2,
   timeToMinutes,
 } from '@/utils/date';
@@ -69,6 +70,7 @@ const {
   hourHeight: HOUR_HEIGHT,
   stepMinutes: 15,
   scrollContainer: gridScrollRef,
+  isDateDisabled: (date) => isPastDate(date),
   onSelect: ({ date, startTime, endTime }) => {
     openCreateEventRange(date, startTime, endTime);
   },
@@ -172,6 +174,7 @@ function jumpToday(): void {
 }
 
 function openCreateEventRange(date: string, startTime: string, endTime: string): void {
+  if (isPastDate(date)) return;
   editingEvent.value = null;
   defaultEventDate.value = date;
   defaultEventStart.value = startTime;
@@ -183,8 +186,15 @@ function openCreateEvent(date: string, hour = 9): void {
   openCreateEventRange(date, `${pad2(hour)}:00`, `${pad2(Math.min(23, hour + 1))}:00`);
 }
 
+function handleCreateButtonClick(): void {
+  const today = formatLocalDate();
+  const targetDate = isPastDate(anchorDate.value, today) ? today : anchorDate.value;
+  openCreateEvent(targetDate, 9);
+}
+
 function handleSlotClick(date: string, hour: number): void {
   if (shouldIgnoreClick()) return;
+  if (isPastDate(date)) return;
   openCreateEvent(date, hour);
 }
 
@@ -253,7 +263,7 @@ onMounted(() => {
           <template #icon><Hourglass :size="15" /></template>
           新建倒计时
         </NButton>
-        <NButton type="primary" @click="openCreateEvent(anchorDate, 9)">
+        <NButton type="primary" @click="handleCreateButtonClick">
           <template #icon><Plus :size="15" /></template>
           新建日程
         </NButton>
@@ -311,7 +321,7 @@ onMounted(() => {
                 v-for="date in visibleDates"
                 :key="date"
                 class="day-head"
-                :class="{ today: date === todayStr }"
+                :class="{ today: date === todayStr, 'is-past': isPastDate(date, todayStr) }"
               >
                 <span class="day-wk">{{ getWeekdayLabel(date) }}</span>
                 <span class="day-date tabular-nums">{{ formatShortDate(date) }}</span>
@@ -356,7 +366,7 @@ onMounted(() => {
                 v-for="(date, colIdx) in visibleDates"
                 :key="`col-${date}`"
                 class="day-column"
-                :class="{ today: date === todayStr }"
+                :class="{ today: date === todayStr, 'is-past': isPastDate(date, todayStr) }"
                 :style="{ height: `${hours.length * HOUR_HEIGHT}px` }"
                 @pointerdown="handleColumnPointerDown($event, date)"
               >
@@ -618,6 +628,10 @@ onMounted(() => {
   color: var(--accent);
 }
 
+.day-head.is-past .day-date {
+  color: var(--text-muted);
+}
+
 .allday-row {
   display: flex;
   border-bottom: 1px solid var(--border-subtle);
@@ -681,6 +695,18 @@ onMounted(() => {
 
 .day-column.today {
   background: color-mix(in srgb, var(--accent-soft) 35%, transparent);
+}
+
+.day-column.is-past {
+  background: color-mix(in srgb, var(--bg-canvas) 65%, transparent);
+}
+
+.day-column.is-past .hour-slot {
+  cursor: default;
+}
+
+.day-column.is-past .hour-slot:hover {
+  background: transparent;
 }
 
 .hour-slot {

@@ -8,6 +8,11 @@ export function formatLocalDate(date: Date = new Date()): string {
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
 }
 
+export function isPastDate(ymd: string, todayYmd: string = formatLocalDate()): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return false;
+  return ymd < todayYmd;
+}
+
 export function parseLocalDate(ymd: string): Date {
   const [y, m, d] = ymd.split('-').map(Number);
   return new Date(y ?? 1970, (m ?? 1) - 1, d ?? 1);

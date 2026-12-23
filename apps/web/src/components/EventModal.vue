@@ -15,7 +15,7 @@ import {
 } from 'naive-ui';
 import { computed, reactive, ref, watch } from 'vue';
 import { api } from '@/api/endpoints';
-import { formatLocalDate, timeToMinutes } from '@/utils/date';
+import { formatLocalDate, isPastDate, timeToMinutes } from '@/utils/date';
 
 const props = defineProps<{
   show: boolean;
@@ -64,6 +64,11 @@ const form = reactive<{
 
 const isEdit = computed(() => Boolean(props.event));
 
+function isDateDisabled(ts: number): boolean {
+  if (isEdit.value) return false;
+  return isPastDate(formatLocalDate(new Date(ts)));
+}
+
 watch(
   () => [props.show, props.event, props.defaultDate, props.defaultStartTime, props.defaultEndTime] as const,
   ([visible, event, defaultDate, defaultStart, defaultEnd]) => {
@@ -77,8 +82,9 @@ watch(
       form.color = event.color || '#2563EB';
       form.note = event.note;
     } else {
+      const today = formatLocalDate();
       form.title = '';
-      form.date = defaultDate || formatLocalDate();
+      form.date = defaultDate && !isPastDate(defaultDate, today) ? defaultDate : today;
       form.all_day = false;
       form.start_time = defaultStart || '09:00';
       form.end_time = defaultEnd || '10:00';
@@ -97,6 +103,10 @@ async function handleSubmit(): Promise<void> {
   }
   if (!form.date) {
     message.warning('请选择日期');
+    return;
+  }
+  if (!isEdit.value && isPastDate(form.date)) {
+    message.warning('今天以前的日期不支持新建日程');
     return;
   }
   if (!form.all_day) {
@@ -176,6 +186,7 @@ async function handleDelete(): Promise<void> {
               v-model:formatted-value="form.date"
               type="date"
               value-format="yyyy-MM-dd"
+              :is-date-disabled="isDateDisabled"
               style="width: 100%"
             />
           </NFormItem>

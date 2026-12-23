@@ -6,7 +6,7 @@ import { computed, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import TimelineDragOverlay from '@/components/TimelineDragOverlay.vue';
 import { useTimelineDragSelect } from '@/composables/useTimelineDragSelect';
-import { pad2, timeToMinutes } from '@/utils/date';
+import { isPastDate, pad2, timeToMinutes } from '@/utils/date';
 
 const props = defineProps<{
   date: string;
@@ -23,6 +23,7 @@ const END_HOUR = 22;
 const HOUR_HEIGHT = 36;
 
 const timelineScrollRef = ref<HTMLElement | null>(null);
+const isPastDay = computed(() => isPastDate(props.date));
 
 const {
   selection: dragSelection,
@@ -36,7 +37,9 @@ const {
   hourHeight: HOUR_HEIGHT,
   stepMinutes: 15,
   scrollContainer: timelineScrollRef,
-  onSelect: ({ startTime, endTime }) => {
+  isDateDisabled: (date) => isPastDate(date),
+  onSelect: ({ date, startTime, endTime }) => {
+    if (isPastDate(date)) return;
     emit('create-at', startTime, endTime);
   },
 });
@@ -88,8 +91,14 @@ function eventStyle(ev: Event): Record<string, string> {
   };
 }
 
+function handleQuickCreate(): void {
+  if (isPastDate(props.date)) return;
+  emit('create-at', '09:00', '10:00');
+}
+
 function handleSlotClick(hour: number): void {
   if (shouldIgnoreClick()) return;
+  if (isPastDate(props.date)) return;
   const start = `${pad2(hour)}:00`;
   const end = `${pad2(Math.min(23, hour + 1))}:00`;
   emit('create-at', start, end);
@@ -104,7 +113,7 @@ function handleSlotClick(hour: number): void {
         今日日程时间线
       </h2>
       <div class="header-actions">
-        <NButton size="tiny" quaternary @click="emit('create-at', '09:00', '10:00')">
+        <NButton size="tiny" quaternary :disabled="isPastDay" @click="handleQuickCreate">
           <template #icon><Plus :size="13" /></template>
           排期
         </NButton>
@@ -133,6 +142,7 @@ function handleSlotClick(hour: number): void {
     >
       <div
         class="timeline-canvas"
+        :class="{ 'is-past': isPastDay }"
         :style="{ height: `${hours.length * HOUR_HEIGHT}px` }"
         @pointerdown="handleColumnPointerDown($event, props.date)"
       >
@@ -177,7 +187,7 @@ function handleSlotClick(hour: number): void {
     </div>
 
     <div v-if="events.length === 0" class="empty-hint">
-      点击或按住竖向拖动空白处，快速安排今日时间块
+      {{ isPastDay ? '历史日期仅支持查看已有日程' : '点击或按住竖向拖动空白处，快速安排今日时间块' }}
     </div>
     <div class="sr-only" aria-live="polite">{{ dragAnnouncement }}</div>
   </section>
@@ -253,6 +263,18 @@ function handleSlotClick(hour: number): void {
 
 .hour-row:hover .hour-line {
   background: var(--bg-hover);
+}
+
+.timeline-canvas.is-past {
+  background: color-mix(in srgb, var(--bg-canvas) 65%, transparent);
+}
+
+.timeline-canvas.is-past .hour-row {
+  cursor: default;
+}
+
+.timeline-canvas.is-past .hour-row:hover .hour-line {
+  background: transparent;
 }
 
 .timeline-scroll.is-dragging {

@@ -1,4 +1,4 @@
-import { onUnmounted, readonly, ref, type Ref } from 'vue';
+import { getCurrentScope, onScopeDispose, readonly, ref, type Ref } from 'vue';
 import { minutesToTime } from '@/utils/date';
 
 export interface TimelineDragResult {
@@ -31,6 +31,8 @@ export interface UseTimelineDragSelectOptions {
   touchHoldMs?: number;
   /** Optional scroll container ref for smooth edge auto-scrolling during drag */
   scrollContainer?: Ref<HTMLElement | null>;
+  /** Optional predicate returning true when a date column should reject drag selection */
+  isDateDisabled?: (date: string) => boolean;
   /** Called when the user releases a completed drag selection */
   onSelect: (result: TimelineDragResult) => void;
 }
@@ -242,6 +244,10 @@ export function useTimelineDragSelect(options: UseTimelineDragSelectOptions) {
 
   function activateDrag(): void {
     if (!session || session.active) return;
+    if (options.isDateDisabled?.(session.date)) {
+      cleanupSession();
+      return;
+    }
     session.active = true;
     isDragging.value = true;
     window.getSelection()?.removeAllRanges();
@@ -312,6 +318,10 @@ export function useTimelineDragSelect(options: UseTimelineDragSelectOptions) {
 
   function handleWindowPointerMove(event: PointerEvent): void {
     if (!session || event.pointerId !== session.pointerId) return;
+    if (options.isDateDisabled?.(session.date)) {
+      cancelDrag(false);
+      return;
+    }
     session.lastClientY = event.clientY;
 
     if (!session.active) {
@@ -352,7 +362,9 @@ export function useTimelineDragSelect(options: UseTimelineDragSelectOptions) {
     if (completed) {
       suppressNextClick = true;
       scheduleSuppressReset();
-      options.onSelect(completed);
+      if (!options.isDateDisabled?.(completed.date)) {
+        options.onSelect(completed);
+      }
     }
   }
 
@@ -383,6 +395,7 @@ export function useTimelineDragSelect(options: UseTimelineDragSelectOptions) {
 
   function handleColumnPointerDown(event: PointerEvent, date: string): void {
     if (event.button !== 0) return;
+    if (options.isDateDisabled?.(date)) return;
     const target = event.target as HTMLElement | null;
     if (target?.closest(INTERACTIVE_SELECTOR)) return;
 
@@ -440,14 +453,16 @@ export function useTimelineDragSelect(options: UseTimelineDragSelectOptions) {
     return true;
   }
 
-  onUnmounted(() => {
-    clearWaitPointerUp();
-    if (suppressResetTimer !== null) {
-      window.clearTimeout(suppressResetTimer);
-      suppressResetTimer = null;
-    }
-    cleanupSession();
-  });
+  if (getCurrentScope()) {
+    onScopeDispose(() => {
+      clearWaitPointerUp();
+      if (suppressResetTimer !== null) {
+        window.clearTimeout(suppressResetTimer);
+        suppressResetTimer = null;
+      }
+      cleanupSession();
+    });
+  }
 
   return {
     selection: readonly(selection),

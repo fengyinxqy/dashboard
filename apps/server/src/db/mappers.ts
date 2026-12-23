@@ -2,6 +2,8 @@ import type {
   Countdown,
   CountdownWithDays,
   Event,
+  FeatureRequest,
+  FeatureRequestStatus,
   FocusSession,
   Habit,
   Link,
@@ -114,6 +116,20 @@ export interface LinkRow {
   updated_at: string;
 }
 
+export interface FeatureRequestRow {
+  id: string;
+  title: string;
+  description: string;
+  status: FeatureRequestStatus;
+  issue_id: string | null;
+  issue_identifier: string | null;
+  error: string | null;
+  attempts: number;
+  created_at: string;
+  updated_at: string;
+  claimed_at: string | null;
+}
+
 export function mapTask(row: TaskRow): Task {
   return { ...row, is_today_focus: row.is_today_focus === 1 };
 }
@@ -147,5 +163,9 @@ export function mapLinkGroup(row: LinkGroupRow): LinkGroup {
 }
 
 export function mapLink(row: LinkRow): Link {
+  return { ...row };
+}
+
+export function mapFeatureRequest(row: FeatureRequestRow): FeatureRequest {
   return { ...row };
 }

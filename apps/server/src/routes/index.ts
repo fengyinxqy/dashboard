@@ -3,6 +3,7 @@ import type { AppContext } from '../context';
 import { registerCountdownRoutes } from './countdowns';
 import { registerDashboardRoutes } from './dashboard';
 import { registerEventRoutes } from './events';
+import { registerFeatureRequestRoutes } from './feature-requests';
 import { registerFocusRoutes } from './focus';
 import { registerHabitRoutes } from './habits';
 import { registerLinkRoutes } from './links';
@@ -21,5 +22,6 @@ export function registerRoutes(app: FastifyInstance, ctx: AppContext): void {
   registerEventRoutes(app, ctx);
   registerCountdownRoutes(app, ctx);
   registerLinkRoutes(app, ctx);
+  registerFeatureRequestRoutes(app, ctx);
   registerSearchRoutes(app, ctx);
 }

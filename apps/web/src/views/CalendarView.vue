@@ -1,0 +1,799 @@
+<script setup lang="ts">
+import type { CountdownWithDays, Event } from '@dashboard/shared';
+import {
+  ChevronLeft,
+  ChevronRight,
+  Hourglass,
+  Pencil,
+  Pin,
+  Plus,
+  Trash2,
+} from 'lucide-vue-next';
+import { NButton, NEmpty, NPopconfirm, NSkeleton, NTooltip, useMessage } from 'naive-ui';
+import { computed, onMounted, ref, watch } from 'vue';
+import { useRoute } from 'vue-router';
+import { api } from '@/api/endpoints';
+import CountdownModal from '@/components/CountdownModal.vue';
+import EventModal from '@/components/EventModal.vue';
+import {
+  addDays,
+  formatChineseDateFull,
+  formatLocalDate,
+  formatShortDate,
+  getWeekdayLabel,
+  getWeekDates,
+  pad2,
+  timeToMinutes,
+} from '@/utils/date';
+
+const route = useRoute();
+const message = useMessage();
+
+const START_HOUR = 7;
+const END_HOUR = 22;
+const HOUR_HEIGHT = 48;
+
+const viewMode = ref<'week' | 'day'>('week');
+const anchorDate = ref<string>(
+  typeof route.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(route.query.date)
+    ? route.query.date
+    : formatLocalDate(),
+);
+
+const events = ref<Event[]>([]);
+const eventsLoading = ref(false);
+const countdowns = ref<CountdownWithDays[]>([]);
+const countdownsLoading = ref(false);
+
+const eventModalOpen = ref(false);
+const editingEvent = ref<Event | null>(null);
+const defaultEventDate = ref(formatLocalDate());
+const defaultEventStart = ref('09:00');
+const defaultEventEnd = ref('10:00');
+
+const countdownModalOpen = ref(false);
+const editingCountdown = ref<CountdownWithDays | null>(null);
+
+const todayStr = computed(() => formatLocalDate());
+const hours = computed(() =>
+  Array.from({ length: END_HOUR - START_HOUR + 1 }, (_, i) => START_HOUR + i),
+);
+
+const visibleDates = computed(() =>
+  viewMode.value === 'week' ? getWeekDates(anchorDate.value) : [anchorDate.value],
+);
+
+const rangeLabel = computed(() => {
+  const dates = visibleDates.value;
+  if (dates.length === 1) {
+    return formatChineseDateFull(dates[0]!);
+  }
+  return `${dates[0]} — ${dates[dates.length - 1]}`;
+});
+
+const nowMarkerTop = computed<number | null>(() => {
+  const now = new Date();
+  const mins = now.getHours() * 60 + now.getMinutes();
+  const minStart = START_HOUR * 60;
+  const maxEnd = (END_HOUR + 1) * 60;
+  if (mins < minStart || mins > maxEnd) return null;
+  return ((mins - minStart) / 60) * HOUR_HEIGHT;
+});
+
+function allDayEventsFor(date: string): Event[] {
+  return events.value.filter((e) => e.date === date && e.all_day);
+}
+
+function timedEventsFor(date: string): Event[] {
+  return events.value.filter((e) => e.date === date && !e.all_day && e.start_time && e.end_time);
+}
+
+function eventBlockStyle(ev: Event): Record<string, string> {
+  const startMin = timeToMinutes(ev.start_time ?? '09:00');
+  const endMin = timeToMinutes(ev.end_time ?? '10:00');
+  const minBase = START_HOUR * 60;
+  const maxBase = (END_HOUR + 1) * 60;
+  const clampedStart = Math.max(minBase, Math.min(maxBase - 15, startMin));
+  const clampedEnd = Math.max(clampedStart + 30, Math.min(maxBase, endMin));
+  const top = ((clampedStart - minBase) / 60) * HOUR_HEIGHT;
+  const height = Math.max(26, ((clampedEnd - clampedStart) / 60) * HOUR_HEIGHT - 2);
+  return {
+    top: `${top}px`,
+    height: `${height}px`,
+    '--ev-color': ev.color || '#2563EB',
+  };
+}
+
+function countdownText(days: number): string {
+  if (days === 0) return '今天';
+  if (days > 0) return `剩 ${days} 天`;
+  return `已过 ${Math.abs(days)} 天`;
+}
+
+async function loadEvents(): Promise<void> {
+  eventsLoading.value = true;
+  try {
+    const dates = visibleDates.value;
+    events.value = await api.listEvents({
+      from: dates[0],
+      to: dates[dates.length - 1],
+    });
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '加载日程失败');
+  } finally {
+    eventsLoading.value = false;
+  }
+}
+
+async function loadCountdowns(): Promise<void> {
+  countdownsLoading.value = true;
+  try {
+    countdowns.value = await api.listCountdowns();
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '加载倒计时失败');
+  } finally {
+    countdownsLoading.value = false;
+  }
+}
+
+function shiftRange(direction: -1 | 1): void {
+  const delta = viewMode.value === 'week' ? 7 * direction : direction;
+  anchorDate.value = addDays(anchorDate.value, delta);
+}
+
+function jumpToday(): void {
+  anchorDate.value = formatLocalDate();
+}
+
+function openCreateEvent(date: string, hour = 9): void {
+  editingEvent.value = null;
+  defaultEventDate.value = date;
+  defaultEventStart.value = `${pad2(hour)}:00`;
+  defaultEventEnd.value = `${pad2(Math.min(23, hour + 1))}:00`;
+  eventModalOpen.value = true;
+}
+
+function openEditEvent(ev: Event): void {
+  editingEvent.value = ev;
+  eventModalOpen.value = true;
+}
+
+function openCreateCountdown(): void {
+  editingCountdown.value = null;
+  countdownModalOpen.value = true;
+}
+
+function openEditCountdown(cd: CountdownWithDays): void {
+  editingCountdown.value = cd;
+  countdownModalOpen.value = true;
+}
+
+async function toggleCountdownPin(cd: CountdownWithDays): Promise<void> {
+  try {
+    await api.updateCountdown(cd.id, { pinned: !cd.pinned });
+    await loadCountdowns();
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '更新置顶状态失败');
+  }
+}
+
+async function deleteCountdown(id: string): Promise<void> {
+  try {
+    await api.deleteCountdown(id);
+    message.success('倒计时已删除');
+    await loadCountdowns();
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '删除倒计时失败');
+  }
+}
+
+watch([anchorDate, viewMode], () => {
+  void loadEvents();
+});
+
+watch(
+  () => route.query.date,
+  (d) => {
+    if (typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d)) {
+      anchorDate.value = d;
+    }
+  },
+);
+
+onMounted(() => {
+  void Promise.all([loadEvents(), loadCountdowns()]);
+});
+</script>
+
+<template>
+  <div class="page-container">
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">日程时间线</h1>
+        <p class="page-subtitle">按日 / 周安排时间块，并管理重要节点倒计时。</p>
+      </div>
+      <div class="header-btns">
+        <NButton secondary @click="openCreateCountdown">
+          <template #icon><Hourglass :size="15" /></template>
+          新建倒计时
+        </NButton>
+        <NButton type="primary" @click="openCreateEvent(anchorDate, 9)">
+          <template #icon><Plus :size="15" /></template>
+          新建日程
+        </NButton>
+      </div>
+    </div>
+
+    <div class="calendar-layout">
+      <!-- Timeline Panel -->
+      <section class="surface-card schedule-card">
+        <div class="schedule-toolbar">
+          <div class="nav-group">
+            <NButton size="small" quaternary @click="shiftRange(-1)">
+              <template #icon><ChevronLeft :size="16" /></template>
+            </NButton>
+            <NButton size="small" secondary @click="jumpToday">今天</NButton>
+            <NButton size="small" quaternary @click="shiftRange(1)">
+              <template #icon><ChevronRight :size="16" /></template>
+            </NButton>
+            <span class="range-title tabular-nums">{{ rangeLabel }}</span>
+          </div>
+
+          <div class="mode-switch">
+            <button
+              type="button"
+              class="mode-btn"
+              :class="{ active: viewMode === 'day' }"
+              @click="viewMode = 'day'"
+            >
+              日视图
+            </button>
+            <button
+              type="button"
+              class="mode-btn"
+              :class="{ active: viewMode === 'week' }"
+              @click="viewMode = 'week'"
+            >
+              周视图
+            </button>
+          </div>
+        </div>
+
+        <NSkeleton v-if="eventsLoading && events.length === 0" text :repeat="8" />
+
+        <div v-else class="grid-scroll">
+          <div class="grid-inner" :class="{ 'is-day': viewMode === 'day' }">
+            <!-- Day Header Row -->
+            <div class="grid-header">
+              <div class="time-gutter-head" />
+              <div
+                v-for="date in visibleDates"
+                :key="date"
+                class="day-head"
+                :class="{ today: date === todayStr }"
+              >
+                <span class="day-wk">{{ getWeekdayLabel(date) }}</span>
+                <span class="day-date tabular-nums">{{ formatShortDate(date) }}</span>
+              </div>
+            </div>
+
+            <!-- All-day Row -->
+            <div class="allday-row">
+              <div class="time-gutter-allday">全天</div>
+              <div
+                v-for="date in visibleDates"
+                :key="`allday-${date}`"
+                class="allday-cell"
+              >
+                <button
+                  v-for="ev in allDayEventsFor(date)"
+                  :key="ev.id"
+                  type="button"
+                  class="allday-pill"
+                  :style="{ '--ev-color': ev.color || '#2563EB' }"
+                  @click="openEditEvent(ev)"
+                >
+                  {{ ev.title }}
+                </button>
+              </div>
+            </div>
+
+            <!-- Timed Grid -->
+            <div class="timed-body">
+              <div class="time-gutter" :style="{ height: `${hours.length * HOUR_HEIGHT}px` }">
+                <div
+                  v-for="hour in hours"
+                  :key="hour"
+                  class="gutter-label tabular-nums"
+                  :style="{ height: `${HOUR_HEIGHT}px` }"
+                >
+                  {{ pad2(hour) }}:00
+                </div>
+              </div>
+
+              <div
+                v-for="date in visibleDates"
+                :key="`col-${date}`"
+                class="day-column"
+                :class="{ today: date === todayStr }"
+                :style="{ height: `${hours.length * HOUR_HEIGHT}px` }"
+              >
+                <div
+                  v-for="hour in hours"
+                  :key="hour"
+                  class="hour-slot"
+                  :style="{ height: `${HOUR_HEIGHT}px` }"
+                  @click="openCreateEvent(date, hour)"
+                />
+
+                <div
+                  v-if="date === todayStr && nowMarkerTop !== null"
+                  class="now-indicator"
+                  :style="{ top: `${nowMarkerTop}px` }"
+                >
+                  <span class="now-dot" />
+                </div>
+
+                <button
+                  v-for="ev in timedEventsFor(date)"
+                  :key="ev.id"
+                  type="button"
+                  class="ev-block"
+                  :style="eventBlockStyle(ev)"
+                  @click.stop="openEditEvent(ev)"
+                >
+                  <div class="ev-time tabular-nums">{{ ev.start_time }}–{{ ev.end_time }}</div>
+                  <div class="ev-name">{{ ev.title }}</div>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Countdowns Sidebar -->
+      <aside class="surface-card countdown-panel">
+        <div class="section-header">
+          <h2 class="section-title">
+            <Hourglass :size="15" />
+            重要节点倒计时
+          </h2>
+          <NButton size="tiny" quaternary @click="openCreateCountdown">
+            <template #icon><Plus :size="13" /></template>
+            添加
+          </NButton>
+        </div>
+
+        <NSkeleton v-if="countdownsLoading && countdowns.length === 0" text :repeat="4" />
+
+        <div v-else-if="countdowns.length > 0" class="cd-list">
+          <div v-for="cd in countdowns" :key="cd.id" class="cd-card">
+            <div class="cd-main">
+              <div class="cd-title-row">
+                <span class="cd-title">{{ cd.title }}</span>
+                <span
+                  class="cd-days tabular-nums"
+                  :class="{
+                    urgent: cd.days_remaining >= 0 && cd.days_remaining <= 3,
+                    passed: cd.days_remaining < 0,
+                  }"
+                >
+                  {{ countdownText(cd.days_remaining) }}
+                </span>
+              </div>
+              <div class="cd-date tabular-nums">目标日期：{{ cd.target_date }}</div>
+            </div>
+
+            <div class="cd-ops">
+              <NTooltip trigger="hover">
+                <template #trigger>
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    :class="{ pinned: cd.pinned }"
+                    @click="toggleCountdownPin(cd)"
+                  >
+                    <Pin :size="13" />
+                  </button>
+                </template>
+                {{ cd.pinned ? '取消置顶到首页' : '置顶到今日工作台' }}
+              </NTooltip>
+              <button
+                type="button"
+                class="icon-btn"
+                title="编辑"
+                @click="openEditCountdown(cd)"
+              >
+                <Pencil :size="13" />
+              </button>
+              <NPopconfirm @positive-click="deleteCountdown(cd.id)">
+                <template #trigger>
+                  <button type="button" class="icon-btn danger" title="删除">
+                    <Trash2 :size="13" />
+                  </button>
+                </template>
+                确认删除这个倒计时吗？
+              </NPopconfirm>
+            </div>
+          </div>
+        </div>
+
+        <div v-else style="padding: 24px 0">
+          <NEmpty size="small" description="暂无倒计时节点">
+            <template #extra>
+              <NButton size="tiny" secondary @click="openCreateCountdown">添加一个节点</NButton>
+            </template>
+          </NEmpty>
+        </div>
+      </aside>
+    </div>
+
+    <EventModal
+      v-model:show="eventModalOpen"
+      :event="editingEvent"
+      :default-date="defaultEventDate"
+      :default-start-time="defaultEventStart"
+      :default-end-time="defaultEventEnd"
+      @saved="loadEvents"
+      @deleted="loadEvents"
+    />
+
+    <CountdownModal
+      v-model:show="countdownModalOpen"
+      :countdown="editingCountdown"
+      @saved="loadCountdowns"
+    />
+  </div>
+</template>
+
+<style scoped>
+.header-btns {
+  display: flex;
+  gap: 8px;
+}
+
+.calendar-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  gap: 16px;
+  align-items: start;
+}
+
+.schedule-card,
+.countdown-panel {
+  padding: 18px 20px;
+}
+
+.schedule-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.nav-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.range-title {
+  margin-left: 6px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.mode-switch {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.mode-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 4px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.mode-btn.active {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+}
+
+.grid-scroll {
+  overflow-x: auto;
+  max-height: calc(100vh - 220px);
+  overflow-y: auto;
+}
+
+.grid-inner {
+  min-width: 680px;
+}
+
+.grid-inner.is-day {
+  min-width: 320px;
+}
+
+.grid-header {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.time-gutter-head,
+.time-gutter-allday,
+.time-gutter {
+  width: 52px;
+  flex-shrink: 0;
+}
+
+.day-head {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 6px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-left: 1px solid var(--border-subtle);
+}
+
+.day-head.today {
+  background: var(--accent-soft);
+}
+
+.day-wk {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.day-date {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.day-head.today .day-date {
+  color: var(--accent);
+}
+
+.allday-row {
+  display: flex;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+
+.time-gutter-allday {
+  font-size: 11px;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 4px;
+}
+
+.allday-cell {
+  flex: 1;
+  min-width: 0;
+  padding: 5px;
+  border-left: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.allday-pill {
+  border: none;
+  border-left: 3px solid var(--ev-color);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 11.5px;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.timed-body {
+  display: flex;
+}
+
+.gutter-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  text-align: right;
+  padding-right: 8px;
+  transform: translateY(-7px);
+}
+
+.day-column {
+  flex: 1;
+  min-width: 0;
+  position: relative;
+  border-left: 1px solid var(--border-subtle);
+}
+
+.day-column.today {
+  background: color-mix(in srgb, var(--accent-soft) 35%, transparent);
+}
+
+.hour-slot {
+  border-bottom: 1px dashed var(--border-subtle);
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.hour-slot:hover {
+  background: var(--bg-hover);
+}
+
+.now-indicator {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 1.5px;
+  background: var(--danger);
+  z-index: 4;
+  pointer-events: none;
+}
+
+.now-dot {
+  position: absolute;
+  left: -4px;
+  top: -3px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--danger);
+}
+
+.ev-block {
+  position: absolute;
+  left: 3px;
+  right: 3px;
+  z-index: 2;
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--ev-color);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border-radius: 6px;
+  padding: 3px 6px;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  transition: border-color 0.14s ease;
+}
+
+.ev-block:hover {
+  border-color: var(--ev-color);
+  z-index: 3;
+}
+
+.ev-time {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  line-height: 1.2;
+}
+
+.ev-name {
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Countdowns */
+.cd-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cd-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+}
+
+.cd-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.cd-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cd-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cd-days {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.cd-days.urgent {
+  color: var(--warning);
+}
+
+.cd-days.passed {
+  color: var(--text-muted);
+}
+
+.cd-date {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.cd-ops {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.icon-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.icon-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.icon-btn.pinned {
+  color: var(--accent);
+}
+
+.icon-btn.danger:hover {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+@media (max-width: 1080px) {
+  .calendar-layout {
+    grid-template-columns: 1fr;
+  }
+}
+</style>

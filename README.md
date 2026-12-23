@@ -1,6 +1,6 @@
 # 个人工作台 · Daily Cockpit
 
-本地全栈效率启动台：Vue 3 前端 + Node.js（Fastify）本地服务 + SQLite 存储。当前仓库已实现 **服务端与前后端共享契约**，前端位于 `apps/web`（待接入）。
+本地全栈效率启动台：Vue 3（Naive UI）前端 + Node.js（Fastify）本地服务 + SQLite 存储。首期 5 大模块（今日工作台与专注计时、任务与习惯打卡、闪念与 Markdown 便签、高频导航与 `Ctrl/Cmd + K` 命令面板、日程时间线与倒计时）已完整打通。
 
 ## 目录结构
 

@@ -1,0 +1,43 @@
+import { createRouter, createWebHistory } from 'vue-router';
+
+const router = createRouter({
+  history: createWebHistory(),
+  routes: [
+    {
+      path: '/',
+      name: 'today',
+      component: () => import('@/views/TodayView.vue'),
+      meta: { title: '今日工作台' },
+    },
+    {
+      path: '/tasks',
+      name: 'tasks',
+      component: () => import('@/views/TasksView.vue'),
+      meta: { title: '任务与习惯' },
+    },
+    {
+      path: '/calendar',
+      name: 'calendar',
+      component: () => import('@/views/CalendarView.vue'),
+      meta: { title: '日程时间线' },
+    },
+    {
+      path: '/notes',
+      name: 'notes',
+      component: () => import('@/views/NotesView.vue'),
+      meta: { title: '闪念与便签' },
+    },
+    {
+      path: '/links',
+      name: 'links',
+      component: () => import('@/views/LinksView.vue'),
+      meta: { title: '高频导航' },
+    },
+    {
+      path: '/:pathMatch(.*)*',
+      redirect: '/',
+    },
+  ],
+});
+
+export default router;

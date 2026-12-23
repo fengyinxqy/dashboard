@@ -245,6 +245,11 @@ export function useTimelineDragSelect(options: UseTimelineDragSelectOptions) {
     session.active = true;
     isDragging.value = true;
     window.getSelection()?.removeAllRanges();
+    try {
+      session.columnEl.setPointerCapture?.(session.pointerId);
+    } catch {
+      // Ignore capture errors if pointer is no longer active or element detached
+    }
     if (session.pointerType === 'touch') {
       attachTouchMoveBlocker();
     }
@@ -259,6 +264,15 @@ export function useTimelineDragSelect(options: UseTimelineDragSelectOptions) {
     clearTouchHoldTimer();
     stopAutoScroll();
     detachTouchMoveBlocker();
+    if (session) {
+      try {
+        if (session.columnEl.hasPointerCapture?.(session.pointerId)) {
+          session.columnEl.releasePointerCapture(session.pointerId);
+        }
+      } catch {
+        // Ignore release errors
+      }
+    }
     window.removeEventListener('pointermove', handleWindowPointerMove);
     window.removeEventListener('pointerup', handleWindowPointerUp);
     window.removeEventListener('pointercancel', handleWindowPointerCancel);
@@ -383,10 +397,6 @@ export function useTimelineDragSelect(options: UseTimelineDragSelectOptions) {
     suppressNextClick = false;
     if (session) {
       cleanupSession();
-    }
-
-    if (event.pointerType !== 'touch') {
-      event.preventDefault();
     }
 
     const rect = columnEl.getBoundingClientRect();

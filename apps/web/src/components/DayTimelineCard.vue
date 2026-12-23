@@ -239,6 +239,8 @@ function handleSlotClick(hour: number): void {
 
 .timeline-canvas {
   position: relative;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .hour-row {

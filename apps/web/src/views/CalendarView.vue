@@ -675,6 +675,8 @@ onMounted(() => {
   min-width: 0;
   position: relative;
   border-left: 1px solid var(--border-subtle);
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .day-column.today {

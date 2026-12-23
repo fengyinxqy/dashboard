@@ -2,6 +2,10 @@ import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
+/** 默认项目：个人工作台（本地目录不会生成 .multica/project/resources.json，需有可用的默认值） */
+export const DEFAULT_PROJECT_ID = '4c1f83ee-828d-4be2-8341-6f0ab608dcfd';
+/** 默认工作区：调用 multica CLI 时显式传入，避免 CLI 回退到本机其他工作区 */
+export const DEFAULT_WORKSPACE_ID = 'ab0c5ee1-a1d6-4a81-87b6-91a2019d112d';
 /** 默认领取人：开发小队（创建 issue 后由平台自动派发给小队并启动处理） */
 export const DEFAULT_ASSIGNEE_ID = 'dbc431f1-57c2-4632-83f5-c084020562c0';
 const DISPATCH_TIMEOUT_MS = 30_000;
@@ -24,6 +28,7 @@ export interface IssueDispatcher {
 
 export interface MulticaCliConfig {
   cliPath: string;
+  workspaceId: string | null;
   projectId: string | null;
   assigneeId: string | null;
   /** 临时描述文件目录，同时作为 CLI 子进程工作目录（--description-file 需位于 cwd 内） */
@@ -54,7 +59,8 @@ function readProjectIdFromDisk(searchDir: string): string | null {
 export function resolveMulticaCliConfig(options: { searchDir: string; workDir: string }): MulticaCliConfig {
   return {
     cliPath: process.env.MULTICA_CLI_PATH?.trim() || 'multica',
-    projectId: process.env.MULTICA_PROJECT_ID?.trim() || readProjectIdFromDisk(options.searchDir),
+    workspaceId: process.env.MULTICA_WORKSPACE_ID?.trim() || DEFAULT_WORKSPACE_ID,
+    projectId: process.env.MULTICA_PROJECT_ID?.trim() || readProjectIdFromDisk(options.searchDir) || DEFAULT_PROJECT_ID,
     assigneeId: process.env.MULTICA_ASSIGNEE_ID?.trim() || DEFAULT_ASSIGNEE_ID,
     workDir: options.workDir,
   };
@@ -111,10 +117,16 @@ interface ProcessResult {
   exitCode: number | null;
 }
 
-function runProcess(cliPath: string, args: string[], cwd: string, timeoutMs: number): Promise<ProcessResult> {
+function runProcess(
+  cliPath: string,
+  args: string[],
+  cwd: string,
+  timeoutMs: number,
+  env: NodeJS.ProcessEnv,
+): Promise<ProcessResult> {
   return new Promise((resolve, reject) => {
     let settled = false;
-    const child = spawn(cliPath, args, { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(cliPath, args, { cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
 
@@ -152,10 +164,12 @@ export class MulticaCliDispatcher implements IssueDispatcher {
   constructor(private readonly config: MulticaCliConfig) {}
 
   async dispatch(input: IssueDispatchInput): Promise<IssueDispatchResult> {
-    const { cliPath, projectId, assigneeId, workDir } = this.config;
+    const { cliPath, workspaceId, projectId, assigneeId, workDir } = this.config;
     if (!projectId) {
       throw new Error('未配置 Multica 项目 ID（请设置 MULTICA_PROJECT_ID 或提供 .multica/project/resources.json）');
     }
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    if (workspaceId) env.MULTICA_WORKSPACE_ID = workspaceId;
 
     const descFile = path.join(workDir, `.feature-request-${input.requestId}.md`);
     writeFileSync(descFile, buildIssueDescription(input), 'utf8');
@@ -174,7 +188,7 @@ export class MulticaCliDispatcher implements IssueDispatcher {
       ];
       if (assigneeId) args.push('--assignee-id', assigneeId);
 
-      const result = await runProcess(cliPath, args, workDir, DISPATCH_TIMEOUT_MS);
+      const result = await runProcess(cliPath, args, workDir, DISPATCH_TIMEOUT_MS, env);
       if (result.exitCode !== 0) {
         const detail = truncate(result.stderr || result.stdout || `退出码 ${result.exitCode ?? 'unknown'}`, MAX_ERROR_LENGTH);
         throw new Error(`创建 Multica issue 失败：${detail}`);

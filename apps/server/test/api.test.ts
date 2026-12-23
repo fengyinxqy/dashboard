@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
@@ -7,6 +7,12 @@ import { buildApp } from '../src/app';
 import { openDb, type Db } from '../src/db';
 import { addDays, todayLocal } from '../src/dates';
 import type { IssueDispatchInput, IssueDispatcher } from '../src/services/multica-dispatcher';
+import {
+  DEFAULT_ASSIGNEE_ID,
+  DEFAULT_PROJECT_ID,
+  DEFAULT_WORKSPACE_ID,
+  resolveMulticaCliConfig,
+} from '../src/services/multica-dispatcher';
 
 interface TestContext {
   app: FastifyInstance;
@@ -554,5 +560,73 @@ describe('提需求与自动领取', () => {
     const del = await call('DELETE', `/api/feature-requests/${id}`);
     expect(del.status).toBe(204);
     expect((await call('DELETE', `/api/feature-requests/${id}`)).status).toBe(404);
+  });
+});
+
+describe('Multica CLI 配置解析', () => {
+  const envKeys = ['MULTICA_CLI_PATH', 'MULTICA_WORKSPACE_ID', 'MULTICA_PROJECT_ID', 'MULTICA_ASSIGNEE_ID'] as const;
+
+  function withEnv<T>(overrides: Partial<Record<(typeof envKeys)[number], string>>, fn: () => T): T {
+    const saved = new Map<string, string | undefined>();
+    for (const key of envKeys) {
+      saved.set(key, process.env[key]);
+      delete process.env[key];
+      if (overrides[key] !== undefined) process.env[key] = overrides[key];
+    }
+    try {
+      return fn();
+    } finally {
+      for (const key of envKeys) {
+        const value = saved.get(key);
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  }
+
+  it('未显式配置时回退到当前工作区默认值', () => {
+    withEnv({}, () => {
+      const config = resolveMulticaCliConfig({ searchDir: os.tmpdir(), workDir: os.tmpdir() });
+      expect(config).toMatchObject({
+        cliPath: 'multica',
+        workspaceId: DEFAULT_WORKSPACE_ID,
+        projectId: DEFAULT_PROJECT_ID,
+        assigneeId: DEFAULT_ASSIGNEE_ID,
+      });
+    });
+  });
+
+  it('优先读取 .multica/project/resources.json 中的项目 ID', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'dashboard-multica-'));
+    try {
+      mkdirSync(path.join(dir, '.multica', 'project'), { recursive: true });
+      writeFileSync(path.join(dir, '.multica', 'project', 'resources.json'), JSON.stringify({ project_id: 'project-from-file' }));
+      withEnv({}, () => {
+        const config = resolveMulticaCliConfig({ searchDir: path.join(dir, 'apps', 'server'), workDir: dir });
+        expect(config.projectId).toBe('project-from-file');
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('环境变量覆盖项目、工作区与领取人', () => {
+    withEnv(
+      {
+        MULTICA_CLI_PATH: '/custom/multica',
+        MULTICA_WORKSPACE_ID: 'env-workspace',
+        MULTICA_PROJECT_ID: 'env-project',
+        MULTICA_ASSIGNEE_ID: 'env-assignee',
+      },
+      () => {
+        const config = resolveMulticaCliConfig({ searchDir: os.tmpdir(), workDir: os.tmpdir() });
+        expect(config).toMatchObject({
+          cliPath: '/custom/multica',
+          workspaceId: 'env-workspace',
+          projectId: 'env-project',
+          assigneeId: 'env-assignee',
+        });
+      },
+    );
   });
 });

@@ -7,6 +7,7 @@ import {
   ExternalLink,
   FileText,
   Flame,
+  MessageSquarePlus,
   Moon,
   Play,
   Plus,
@@ -30,6 +31,7 @@ const emit = defineEmits<{
   'quick-new-task': [];
   'quick-new-note': [];
   'quick-new-event': [];
+  'quick-feature-request': [];
 }>();
 
 interface PaletteItem {
@@ -37,7 +39,7 @@ interface PaletteItem {
   group: string;
   label: string;
   sublabel?: string;
-  icon: 'task' | 'note' | 'event' | 'link' | 'habit' | 'action' | 'nav' | 'theme' | 'timer';
+  icon: 'task' | 'note' | 'event' | 'link' | 'habit' | 'action' | 'nav' | 'theme' | 'timer' | 'request';
   external?: boolean;
   run: () => void;
 }
@@ -96,6 +98,17 @@ const quickItems = computed<PaletteItem[]>(() => [
     run: () => {
       close();
       emit('quick-new-event');
+    },
+  },
+  {
+    id: 'act-feature-request',
+    group: '快捷操作',
+    label: '提需求 / 反馈想法',
+    sublabel: '提交需求并由开发小队自动领取',
+    icon: 'request',
+    run: () => {
+      close();
+      emit('quick-feature-request');
     },
   },
   {
@@ -372,6 +385,7 @@ function handleKeydown(e: KeyboardEvent): void {
               <Compass v-else-if="item.icon === 'link' || item.icon === 'nav'" :size="15" />
               <Flame v-else-if="item.icon === 'habit'" :size="15" />
               <Timer v-else-if="item.icon === 'timer'" :size="15" />
+              <MessageSquarePlus v-else-if="item.icon === 'request'" :size="15" />
               <component
                 :is="themeStore.isDark ? Sun : Moon"
                 v-else-if="item.icon === 'theme'"

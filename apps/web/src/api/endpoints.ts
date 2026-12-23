@@ -4,6 +4,8 @@ import type {
   DashboardToday,
   Event,
   ExportPayload,
+  FeatureRequest,
+  FeatureRequestStatus,
   FocusSession,
   Habit,
   HabitCheckinResult,
@@ -120,6 +122,17 @@ export interface LinkCreateInput {
 }
 
 export type LinkUpdateInput = Partial<LinkCreateInput>;
+
+export interface FeatureRequestCreateInput {
+  title: string;
+  description?: string;
+}
+
+export interface FeatureRequestListParams {
+  status?: FeatureRequestStatus;
+  limit?: number;
+  offset?: number;
+}
 
 export const api = {
   // Dashboard
@@ -348,6 +361,34 @@ export const api = {
     return request<Link[]>('/api/links/reorder', {
       method: 'PUT',
       body: JSON.stringify({ items }),
+    });
+  },
+
+  // Feature Requests
+  listFeatureRequests(
+    params?: FeatureRequestListParams,
+  ): Promise<{ data: FeatureRequest[]; total: number }> {
+    return requestWithMeta<FeatureRequest[]>(
+      `/api/feature-requests${buildQuery(params as Record<string, string | number | boolean | undefined>)}`,
+    );
+  },
+  getFeatureRequest(id: string): Promise<FeatureRequest> {
+    return request<FeatureRequest>(`/api/feature-requests/${encodeURIComponent(id)}`);
+  },
+  createFeatureRequest(input: FeatureRequestCreateInput): Promise<FeatureRequest> {
+    return request<FeatureRequest>('/api/feature-requests', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  },
+  retryFeatureRequest(id: string): Promise<FeatureRequest> {
+    return request<FeatureRequest>(`/api/feature-requests/${encodeURIComponent(id)}/retry`, {
+      method: 'POST',
+    });
+  },
+  deleteFeatureRequest(id: string): Promise<void> {
+    return request<void>(`/api/feature-requests/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     });
   },
 

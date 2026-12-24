@@ -9,6 +9,7 @@ const props = defineProps<{
   tasks: Task[];
   completedSessions: number;
   focusMinutes: number;
+  embedded?: boolean;
 }>();
 
 const timer = useFocusTimerStore();
@@ -65,8 +66,11 @@ watch(
 </script>
 
 <template>
-  <section class="surface-card focus-card">
-    <div class="section-header">
+  <component
+    :is="embedded ? 'div' : 'section'"
+    :class="embedded ? 'focus-embedded' : 'surface-card focus-card'"
+  >
+    <div v-if="!embedded" class="section-header">
       <h2 class="section-title">
         <Timer :size="15" />
         专注番茄钟
@@ -148,12 +152,19 @@ watch(
         重置计时
       </NTooltip>
     </div>
-  </section>
+  </component>
 </template>
 
 <style scoped>
 .focus-card {
   padding: 18px 20px;
+}
+
+.focus-embedded {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  justify-content: space-between;
 }
 
 .preset-bar {
@@ -234,5 +245,19 @@ watch(
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+@container (max-width: 340px) {
+  .preset-bar {
+    grid-template-columns: repeat(2, 1fr);
+  }
+
+  .clock-stage {
+    margin: 12px 0 10px;
+  }
+
+  .clock-digits {
+    font-size: 36px;
+  }
 }
 </style>

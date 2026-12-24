@@ -11,6 +11,7 @@ interface Migration {
 const MIGRATIONS: Migration[] = [
   { version: 1, file: '001_init.sql' },
   { version: 2, file: '002_feature_requests.sql' },
+  { version: 3, file: '003_feature_request_attachments.sql' },
 ];
 
 export function runMigrations(db: Db): void {

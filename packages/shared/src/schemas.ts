@@ -569,6 +569,14 @@ export const dashboardQuerySchema = z
 export const idParamSchema = z.object({ id: idSchema }).strict();
 export const habitDateParamSchema = z.object({ id: idSchema, date: dateSchema }).strict();
 
+/** 附件 ID 只允许本服务生成的 UUID/短 ID 字符，防止路径拼接被注入 */
+export const featureRequestAttachmentParamSchema = z
+  .object({
+    id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, '需求 ID 格式非法'),
+    attachmentId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, '附件 ID 格式非法'),
+  })
+  .strict();
+
 // ---------- 导出 / 导入 ----------
 
 export const exportPayloadSchema = z

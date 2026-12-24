@@ -15,6 +15,8 @@ export interface IssueDispatchInput {
   requestId: string;
   title: string;
   description: string;
+  /** 本地附件文件绝对路径，创建 issue 时通过 --attachment 透传 */
+  attachments?: string[];
 }
 
 export interface IssueDispatchResult {
@@ -187,6 +189,15 @@ export class MulticaCliDispatcher implements IssueDispatcher {
         'json',
       ];
       if (assigneeId) args.push('--assignee-id', assigneeId);
+      let needsExternalFile = false;
+      for (const attachment of input.attachments ?? []) {
+        const relative = path.relative(workDir, attachment);
+        const insideWorkDir = relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
+        // CLI 默认只允许读取工作目录内的附件路径，工作目录内的传相对路径
+        args.push('--attachment', insideWorkDir ? relative : attachment);
+        if (!insideWorkDir) needsExternalFile = true;
+      }
+      if (needsExternalFile) args.push('--allow-external-file');
 
       const result = await runProcess(cliPath, args, workDir, DISPATCH_TIMEOUT_MS, env);
       if (result.exitCode !== 0) {

@@ -3,6 +3,7 @@ import type {
   CountdownWithDays,
   Event,
   FeatureRequest,
+  FeatureRequestAttachment,
   FeatureRequestStatus,
   FocusSession,
   Habit,
@@ -168,4 +169,24 @@ export function mapLink(row: LinkRow): Link {
 
 export function mapFeatureRequest(row: FeatureRequestRow): FeatureRequest {
   return { ...row };
+}
+
+export interface FeatureRequestAttachmentRow {
+  id: string;
+  request_id: string;
+  filename: string;
+  mime_type: string;
+  size: number;
+  sort_order: number;
+  created_at: string;
+}
+
+export function mapFeatureRequestAttachment(row: FeatureRequestAttachmentRow): FeatureRequestAttachment {
+  return {
+    id: row.id,
+    filename: row.filename,
+    mime_type: row.mime_type,
+    size: row.size,
+    url: `/api/feature-requests/${encodeURIComponent(row.request_id)}/attachments/${encodeURIComponent(row.id)}`,
+  };
 }

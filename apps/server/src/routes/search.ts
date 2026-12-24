@@ -35,44 +35,44 @@ export function registerSearchRoutes(app: FastifyInstance, ctx: AppContext): voi
     const prefix = likePrefix(query.q);
     const limit = query.limit;
 
-    const tasks = db
-      .prepare(
+    const tasks = await db
+      .prepare<TaskRow>(
         `SELECT * FROM tasks WHERE title LIKE @like ESCAPE '\\' OR description LIKE @like ESCAPE '\\'
          ORDER BY CASE WHEN title LIKE @prefix ESCAPE '\\' THEN 0 ELSE 1 END, updated_at DESC, id ASC LIMIT @limit`,
       )
-      .all({ like, prefix, limit }) as unknown as TaskRow[];
+      .all({ like, prefix, limit });
 
-    const noteRows = db
-      .prepare(
+    const noteRows = await db
+      .prepare<NoteRow>(
         `SELECT * FROM notes WHERE archived = 0 AND (title LIKE @like ESCAPE '\\' OR content LIKE @like ESCAPE '\\')
          ORDER BY CASE WHEN title LIKE @prefix ESCAPE '\\' THEN 0 ELSE 1 END, updated_at DESC, id ASC LIMIT @limit`,
       )
-      .all({ like, prefix, limit }) as unknown as NoteRow[];
+      .all({ like, prefix, limit });
 
-    const events = db
-      .prepare(
+    const events = await db
+      .prepare<EventRow>(
         `SELECT * FROM events WHERE title LIKE @like ESCAPE '\\' OR note LIKE @like ESCAPE '\\'
          ORDER BY CASE WHEN title LIKE @prefix ESCAPE '\\' THEN 0 ELSE 1 END, date DESC, id ASC LIMIT @limit`,
       )
-      .all({ like, prefix, limit }) as unknown as EventRow[];
+      .all({ like, prefix, limit });
 
-    const links = db
-      .prepare(
+    const links = await db
+      .prepare<LinkRow>(
         `SELECT * FROM links WHERE title LIKE @like ESCAPE '\\' OR url LIKE @like ESCAPE '\\' OR description LIKE @like ESCAPE '\\'
          ORDER BY CASE WHEN title LIKE @prefix ESCAPE '\\' THEN 0 ELSE 1 END, updated_at DESC, id ASC LIMIT @limit`,
       )
-      .all({ like, prefix, limit }) as unknown as LinkRow[];
+      .all({ like, prefix, limit });
 
-    const habits = db
-      .prepare(
+    const habits = await db
+      .prepare<HabitRow>(
         `SELECT * FROM habits WHERE archived = 0 AND name LIKE @like ESCAPE '\\'
          ORDER BY CASE WHEN name LIKE @prefix ESCAPE '\\' THEN 0 ELSE 1 END, updated_at DESC, id ASC LIMIT @limit`,
       )
-      .all({ like, prefix, limit }) as unknown as HabitRow[];
+      .all({ like, prefix, limit });
 
     const data: SearchResult = {
       tasks: tasks.map(mapTask) as Task[],
-      notes: attachTags(db, noteRows) as Note[],
+      notes: (await attachTags(db, noteRows)) as Note[],
       events: events.map(mapEvent) as Event[],
       links: links.map(mapLink) as Link[],
       habits: habits.map(mapHabit) as Habit[],

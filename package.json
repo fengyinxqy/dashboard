@@ -13,6 +13,7 @@
     "dev:server": "npm run deps:ensure && npm run dev -w @dashboard/server",
     "dev:web": "npm run deps:ensure && npm run dev -w @dashboard/web --if-present",
     "build": "npm run deps:ensure && npm run build --workspaces --if-present",
+    "build:vercel": "npm run build -w @dashboard/web && node scripts/build-vercel.mjs",
     "start": "npm run build && npm run start -w @dashboard/server",
     "test": "npm run deps:ensure && npm run test -w @dashboard/server",
     "typecheck": "npm run deps:ensure && npm run typecheck --workspaces --if-present",
@@ -20,7 +21,8 @@
     "branches:clean:apply": "node scripts/cleanup-merged-branches.mjs --apply"
   },
   "devDependencies": {
-    "concurrently": "^9.1.2"
+    "concurrently": "^9.1.2",
+    "esbuild": "^0.28.2"
   },
   "engines": {
     "node": ">=22"

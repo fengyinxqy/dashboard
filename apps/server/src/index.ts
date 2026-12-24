@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildApp } from './app';
-import { checkpointAndClose, openDb } from './db';
+import { checkpointAndClose, openConfiguredDb } from './db';
 import { ensureDailyBackup } from './db/backup';
 import { MulticaCliDispatcher, resolveMulticaCliConfig } from './services/multica-dispatcher';
 
@@ -11,8 +11,8 @@ const staticDir = path.join(repoRoot, 'apps', 'web', 'dist');
 const port = Number(process.env.PORT ?? 3001);
 const host = process.env.HOST ?? '127.0.0.1';
 
-const db = openDb(path.join(dataDir, 'dashboard.db'));
-const snapshot = ensureDailyBackup(db, dataDir);
+const db = await openConfiguredDb(path.join(dataDir, 'dashboard.db'), process.env.DATABASE_URL);
+const snapshot = await ensureDailyBackup(db, dataDir);
 
 const app = buildApp({
   db,
@@ -33,7 +33,7 @@ async function shutdown(signal: string): Promise<void> {
     await app.close();
   } finally {
     try {
-      checkpointAndClose(db);
+      await checkpointAndClose(db);
     } catch (error) {
       app.log.error({ err: error }, 'failed to close database');
     }
@@ -49,4 +49,4 @@ process.on('SIGTERM', () => {
 });
 
 await app.listen({ port, host });
-app.log.info({ url: `http://${host}:${port}`, dataDir }, 'dashboard server started');
+app.log.info({ url: `http://${host}:${port}`, dataDir, dialect: db.dialect }, 'dashboard server started');

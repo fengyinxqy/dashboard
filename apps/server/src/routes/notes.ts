@@ -50,42 +50,46 @@ export function registerNoteRoutes(app: FastifyInstance, ctx: AppContext): void 
     }
 
     const whereSql = ` WHERE ${where.join(' AND ')}`;
-    const countStmt = db.prepare(`SELECT COUNT(*) AS total FROM notes${whereSql}`);
-    const total = countStmt.get(params) as { total: number };
-    const rows = db
-      .prepare(`SELECT * FROM notes${whereSql} ORDER BY pinned DESC, updated_at DESC, id ASC LIMIT @limit OFFSET @offset`)
-      .all({ ...params, limit: query.limit, offset: query.offset }) as unknown as NoteRow[];
+    const countStmt = db.prepare<{ total: number }>(`SELECT COUNT(*) AS total FROM notes${whereSql}`);
+    const total = await countStmt.get(params);
+    const rows = await db
+      .prepare<NoteRow>(
+        `SELECT * FROM notes${whereSql} ORDER BY pinned DESC, updated_at DESC, id ASC LIMIT @limit OFFSET @offset`,
+      )
+      .all({ ...params, limit: query.limit, offset: query.offset });
 
-    return { data: attachTags(db, rows), meta: { total: total.total } };
+    return { data: await attachTags(db, rows), meta: { total: total?.total ?? 0 } };
   });
 
   app.post('/api/notes', async (request, reply) => {
     const body = parseOrThrow(noteCreateSchema, request.body ?? {});
     const id = randomUUID();
     const now = nowIso();
-    withTransaction(db, () => {
-      db.prepare(
-        `INSERT INTO notes (id, title, content, pinned, archived, created_at, updated_at)
-         VALUES (@id, @title, @content, @pinned, @archived, @created_at, @updated_at)`,
-      ).run({
-        id,
-        title: body.title ?? '',
-        content: body.content ?? '',
-        pinned: body.pinned ? 1 : 0,
-        archived: body.archived ? 1 : 0,
-        created_at: now,
-        updated_at: now,
-      });
-      replaceNoteTags(db, id, body.tags ?? []);
+    await withTransaction(db, async (tx) => {
+      await tx
+        .prepare(
+          `INSERT INTO notes (id, title, content, pinned, archived, created_at, updated_at)
+           VALUES (@id, @title, @content, @pinned, @archived, @created_at, @updated_at)`,
+        )
+        .run({
+          id,
+          title: body.title ?? '',
+          content: body.content ?? '',
+          pinned: body.pinned ? 1 : 0,
+          archived: body.archived ? 1 : 0,
+          created_at: now,
+          updated_at: now,
+        });
+      await replaceNoteTags(tx, id, body.tags ?? []);
     });
-    const row = db.prepare('SELECT * FROM notes WHERE id = ?').get(id) as unknown as NoteRow;
-    return reply.code(201).send({ data: attachTags(db, [row])[0] });
+    const row = await db.prepare<NoteRow>('SELECT * FROM notes WHERE id = ?').get(id);
+    return reply.code(201).send({ data: (await attachTags(db, [row!]))[0]! });
   });
 
   app.patch('/api/notes/:id', async (request) => {
     const { id } = parseOrThrow(idParamSchema, request.params);
     const body = parseOrThrow(noteUpdateSchema, request.body ?? {});
-    const existing = db.prepare('SELECT * FROM notes WHERE id = ?').get(id) as unknown as NoteRow | undefined;
+    const existing = await db.prepare<NoteRow>('SELECT * FROM notes WHERE id = ?').get(id);
     if (!existing) throw AppError.notFound('便签');
 
     const sets: string[] = [];
@@ -109,27 +113,27 @@ export function registerNoteRoutes(app: FastifyInstance, ctx: AppContext): void 
     const hasScalarChanges = sets.length > 0;
     const hasTagChanges = body.tags !== undefined;
     if (!hasScalarChanges && !hasTagChanges) {
-      return { data: attachTags(db, [existing])[0] };
+      return { data: (await attachTags(db, [existing]))[0]! };
     }
 
-    withTransaction(db, () => {
+    await withTransaction(db, async (tx) => {
       if (hasScalarChanges) {
         sets.push('updated_at = @updated_at');
         params.updated_at = nowIso();
-        db.prepare(`UPDATE notes SET ${sets.join(', ')} WHERE id = @id`).run(params);
+        await tx.prepare(`UPDATE notes SET ${sets.join(', ')} WHERE id = @id`).run(params);
       } else {
-        db.prepare('UPDATE notes SET updated_at = ? WHERE id = ?').run(nowIso(), id);
+        await tx.prepare('UPDATE notes SET updated_at = ? WHERE id = ?').run(nowIso(), id);
       }
-      if (hasTagChanges) replaceNoteTags(db, id, body.tags ?? []);
+      if (hasTagChanges) await replaceNoteTags(tx, id, body.tags ?? []);
     });
 
-    const row = db.prepare('SELECT * FROM notes WHERE id = ?').get(id) as unknown as NoteRow;
-    return { data: attachTags(db, [row])[0] };
+    const row = await db.prepare<NoteRow>('SELECT * FROM notes WHERE id = ?').get(id);
+    return { data: (await attachTags(db, [row!]))[0]! };
   });
 
   app.delete('/api/notes/:id', async (request, reply) => {
     const { id } = parseOrThrow(idParamSchema, request.params);
-    const result = db.prepare('DELETE FROM notes WHERE id = ?').run(id);
+    const result = await db.prepare('DELETE FROM notes WHERE id = ?').run(id);
     if (result.changes === 0) throw AppError.notFound('便签');
     return reply.code(204).send();
   });
@@ -137,36 +141,38 @@ export function registerNoteRoutes(app: FastifyInstance, ctx: AppContext): void 
   app.post('/api/notes/:id/convert-to-task', async (request, reply) => {
     const { id } = parseOrThrow(idParamSchema, request.params);
     const body = parseOrThrow(convertNoteBodySchema, request.body ?? {});
-    const noteRow = db.prepare('SELECT * FROM notes WHERE id = ?').get(id) as unknown as NoteRow | undefined;
+    const noteRow = await db.prepare<NoteRow>('SELECT * FROM notes WHERE id = ?').get(id);
     if (!noteRow) throw AppError.notFound('便签');
 
     const taskId = randomUUID();
     const now = nowIso();
-    withTransaction(db, () => {
-      db.prepare(
-        `INSERT INTO tasks (id, title, description, status, priority, is_today_focus, due_date, sort_order, completed_at, source_note_id, source_event_id, created_at, updated_at)
-         VALUES (@id, @title, @description, 'todo', @priority, 0, @due_date, 0, NULL, @source_note_id, NULL, @created_at, @updated_at)`,
-      ).run({
-        id: taskId,
-        title: body.title ?? deriveTaskTitle(noteRow.title, noteRow.content),
-        description: noteRow.content,
-        priority: body.priority ?? 'medium',
-        due_date: body.due_date ?? null,
-        source_note_id: noteRow.id,
-        created_at: now,
-        updated_at: now,
-      });
+    await withTransaction(db, async (tx) => {
+      await tx
+        .prepare(
+          `INSERT INTO tasks (id, title, description, status, priority, is_today_focus, due_date, sort_order, completed_at, source_note_id, source_event_id, created_at, updated_at)
+           VALUES (@id, @title, @description, 'todo', @priority, 0, @due_date, 0, NULL, @source_note_id, NULL, @created_at, @updated_at)`,
+        )
+        .run({
+          id: taskId,
+          title: body.title ?? deriveTaskTitle(noteRow.title, noteRow.content),
+          description: noteRow.content,
+          priority: body.priority ?? 'medium',
+          due_date: body.due_date ?? null,
+          source_note_id: noteRow.id,
+          created_at: now,
+          updated_at: now,
+        });
       if (body.archive_note) {
-        db.prepare('UPDATE notes SET archived = 1, updated_at = ? WHERE id = ?').run(now, noteRow.id);
+        await tx.prepare('UPDATE notes SET archived = 1, updated_at = ? WHERE id = ?').run(now, noteRow.id);
       }
     });
 
-    const taskRow = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId) as unknown as TaskRow;
-    const freshNote = db.prepare('SELECT * FROM notes WHERE id = ?').get(noteRow.id) as unknown as NoteRow;
+    const taskRow = await db.prepare<TaskRow>('SELECT * FROM tasks WHERE id = ?').get(taskId);
+    const freshNote = await db.prepare<NoteRow>('SELECT * FROM notes WHERE id = ?').get(noteRow.id);
     return reply.code(201).send({
       data: {
-        task: mapTask(taskRow),
-        note: attachTags(db, [freshNote])[0],
+        task: mapTask(taskRow!),
+        note: (await attachTags(db, [freshNote!]))[0]!,
       },
     });
   });

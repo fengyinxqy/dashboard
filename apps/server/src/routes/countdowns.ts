@@ -14,8 +14,10 @@ export function registerCountdownRoutes(app: FastifyInstance, ctx: AppContext): 
   app.get('/api/countdowns', async (request) => {
     const query = parseOrThrow(countdownListQuerySchema, request.query);
     const whereSql = query.pinned !== undefined ? ' WHERE pinned = ?' : '';
-    const stmt = db.prepare(`SELECT * FROM countdowns${whereSql} ORDER BY pinned DESC, target_date ASC, created_at ASC`);
-    const rows = (query.pinned !== undefined ? stmt.all(query.pinned ? 1 : 0) : stmt.all()) as unknown as CountdownRow[];
+    const stmt = db.prepare<CountdownRow>(
+      `SELECT * FROM countdowns${whereSql} ORDER BY pinned DESC, target_date ASC, created_at ASC`,
+    );
+    const rows = query.pinned !== undefined ? await stmt.all(query.pinned ? 1 : 0) : await stmt.all();
     return { data: rows.map(withDays) };
   });
 
@@ -23,43 +25,47 @@ export function registerCountdownRoutes(app: FastifyInstance, ctx: AppContext): 
     const body = parseOrThrow(countdownCreateSchema, request.body ?? {});
     const id = randomUUID();
     const now = nowIso();
-    db.prepare(
-      `INSERT INTO countdowns (id, title, target_date, pinned, created_at, updated_at)
-       VALUES (@id, @title, @target_date, @pinned, @created_at, @updated_at)`,
-    ).run({
-      id,
-      title: body.title,
-      target_date: body.target_date,
-      pinned: body.pinned ? 1 : 0,
-      created_at: now,
-      updated_at: now,
-    });
-    const row = db.prepare('SELECT * FROM countdowns WHERE id = ?').get(id) as unknown as CountdownRow;
-    return reply.code(201).send({ data: withDays(row) });
+    await db
+      .prepare(
+        `INSERT INTO countdowns (id, title, target_date, pinned, created_at, updated_at)
+         VALUES (@id, @title, @target_date, @pinned, @created_at, @updated_at)`,
+      )
+      .run({
+        id,
+        title: body.title,
+        target_date: body.target_date,
+        pinned: body.pinned ? 1 : 0,
+        created_at: now,
+        updated_at: now,
+      });
+    const row = await db.prepare<CountdownRow>('SELECT * FROM countdowns WHERE id = ?').get(id);
+    return reply.code(201).send({ data: withDays(row!) });
   });
 
   app.patch('/api/countdowns/:id', async (request) => {
     const { id } = parseOrThrow(idParamSchema, request.params);
     const body = parseOrThrow(countdownUpdateSchema, request.body ?? {});
-    const existing = db.prepare('SELECT * FROM countdowns WHERE id = ?').get(id) as unknown as CountdownRow | undefined;
+    const existing = await db.prepare<CountdownRow>('SELECT * FROM countdowns WHERE id = ?').get(id);
     if (!existing) throw AppError.notFound('倒计时');
 
-    db.prepare(
-      `UPDATE countdowns SET title = @title, target_date = @target_date, pinned = @pinned, updated_at = @updated_at WHERE id = @id`,
-    ).run({
-      id,
-      title: body.title ?? existing.title,
-      target_date: body.target_date ?? existing.target_date,
-      pinned: body.pinned !== undefined ? (body.pinned ? 1 : 0) : existing.pinned,
-      updated_at: nowIso(),
-    });
-    const row = db.prepare('SELECT * FROM countdowns WHERE id = ?').get(id) as unknown as CountdownRow;
-    return { data: withDays(row) };
+    await db
+      .prepare(
+        `UPDATE countdowns SET title = @title, target_date = @target_date, pinned = @pinned, updated_at = @updated_at WHERE id = @id`,
+      )
+      .run({
+        id,
+        title: body.title ?? existing.title,
+        target_date: body.target_date ?? existing.target_date,
+        pinned: body.pinned !== undefined ? (body.pinned ? 1 : 0) : existing.pinned,
+        updated_at: nowIso(),
+      });
+    const row = await db.prepare<CountdownRow>('SELECT * FROM countdowns WHERE id = ?').get(id);
+    return { data: withDays(row!) };
   });
 
   app.delete('/api/countdowns/:id', async (request, reply) => {
     const { id } = parseOrThrow(idParamSchema, request.params);
-    const result = db.prepare('DELETE FROM countdowns WHERE id = ?').run(id);
+    const result = await db.prepare('DELETE FROM countdowns WHERE id = ?').run(id);
     if (result.changes === 0) throw AppError.notFound('倒计时');
     return reply.code(204).send();
   });

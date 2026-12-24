@@ -1,11 +1,10 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app';
-import { openDb, type Db } from '../src/db';
+import { createSqliteDb, openDb, type Db } from '../src/db';
 import { DEFAULT_QUICK_LINK_COUNT, DEFAULT_QUICK_LINK_GROUPS } from '../src/db/default-links';
 import { runMigrations } from '../src/db/migrate';
 import { addDays, todayLocal } from '../src/dates';
@@ -26,9 +25,9 @@ interface TestContext {
 let ctx: TestContext;
 let activeDispatcher: IssueDispatcher | null = null;
 
-beforeEach(() => {
+beforeEach(async () => {
   const dataDir = mkdtempSync(path.join(os.tmpdir(), 'dashboard-test-'));
-  const db = openDb(path.join(dataDir, 'dashboard.db'));
+  const db = await openDb(path.join(dataDir, 'dashboard.db'));
   activeDispatcher = null;
   const app = buildApp({
     db,
@@ -45,7 +44,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   await ctx.app.close();
-  ctx.db.close();
+  await ctx.db.close();
   rmSync(ctx.dataDir, { recursive: true, force: true });
 });
 
@@ -411,53 +410,53 @@ describe('高频导航', () => {
     expect(patched.body.data).toMatchObject({ title: 'GitHub 主页', icon: 'compass' });
   });
 
-  it('已有数据的 v4 老库升级到 v5 时补齐预置入口且不覆盖/不重复用户既有项', () => {
+  it('已有数据的 v4 老库升级到 v5 时补齐预置入口且不覆盖/不重复用户既有项', async () => {
     const upgradeDir = mkdtempSync(path.join(os.tmpdir(), 'dashboard-upgrade-'));
     const dbPath = path.join(upgradeDir, 'dashboard.db');
     try {
-      const legacyDb = new DatabaseSync(dbPath);
-      legacyDb.exec('PRAGMA foreign_keys = ON');
-      runMigrations(legacyDb, 4);
+      const legacyDb = createSqliteDb(dbPath);
+      await legacyDb.exec('PRAGMA foreign_keys = ON');
+      await runMigrations(legacyDb, 4);
       const now = '2026-12-20T00:00:00.000Z';
-      legacyDb
+      await legacyDb
         .prepare('INSERT INTO link_groups (id, name, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
         .run('user-group-custom', '我的常用', 0, now, now);
-      legacyDb
+      await legacyDb
         .prepare('INSERT INTO link_groups (id, name, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
         .run('user-group-dev', '开发效率', 1, now, now);
-      legacyDb
+      await legacyDb
         .prepare(
           'INSERT INTO links (id, group_id, title, url, icon, description, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
         )
         .run('user-link-intra', 'user-group-custom', '公司内网', 'https://intra.example.com', '', '内部门户', 0, now, now);
-      legacyDb
+      await legacyDb
         .prepare(
           'INSERT INTO links (id, group_id, title, url, icon, description, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
         )
         .run('user-link-gh', 'user-group-custom', '我的 GitHub', 'https://github.com/', 'bookmark', '个人收藏', 1, now, now);
-      legacyDb
+      await legacyDb
         .prepare(
           'INSERT INTO links (id, group_id, title, url, icon, description, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
         )
         .run('user-link-local', 'user-group-dev', '本地服务', 'http://localhost:3000', '', '调试', 0, now, now);
-      legacyDb.close();
+      await legacyDb.close();
 
       // 升级打开数据库，触发 v5 迁移
-      const upgradedDb = openDb(dbPath);
+      const upgradedDb = await openDb(dbPath);
       try {
-        const version = upgradedDb.prepare('PRAGMA user_version').get() as { user_version: number };
+        const version = (await upgradedDb.prepare('PRAGMA user_version').get()) as { user_version: number };
         expect(version.user_version).toBe(5);
 
-        const groups = upgradedDb
+        const groups = (await upgradedDb
           .prepare('SELECT id, name, sort_order FROM link_groups ORDER BY sort_order ASC, created_at ASC')
-          .all() as Array<{ id: string; name: string; sort_order: number }>;
+          .all()) as Array<{ id: string; name: string; sort_order: number }>;
         // 复用已有「开发效率」，新增「搜索与 AI」「资讯与影音」，总计 4 个分组
         expect(groups.map((g) => g.name)).toEqual(['我的常用', '开发效率', '搜索与 AI', '资讯与影音']);
         expect(groups.find((g) => g.name === '开发效率')?.id).toBe('user-group-dev');
 
-        const links = upgradedDb
+        const links = (await upgradedDb
           .prepare('SELECT id, group_id, title, url, icon, description, sort_order FROM links ORDER BY group_id ASC, sort_order ASC')
-          .all() as Array<{
+          .all()) as Array<{
             id: string;
             group_id: string | null;
             title: string;
@@ -488,51 +487,51 @@ describe('高频导航', () => {
 
         // 用户删除一条预置项后重启，不会再次被重新注入
         const zhihu = links.find((l) => l.title === '知乎')!;
-        upgradedDb.prepare('DELETE FROM links WHERE id = ?').run(zhihu.id);
+        await upgradedDb.prepare('DELETE FROM links WHERE id = ?').run(zhihu.id);
       } finally {
-        upgradedDb.close();
+        await upgradedDb.close();
       }
 
-      const reopenedDb = openDb(dbPath);
+      const reopenedDb = await openDb(dbPath);
       try {
-        const zhihuRow = reopenedDb.prepare("SELECT * FROM links WHERE title = '知乎'").get();
+        const zhihuRow = await reopenedDb.prepare("SELECT * FROM links WHERE title = '知乎'").get();
         expect(zhihuRow).toBeUndefined();
       } finally {
-        reopenedDb.close();
+        await reopenedDb.close();
       }
     } finally {
       rmSync(upgradeDir, { recursive: true, force: true });
     }
   });
 
-  it('老库升级时若某预置分类下入口均已存在则不创建空分组', () => {
+  it('老库升级时若某预置分类下入口均已存在则不创建空分组', async () => {
     const upgradeDir = mkdtempSync(path.join(os.tmpdir(), 'dashboard-upgrade-dedup-'));
     const dbPath = path.join(upgradeDir, 'dashboard.db');
     try {
-      const legacyDb = new DatabaseSync(dbPath);
-      legacyDb.exec('PRAGMA foreign_keys = ON');
-      runMigrations(legacyDb, 4);
+      const legacyDb = createSqliteDb(dbPath);
+      await legacyDb.exec('PRAGMA foreign_keys = ON');
+      await runMigrations(legacyDb, 4);
       const now = '2026-12-20T00:00:00.000Z';
-      legacyDb
+      await legacyDb
         .prepare(
           'INSERT INTO links (id, group_id, title, url, icon, description, sort_order, created_at, updated_at) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?)',
         )
         .run('u-baidu', '百度一下', 'http://baidu.com/', '', '', 0, now, now);
-      legacyDb
+      await legacyDb
         .prepare(
           'INSERT INTO links (id, group_id, title, url, icon, description, sort_order, created_at, updated_at) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?)',
         )
         .run('u-ds', 'DS', 'https://chat.deepseek.com/', '', '', 1, now, now);
-      legacyDb.close();
+      await legacyDb.close();
 
-      const upgradedDb = openDb(dbPath);
+      const upgradedDb = await openDb(dbPath);
       try {
         const groupNames = (
-          upgradedDb.prepare('SELECT name FROM link_groups ORDER BY sort_order ASC').all() as Array<{ name: string }>
+          (await upgradedDb.prepare('SELECT name FROM link_groups ORDER BY sort_order ASC').all()) as Array<{ name: string }>
         ).map((g) => g.name);
         expect(groupNames).toEqual(['开发效率', '资讯与影音']);
       } finally {
-        upgradedDb.close();
+        await upgradedDb.close();
       }
     } finally {
       rmSync(upgradeDir, { recursive: true, force: true });

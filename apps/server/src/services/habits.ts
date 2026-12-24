@@ -3,8 +3,10 @@ import type { Db } from '../db';
 import { mapHabit, type HabitRow } from '../db/mappers';
 import { addDays, todayLocal } from '../dates';
 
-export function loadHabitDates(db: Db, habitId: string): Set<string> {
-  const rows = db.prepare('SELECT date FROM habit_checkins WHERE habit_id = ?').all(habitId) as { date: string }[];
+export async function loadHabitDates(db: Db, habitId: string): Promise<Set<string>> {
+  const rows = await db
+    .prepare<{ date: string }>('SELECT date FROM habit_checkins WHERE habit_id = ?')
+    .all(habitId);
   return new Set(rows.map((r) => r.date));
 }
 
@@ -26,18 +28,22 @@ export interface HabitListOptions {
   today?: string;
 }
 
-export function listHabitsWithStats(db: Db, options: HabitListOptions): HabitWithStats[] {
+export async function listHabitsWithStats(db: Db, options: HabitListOptions): Promise<HabitWithStats[]> {
   const today = options.today ?? todayLocal();
-  const habits = db
-    .prepare(`SELECT * FROM habits ${options.includeArchived ? '' : 'WHERE archived = 0'} ORDER BY sort_order ASC, created_at ASC`)
-    .all() as unknown as HabitRow[];
+  const habits = await db
+    .prepare<HabitRow>(
+      `SELECT * FROM habits ${options.includeArchived ? '' : 'WHERE archived = 0'} ORDER BY sort_order ASC, created_at ASC`,
+    )
+    .all();
   if (habits.length === 0) return [];
 
   const ids = habits.map((h) => h.id);
   const placeholders = ids.map(() => '?').join(',');
-  const checkinRows = db
-    .prepare(`SELECT habit_id, date FROM habit_checkins WHERE habit_id IN (${placeholders}) ORDER BY date ASC`)
-    .all(...ids) as { habit_id: string; date: string }[];
+  const checkinRows = await db
+    .prepare<{ habit_id: string; date: string }>(
+      `SELECT habit_id, date FROM habit_checkins WHERE habit_id IN (${placeholders}) ORDER BY date ASC`,
+    )
+    .all(...ids);
 
   const datesByHabit = new Map<string, Set<string>>();
   const rangeByHabit = new Map<string, string[]>();

@@ -13,6 +13,7 @@ import {
   Star,
   Trash2,
 } from 'lucide-vue-next';
+import type { InputInst } from 'naive-ui';
 import {
   NButton,
   NEmpty,
@@ -25,7 +26,7 @@ import {
   NTooltip,
   useMessage,
 } from 'naive-ui';
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { api } from '@/api/endpoints';
 import HabitModal from '@/components/HabitModal.vue';
@@ -42,6 +43,8 @@ const focusOnly = ref(false);
 const searchQuery = ref(typeof route.query.q === 'string' ? route.query.q : '');
 const tasks = ref<Task[]>([]);
 const tasksLoading = ref(false);
+const quickTaskBarRef = ref<HTMLElement | null>(null);
+const quickTaskInputRef = ref<InputInst | null>(null);
 const quickTitle = ref('');
 const addingTask = ref(false);
 
@@ -119,6 +122,25 @@ async function loadHabits(): Promise<void> {
   }
 }
 
+function restoreQuickTaskFocus(): void {
+  const activeEl = document.activeElement;
+  const shouldRestore =
+    !activeEl ||
+    activeEl === document.body ||
+    activeEl === document.documentElement ||
+    Boolean(quickTaskBarRef.value?.contains(activeEl));
+  if (shouldRestore) {
+    quickTaskInputRef.value?.focus();
+  }
+}
+
+function handleQuickAddEnter(e: KeyboardEvent): void {
+  if (e.isComposing || e.keyCode === 229) return;
+  if (!(e.target instanceof HTMLInputElement)) return;
+  e.preventDefault();
+  void handleQuickAdd();
+}
+
 async function handleQuickAdd(): Promise<void> {
   const title = quickTitle.value.trim();
   if (!title || addingTask.value) return;
@@ -135,6 +157,8 @@ async function handleQuickAdd(): Promise<void> {
     message.error(err instanceof Error ? err.message : '创建任务失败');
   } finally {
     addingTask.value = false;
+    await nextTick();
+    restoreQuickTaskFocus();
   }
 }
 
@@ -311,12 +335,13 @@ onMounted(() => {
         </div>
       </div>
 
-      <div class="quick-bar">
+      <div ref="quickTaskBarRef" class="quick-bar">
         <NInput
+          ref="quickTaskInputRef"
           v-model:value="quickTitle"
           placeholder="快速添加一条任务，按回车创建…"
-          :disabled="addingTask"
-          @keyup.enter="handleQuickAdd"
+          :readonly="addingTask"
+          @keydown.enter="handleQuickAddEnter"
         />
         <NButton
           type="primary"

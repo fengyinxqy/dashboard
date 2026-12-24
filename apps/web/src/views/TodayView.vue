@@ -18,6 +18,7 @@ import {
   Sparkles,
   Star,
 } from 'lucide-vue-next';
+import type { InputInst } from 'naive-ui';
 import {
   NAlert,
   NButton,
@@ -28,7 +29,7 @@ import {
   NTooltip,
   useMessage,
 } from 'naive-ui';
-import { computed, onMounted, ref } from 'vue';
+import { computed, nextTick, onMounted, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { api } from '@/api/endpoints';
 import CountdownModal from '@/components/CountdownModal.vue';
@@ -53,6 +54,8 @@ const router = useRouter();
 const message = useMessage();
 
 // Quick inputs
+const quickTaskBarRef = ref<HTMLElement | null>(null);
+const quickTaskInputRef = ref<InputInst | null>(null);
 const quickTaskTitle = ref('');
 const quickTaskFocus = ref(false);
 const creatingTask = ref(false);
@@ -136,6 +139,25 @@ async function refresh(): Promise<void> {
   await dashboard.fetchToday({ silent: true });
 }
 
+function restoreQuickTaskFocus(): void {
+  const activeEl = document.activeElement;
+  const shouldRestore =
+    !activeEl ||
+    activeEl === document.body ||
+    activeEl === document.documentElement ||
+    Boolean(quickTaskBarRef.value?.contains(activeEl));
+  if (shouldRestore) {
+    quickTaskInputRef.value?.focus();
+  }
+}
+
+function handleQuickTaskEnter(e: KeyboardEvent): void {
+  if (e.isComposing || e.keyCode === 229) return;
+  if (!(e.target instanceof HTMLInputElement)) return;
+  e.preventDefault();
+  void handleQuickAddTask();
+}
+
 async function handleQuickAddTask(): Promise<void> {
   const title = quickTaskTitle.value.trim();
   if (!title || creatingTask.value) return;
@@ -154,6 +176,8 @@ async function handleQuickAddTask(): Promise<void> {
     message.error(err instanceof Error ? err.message : '添加任务失败');
   } finally {
     creatingTask.value = false;
+    await nextTick();
+    restoreQuickTaskFocus();
   }
 }
 
@@ -397,12 +421,13 @@ onMounted(() => {
             </div>
 
             <!-- Inline Quick Add -->
-            <div class="quick-task-bar">
+            <div ref="quickTaskBarRef" class="quick-task-bar">
               <NInput
+                ref="quickTaskInputRef"
                 v-model:value="quickTaskTitle"
                 placeholder="输入任务标题，回车直接加入今日待办…"
-                :disabled="creatingTask"
-                @keyup.enter="handleQuickAddTask"
+                :readonly="creatingTask"
+                @keydown.enter="handleQuickTaskEnter"
               >
                 <template #suffix>
                   <NTooltip trigger="hover">

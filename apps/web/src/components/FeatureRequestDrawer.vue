@@ -1,5 +1,10 @@
 <script setup lang="ts">
-import type { FeatureRequest, FeatureRequestStatus } from '@dashboard/shared';
+import {
+  FEATURE_REQUEST_ATTACHMENT_MIME_TYPES,
+  FEATURE_REQUEST_MAX_ATTACHMENTS,
+  type FeatureRequest,
+  type FeatureRequestStatus,
+} from '@dashboard/shared';
 import {
   AlertCircle,
   Check,
@@ -7,11 +12,14 @@ import {
   Clock,
   Copy,
   ExternalLink,
+  ImageOff,
+  ImagePlus,
   MessageSquarePlus,
   RefreshCw,
   RotateCcw,
   Send,
   Trash2,
+  X,
 } from 'lucide-vue-next';
 import {
   NAlert,
@@ -20,6 +28,8 @@ import {
   NDrawerContent,
   NEmpty,
   NFormItem,
+  NImage,
+  NImageGroup,
   NInput,
   NPopconfirm,
   NSkeleton,
@@ -30,6 +40,11 @@ import {
 import type { InputInst } from 'naive-ui';
 import { computed, nextTick, onUnmounted, reactive, ref, watch } from 'vue';
 import { api } from '@/api/endpoints';
+import {
+  formatFileSize,
+  usePastedImages,
+  type AddImagesResult,
+} from '@/composables/usePastedImages';
 import { formatRelativeTime } from '@/utils/date';
 
 const props = defineProps<{
@@ -43,6 +58,7 @@ const emit = defineEmits<{
 type StatusFilter = 'all' | FeatureRequestStatus;
 
 const PAGE_SIZE = 50;
+const IMAGE_ACCEPT = FEATURE_REQUEST_ATTACHMENT_MIME_TYPES.join(',');
 
 const message = useMessage();
 
@@ -52,8 +68,21 @@ const form = reactive({
 });
 
 const titleInputRef = ref<InputInst | null>(null);
+const fileInputRef = ref<HTMLInputElement | null>(null);
 const titleError = ref('');
 const submitting = ref(false);
+const isDraggingImages = ref(false);
+let dragDepth = 0;
+
+const {
+  images: pendingImages,
+  canAddMore,
+  addFiles,
+  handlePaste,
+  removeImage,
+  clearImages,
+  toAttachmentInputs,
+} = usePastedImages();
 
 const statusFilter = ref<StatusFilter>('all');
 const requests = ref<FeatureRequest[]>([]);
@@ -208,6 +237,83 @@ function handleTitleInput(): void {
   }
 }
 
+function reportImageAddResult(result: AddImagesResult, source: 'paste' | 'add'): void {
+  if (result.added.length > 0) {
+    const verb = source === 'paste' ? '已粘贴' : '已添加';
+    const tip = `${verb} ${result.added.length} 张图片`;
+    message.success(tip);
+    announce(tip);
+  }
+  for (const warning of result.warnings) {
+    message.warning(warning);
+    announce(warning);
+  }
+}
+
+function handleDescriptionPaste(event: ClipboardEvent): void {
+  if (submitting.value) return;
+  const result = handlePaste(event);
+  if (result.added.length > 0 || result.warnings.length > 0) {
+    reportImageAddResult(result, 'paste');
+  }
+}
+
+function triggerFilePicker(): void {
+  if (submitting.value || !canAddMore.value) return;
+  fileInputRef.value?.click();
+}
+
+function handleFileInputChange(event: Event): void {
+  const input = event.target as HTMLInputElement;
+  if (input.files && input.files.length > 0) {
+    reportImageAddResult(addFiles(input.files), 'add');
+  }
+  input.value = '';
+}
+
+function hasFileTransfer(event: DragEvent): boolean {
+  return Array.from(event.dataTransfer?.types ?? []).includes('Files');
+}
+
+function handleDragEnter(event: DragEvent): void {
+  if (submitting.value || !hasFileTransfer(event)) return;
+  event.preventDefault();
+  dragDepth += 1;
+  isDraggingImages.value = true;
+}
+
+function handleDragOver(event: DragEvent): void {
+  if (submitting.value || !hasFileTransfer(event)) return;
+  event.preventDefault();
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect = 'copy';
+  }
+}
+
+function handleDragLeave(): void {
+  if (!isDraggingImages.value) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) {
+    isDraggingImages.value = false;
+  }
+}
+
+function handleDrop(event: DragEvent): void {
+  dragDepth = 0;
+  isDraggingImages.value = false;
+  if (submitting.value) return;
+  const files = event.dataTransfer?.files;
+  if (!files || files.length === 0) return;
+  event.preventDefault();
+  reportImageAddResult(addFiles(files), 'add');
+}
+
+function handleRemovePendingImage(id: string, filename: string): void {
+  if (submitting.value) return;
+  removeImage(id);
+  announce(`已移除图片 ${filename}`);
+}
+
 function handleShortcutKeydown(e: KeyboardEvent): void {
   if (e.isComposing) return;
   if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -229,13 +335,16 @@ async function handleSubmit(): Promise<void> {
   submitting.value = true;
 
   try {
+    const attachments = await toAttachmentInputs();
     const created = await api.createFeatureRequest({
       title,
       description: form.description.trim() || undefined,
+      ...(attachments.length > 0 ? { attachments } : {}),
     });
 
     form.title = '';
     form.description = '';
+    clearImages();
 
     const matchesCurrentFilter =
       statusFilter.value === 'all' || statusFilter.value === created.status;
@@ -393,6 +502,8 @@ async function copyIdentifier(item: FeatureRequest): Promise<void> {
 watch(
   () => props.show,
   (visible) => {
+    dragDepth = 0;
+    isDraggingImages.value = false;
     if (visible) {
       titleError.value = '';
       void loadRequests();
@@ -459,15 +570,99 @@ onUnmounted(() => {
             </NFormItem>
 
             <NFormItem label="补充说明" :show-feedback="false">
-              <NInput
-                v-model:value="form.description"
-                name="description"
-                type="textarea"
-                :autosize="{ minRows: 3, maxRows: 7 }"
-                :maxlength="20000"
-                placeholder="补充使用场景、期望效果或问题复现步骤（可选）"
-                @keydown="handleShortcutKeydown"
-              />
+              <div
+                class="description-composer"
+                :class="{ 'is-dragging': isDraggingImages }"
+                @paste="handleDescriptionPaste"
+                @dragenter="handleDragEnter"
+                @dragover="handleDragOver"
+                @dragleave="handleDragLeave"
+                @drop="handleDrop"
+              >
+                <NInput
+                  v-model:value="form.description"
+                  name="description"
+                  type="textarea"
+                  :autosize="{ minRows: 3, maxRows: 7 }"
+                  :maxlength="20000"
+                  placeholder="补充使用场景、期望效果或复现步骤（支持直接 Ctrl+V 粘贴截图，可选）"
+                  @keydown="handleShortcutKeydown"
+                />
+
+                <div v-if="isDraggingImages" class="drop-overlay" aria-hidden="true">
+                  <ImagePlus :size="16" />
+                  <span>松开即可添加图片</span>
+                </div>
+
+                <div class="attachment-toolbar">
+                  <span class="attachment-hint">
+                    支持 <span class="kbd-hint">Ctrl</span> + <span class="kbd-hint">V</span> 粘贴截图或拖拽图片
+                    <span
+                      v-if="pendingImages.length > 0"
+                      class="attachment-counter tabular-nums"
+                    >
+                      · {{ pendingImages.length }} / {{ FEATURE_REQUEST_MAX_ATTACHMENTS }}
+                    </span>
+                  </span>
+
+                  <input
+                    ref="fileInputRef"
+                    type="file"
+                    :accept="IMAGE_ACCEPT"
+                    multiple
+                    class="sr-only"
+                    tabindex="-1"
+                    @change="handleFileInputChange"
+                  />
+                  <NButton
+                    size="tiny"
+                    quaternary
+                    attr-type="button"
+                    :disabled="submitting || !canAddMore"
+                    @click="triggerFilePicker"
+                  >
+                    <template #icon><ImagePlus :size="13" /></template>
+                    添加图片
+                  </NButton>
+                </div>
+
+                <div
+                  v-if="pendingImages.length > 0"
+                  class="pending-attachments"
+                  :class="{ 'is-disabled': submitting }"
+                  aria-label="待提交图片预览"
+                >
+                  <NImageGroup show-toolbar-tooltip>
+                    <div class="attachment-grid">
+                      <div
+                        v-for="img in pendingImages"
+                        :key="img.id"
+                        class="pending-thumb"
+                        :title="`${img.filename}（${formatFileSize(img.size)}）`"
+                      >
+                        <NImage
+                          :src="img.previewUrl"
+                          :alt="img.filename"
+                          object-fit="cover"
+                          :preview-disabled="submitting"
+                          show-toolbar-tooltip
+                          class="thumb-image"
+                        />
+                        <button
+                          type="button"
+                          class="thumb-remove-btn"
+                          :disabled="submitting"
+                          :aria-label="`移除图片 ${img.filename}`"
+                          :title="`移除 ${img.filename}`"
+                          @click.stop="handleRemovePendingImage(img.id, img.filename)"
+                        >
+                          <X :size="11" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                  </NImageGroup>
+                </div>
+              </div>
             </NFormItem>
 
             <div class="submit-footer">
@@ -601,6 +796,35 @@ onUnmounted(() => {
                 >
                   {{ expandedIds.has(item.id) ? '收起' : '展开全文' }}
                 </button>
+              </div>
+
+              <div v-if="item.attachments && item.attachments.length > 0" class="card-attachments">
+                <NImageGroup show-toolbar-tooltip>
+                  <div class="attachment-grid">
+                    <div
+                      v-for="att in item.attachments"
+                      :key="att.id"
+                      class="history-thumb"
+                      :title="`${att.filename}（${formatFileSize(att.size)}）`"
+                    >
+                      <NImage
+                        :src="att.url"
+                        :alt="att.filename"
+                        object-fit="cover"
+                        lazy
+                        show-toolbar-tooltip
+                        class="thumb-image"
+                      >
+                        <template #error>
+                          <div class="thumb-error" :title="`无法加载 ${att.filename}`">
+                            <ImageOff :size="15" aria-hidden="true" />
+                            <span>加载失败</span>
+                          </div>
+                        </template>
+                      </NImage>
+                    </div>
+                  </div>
+                </NImageGroup>
               </div>
 
               <div v-if="item.status === 'failed' && item.error" class="error-box" role="alert">
@@ -767,6 +991,174 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.description-composer {
+  position: relative;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-radius: var(--radius-sm);
+  transition: background-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.description-composer.is-dragging {
+  border-radius: 8px;
+}
+
+.drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  border-radius: 8px;
+  border: 1.5px dashed var(--accent);
+  background: var(--accent-soft);
+  backdrop-filter: blur(2px);
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  pointer-events: none;
+}
+
+.attachment-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.attachment-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.attachment-counter {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.pending-attachments {
+  padding-top: 2px;
+}
+
+.pending-attachments.is-disabled {
+  opacity: 0.6;
+  pointer-events: none;
+}
+
+.attachment-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pending-thumb,
+.history-thumb {
+  position: relative;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  overflow: hidden;
+  flex-shrink: 0;
+  transition: border-color 0.14s ease;
+}
+
+.pending-thumb {
+  width: 72px;
+  height: 72px;
+}
+
+.history-thumb {
+  width: 64px;
+  height: 64px;
+}
+
+.pending-thumb:hover,
+.history-thumb:hover {
+  border-color: var(--border-strong);
+}
+
+.thumb-image {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.thumb-image :deep(img) {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  cursor: zoom-in;
+}
+
+.thumb-remove-btn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  z-index: 2;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: rgba(24, 24, 27, 0.72);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.14s ease, background-color 0.14s ease;
+}
+
+.pending-thumb:hover .thumb-remove-btn,
+.pending-thumb:focus-within .thumb-remove-btn,
+.thumb-remove-btn:focus-visible {
+  opacity: 1;
+}
+
+.thumb-remove-btn:hover {
+  background: var(--danger);
+}
+
+.thumb-remove-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.thumb-remove-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+.card-attachments {
+  padding-top: 2px;
+}
+
+.thumb-error {
+  width: 100%;
+  height: 100%;
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-size: 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 4px;
+  text-align: center;
 }
 
 .submit-footer {
@@ -1127,6 +1519,12 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
+@media (hover: none) {
+  .thumb-remove-btn {
+    opacity: 1;
+  }
+}
+
 @media (max-width: 520px) {
   .shortcut-hint {
     display: none;
@@ -1138,6 +1536,10 @@ onUnmounted(() => {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .description-composer,
+  .pending-thumb,
+  .history-thumb,
+  .thumb-remove-btn,
   .request-card,
   .filter-pill,
   .copy-btn {

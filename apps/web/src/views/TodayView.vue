@@ -14,6 +14,7 @@ import {
   Hourglass,
   ListTodo,
   Pencil,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -45,6 +46,8 @@ import LinkModal from '@/components/LinkModal.vue';
 import TaskModal from '@/components/TaskModal.vue';
 import TodayWidgetFrame from '@/components/TodayWidgetFrame.vue';
 import { useDashboardStore } from '@/stores/dashboard';
+import { useFocusTimerStore } from '@/stores/focusTimer';
+import { useThemeStore } from '@/stores/theme';
 import { useTodayLayoutStore } from '@/stores/todayLayout';
 import {
   formatChineseDateFull,
@@ -55,6 +58,7 @@ import {
   isPastDate,
 } from '@/utils/date';
 import { extractNotePreview } from '@/utils/markdown';
+import { getMonogramChar, getMonogramStyle } from '@/utils/monogram';
 import {
   TODAY_GRID_COLS,
   TODAY_GRID_MARGIN,
@@ -63,6 +67,8 @@ import {
 
 const dashboard = useDashboardStore();
 const layoutStore = useTodayLayoutStore();
+const focusTimer = useFocusTimerStore();
+const themeStore = useThemeStore();
 const router = useRouter();
 const message = useMessage();
 
@@ -144,6 +150,32 @@ const fullDateLabel = computed(() => formatChineseDateFull(todayStr.value));
 
 const topFocusTasks = computed(() => (dashboard.data?.focus_tasks ?? []).slice(0, 3));
 
+const completedTodayCount = computed(() => dashboard.data?.today_completed.length ?? 0);
+const pendingTodayCount = computed(() => dashboard.data?.today_tasks.length ?? 0);
+const totalTodayTasks = computed(() => completedTodayCount.value + pendingTodayCount.value);
+const completionPercent = computed(() => {
+  if (totalTodayTasks.value === 0) return 0;
+  return Math.round((completedTodayCount.value / totalTodayTasks.value) * 100);
+});
+const overdueCount = computed(
+  () =>
+    (dashboard.data?.today_tasks ?? []).filter(
+      (t) => t.due_date !== null && t.due_date < todayStr.value,
+    ).length,
+);
+const completedFocusCount = computed(
+  () => (dashboard.data?.today_completed ?? []).filter((t) => t.is_today_focus).length,
+);
+const checkedHabitsCount = computed(
+  () => (dashboard.data?.habits ?? []).filter((h) => h.checked_today).length,
+);
+
+const hudProgressSegments = computed(() => {
+  const segCount = 8;
+  const filled = Math.round((completionPercent.value / 100) * segCount);
+  return Array.from({ length: segCount }, (_, idx) => idx < filled);
+});
+
 const allGroupsFlat = computed(() => dashboard.data?.link_groups ?? []);
 
 const linkTabs = computed(() => {
@@ -189,7 +221,7 @@ function hostnameOf(url: string): string {
 
 function countdownLabel(days: number): string {
   if (days === 0) return '就是今天';
-  if (days > 0) return `还有 ${days} 天`;
+  if (days > 0) return `剩 ${days} 天`;
   return `已过 ${Math.abs(days)} 天`;
 }
 
@@ -255,6 +287,19 @@ async function toggleTaskFocus(task: Task): Promise<void> {
     await refresh();
   } catch (err) {
     message.error(err instanceof Error ? err.message : '更新焦点状态失败');
+  }
+}
+
+function startFocusOnTask(task: Task): void {
+  focusTimer.setLinkedTask(task.id, task.title);
+  if (focusTimer.mode !== 'focus' && !focusTimer.isRunning) {
+    focusTimer.setModeAndDuration('focus', 25);
+  }
+  if (!focusTimer.isRunning) {
+    focusTimer.start();
+    message.success(`已关联并开始专注「${task.title}」`);
+  } else {
+    message.info(`已切换当前专注关联任务为「${task.title}」`);
   }
 }
 
@@ -356,17 +401,19 @@ onUnmounted(() => {
   <div class="page-container">
     <!-- Loading Skeleton -->
     <div v-if="dashboard.loading && !dashboard.data" class="skeleton-layout">
-      <div class="surface-card" style="padding: 18px 20px">
-        <NSkeleton text :repeat="2" />
+      <div class="hud-grid">
+        <div v-for="n in 4" :key="n" class="surface-card hud-tile">
+          <NSkeleton text :repeat="2" />
+        </div>
       </div>
       <div class="bento-grid">
         <div class="bento-col">
-          <div class="surface-card" style="padding: 20px"><NSkeleton text :repeat="6" /></div>
-          <div class="surface-card" style="padding: 20px"><NSkeleton text :repeat="4" /></div>
+          <div class="surface-card" style="padding: 18px"><NSkeleton text :repeat="6" /></div>
+          <div class="surface-card" style="padding: 18px"><NSkeleton text :repeat="4" /></div>
         </div>
         <div class="bento-col">
-          <div class="surface-card" style="padding: 20px"><NSkeleton text :repeat="4" /></div>
-          <div class="surface-card" style="padding: 20px"><NSkeleton text :repeat="5" /></div>
+          <div class="surface-card" style="padding: 18px"><NSkeleton text :repeat="4" /></div>
+          <div class="surface-card" style="padding: 18px"><NSkeleton text :repeat="5" /></div>
         </div>
       </div>
     </div>
@@ -379,108 +426,203 @@ onUnmounted(() => {
     >
       <div style="margin-bottom: 10px">{{ dashboard.error }}</div>
       <NButton size="small" @click="dashboard.fetchToday()">
-        <template #icon><RefreshCw :size="14" /></template>
+        <template #icon><RefreshCw :size="14" aria-hidden="true" /></template>
         重试连接
       </NButton>
     </NAlert>
 
     <!-- Main Daily Cockpit -->
     <template v-else-if="dashboard.data">
-      <!-- Top Status Strip -->
-      <header class="surface-card top-strip">
-        <div class="strip-head">
-          <div>
-            <div class="date-row">
-              <h1 class="greeting-title">{{ greeting }}</h1>
-              <span class="date-label">{{ fullDateLabel }}</span>
-            </div>
-            <div class="metrics-row tabular-nums">
-              <span>待办 {{ dashboard.data.today_tasks.length }}</span>
-              <span class="dot-sep">·</span>
-              <span>今日已完成 {{ dashboard.data.today_completed.length }}</span>
-              <span class="dot-sep">·</span>
-              <span>
-                专注 {{ dashboard.data.focus_summary.completed_sessions }} 次 ({{
-                  dashboard.data.focus_summary.focus_minutes
-                }}m)
-              </span>
-            </div>
+      <!-- Compact Command Header -->
+      <header class="cockpit-header">
+        <div class="cockpit-title-row">
+          <h1 class="greeting-title">{{ greeting }}</h1>
+          <span class="date-label tabular-nums">{{ fullDateLabel }}</span>
+        </div>
+
+        <div class="cockpit-actions">
+          <div class="segmented-control" role="group" aria-label="界面密度">
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ active: !themeStore.isCompact }"
+              :aria-pressed="!themeStore.isCompact"
+              @click="themeStore.setDensity('comfortable')"
+            >
+              舒适
+            </button>
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ active: themeStore.isCompact }"
+              :aria-pressed="themeStore.isCompact"
+              @click="themeStore.setDensity('compact')"
+            >
+              紧凑
+            </button>
           </div>
 
-          <div class="strip-actions">
-            <NTooltip v-if="!isCompactViewport && layoutStore.isCustomized" trigger="hover">
-              <template #trigger>
-                <NButton size="small" quaternary @click="handleResetLayout">
-                  <template #icon><RotateCcw :size="14" /></template>
-                  恢复默认布局
-                </NButton>
-              </template>
-              将各模块位置与大小重置为默认 7:5 布局
-            </NTooltip>
-            <NButton size="small" secondary @click="openCreateEventAt('09:00', '10:00')">
-              <template #icon><CalendarPlus :size="14" /></template>
-              排日程
-            </NButton>
-            <NButton size="small" type="primary" @click="openCreateTask(false)">
-              <template #icon><Plus :size="14" /></template>
-              新建任务
-            </NButton>
+          <NTooltip v-if="!isCompactViewport && layoutStore.isCustomized" trigger="hover">
+            <template #trigger>
+              <NButton size="small" quaternary @click="handleResetLayout">
+                <template #icon><RotateCcw :size="14" aria-hidden="true" /></template>
+                恢复布局
+              </NButton>
+            </template>
+            将各模块位置与大小重置为默认 7:5 布局
+          </NTooltip>
+
+          <NButton size="small" secondary @click="openCreateEventAt('09:00', '10:00')">
+            <template #icon><CalendarPlus :size="14" aria-hidden="true" /></template>
+            排日程
+          </NButton>
+          <NButton size="small" type="primary" @click="openCreateTask(false)">
+            <template #icon><Plus :size="14" aria-hidden="true" /></template>
+            新建任务
+          </NButton>
+        </div>
+      </header>
+
+      <!-- 4-Tile Compact HUD Strip -->
+      <section class="hud-grid" aria-label="今日关键指标">
+        <!-- Tile 1: Today Task Progress -->
+        <div class="surface-card hud-tile">
+          <div class="hud-head">
+            <span class="hud-label">今日待办进度</span>
+            <span v-if="overdueCount > 0" class="hud-alert tabular-nums">
+              {{ overdueCount }} 项逾期
+            </span>
+            <span v-else class="hud-ok tabular-nums">
+              习惯 {{ checkedHabitsCount }}/{{ dashboard.data.habits.length }}
+            </span>
+          </div>
+          <div class="hud-metric-row tabular-nums">
+            <strong class="hud-value">{{ completedTodayCount }} / {{ totalTodayTasks }}</strong>
+            <span class="hud-sub">{{ completionPercent }}%</span>
+          </div>
+          <div
+            class="hud-seg-bar"
+            role="progressbar"
+            :aria-valuenow="completionPercent"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            :aria-label="`今日待办已完成 ${completionPercent}%`"
+          >
+            <span
+              v-for="(filled, idx) in hudProgressSegments"
+              :key="idx"
+              class="hud-seg-cell"
+              :class="{ filled }"
+            />
           </div>
         </div>
 
-        <div class="strip-pills-row">
-          <!-- Top 3 Focus -->
-          <div class="focus-group">
-            <span class="strip-kicker">
-              <Star :size="12" />
-              今日焦点
+        <!-- Tile 2: Today Top Focus -->
+        <div class="surface-card hud-tile">
+          <div class="hud-head">
+            <span class="hud-label">
+              <Star :size="12" aria-hidden="true" />
+              今日核心焦点
             </span>
+            <button
+              v-if="topFocusTasks.length < 3"
+              type="button"
+              class="hud-link-btn"
+              @click="openCreateTask(true)"
+            >
+              + 添加
+            </button>
+            <span v-else class="hud-accent-text tabular-nums">
+              已完成 {{ completedFocusCount }} 项
+            </span>
+          </div>
+          <div v-if="topFocusTasks.length > 0" class="hud-list">
             <button
               v-for="task in topFocusTasks"
               :key="task.id"
               type="button"
-              class="focus-pill"
+              class="hud-focus-item"
+              title="点击标记完成"
               @click="toggleTaskStatus(task)"
-              title="点击完成此焦点任务"
             >
-              <Circle :size="13" class="focus-circle" />
-              <span class="focus-pill-text">{{ task.title }}</span>
-            </button>
-            <button
-              v-if="topFocusTasks.length < 3"
-              type="button"
-              class="pill-add"
-              @click="openCreateTask(true)"
-            >
-              <Plus :size="12" />
-              添加焦点
+              <Circle :size="12" class="hud-focus-circle" aria-hidden="true" />
+              <span class="hud-focus-text">{{ task.title }}</span>
             </button>
           </div>
-
-          <!-- Pinned Countdowns -->
-          <div class="countdown-group">
-            <RouterLink
-              v-for="cd in dashboard.data.countdowns"
-              :key="cd.id"
-              to="/calendar"
-              class="countdown-pill"
-              :class="{ urgent: cd.days_remaining >= 0 && cd.days_remaining <= 3 }"
-            >
-              <Hourglass :size="12" />
-              <span>{{ cd.title }}</span>
-              <strong class="tabular-nums">{{ countdownLabel(cd.days_remaining) }}</strong>
-            </RouterLink>
-            <button
-              type="button"
-              class="pill-add"
-              @click="countdownModalOpen = true"
-            >
-              <Plus :size="12" />
-              倒计时
+          <div v-else class="hud-empty-inline">
+            <span v-if="completedFocusCount > 0" class="hud-accent-text">
+              今日焦点已全部达成 ({{ completedFocusCount }})
+            </span>
+            <button v-else type="button" class="hud-link-btn" @click="openCreateTask(true)">
+              + 设定今日核心 3 件事
             </button>
           </div>
         </div>
-      </header>
+
+        <!-- Tile 3: Focus Timer Status -->
+        <div class="surface-card hud-tile" :class="{ 'hud-tile-active': focusTimer.isRunning }">
+          <div class="hud-head">
+            <span class="hud-label">
+              <Timer :size="12" aria-hidden="true" />
+              今日专注状态
+            </span>
+            <span v-if="focusTimer.isRunning" class="hud-live-badge">
+              <span class="live-dot" aria-hidden="true" />
+              {{ focusTimer.mode === 'focus' ? '专注中' : '休息中' }}
+            </span>
+            <span v-else class="hud-muted-text">待开始</span>
+          </div>
+          <div class="hud-metric-row tabular-nums">
+            <strong class="hud-value">{{ dashboard.data.focus_summary.focus_minutes }}m</strong>
+            <span class="hud-sub">已完成 {{ dashboard.data.focus_summary.completed_sessions }} 轮</span>
+          </div>
+          <div class="hud-foot tabular-nums">
+            <template v-if="focusTimer.isRunning">
+              <span class="hud-accent-text">
+                剩余 {{ focusTimer.formattedRemaining
+                }}{{ focusTimer.linkedTaskTitle ? ` · ${focusTimer.linkedTaskTitle}` : '' }}
+              </span>
+            </template>
+            <template v-else>
+              <span>{{ focusTimer.linkedTaskTitle || '可从下方任务一键关联开始' }}</span>
+            </template>
+          </div>
+        </div>
+
+        <!-- Tile 4: Pinned Countdowns -->
+        <div class="surface-card hud-tile">
+          <div class="hud-head">
+            <span class="hud-label">
+              <Hourglass :size="12" aria-hidden="true" />
+              重要节点倒计时
+            </span>
+            <button type="button" class="hud-link-btn" @click="countdownModalOpen = true">
+              + 新增
+            </button>
+          </div>
+          <div v-if="dashboard.data.countdowns.length > 0" class="hud-list">
+            <RouterLink
+              v-for="cd in dashboard.data.countdowns.slice(0, 3)"
+              :key="cd.id"
+              to="/calendar"
+              class="hud-cd-row"
+            >
+              <span class="hud-cd-name">{{ cd.title }}</span>
+              <strong
+                class="hud-cd-days tabular-nums"
+                :class="{ urgent: cd.days_remaining >= 0 && cd.days_remaining <= 3 }"
+              >
+                {{ countdownLabel(cd.days_remaining) }}
+              </strong>
+            </RouterLink>
+          </div>
+          <div v-else class="hud-empty-inline">
+            <button type="button" class="hud-link-btn" @click="countdownModalOpen = true">
+              + 添加重要节点倒计时
+            </button>
+          </div>
+        </div>
+      </section>
 
       <!-- 24-Col Direct Drag & Fine-Grain Resize Bento Grid -->
       <GridLayout
@@ -516,26 +658,31 @@ onUnmounted(() => {
           @moved="handleItemSettled"
           @resized="handleItemSettled"
         >
-          <TodayWidgetFrame :item="widgetItem" :is-compact-viewport="isCompactViewport">
+          <TodayWidgetFrame
+            :item="widgetItem"
+            :is-compact-viewport="isCompactViewport"
+            :class="{ 'is-focus-running': widgetItem.i === 'focus' && focusTimer.isRunning }"
+          >
             <template #title>
               <template v-if="widgetItem.i === 'tasks'">
-                <ListTodo :size="15" />
+                <ListTodo :size="15" aria-hidden="true" />
                 今日任务与习惯
+                <span class="title-count tabular-nums">({{ pendingTodayCount }})</span>
               </template>
               <template v-else-if="widgetItem.i === 'links'">
-                <Compass :size="15" />
+                <Compass :size="15" aria-hidden="true" />
                 高频快捷导航
               </template>
               <template v-else-if="widgetItem.i === 'focus'">
-                <Timer :size="15" />
+                <Timer :size="15" aria-hidden="true" />
                 专注番茄钟
               </template>
               <template v-else-if="widgetItem.i === 'timeline'">
-                <CalendarClock :size="15" />
+                <CalendarClock :size="15" aria-hidden="true" />
                 今日日程时间线
               </template>
               <template v-else-if="widgetItem.i === 'notes'">
-                <Sparkles :size="15" />
+                <Sparkles :size="15" aria-hidden="true" />
                 闪念收集箱
               </template>
             </template>
@@ -546,7 +693,7 @@ onUnmounted(() => {
               </RouterLink>
               <div v-else-if="widgetItem.i === 'links'" class="header-right">
                 <NButton size="tiny" quaternary @click="openCreateLink">
-                  <template #icon><Plus :size="13" /></template>
+                  <template #icon><Plus :size="13" aria-hidden="true" /></template>
                   添加
                 </NButton>
                 <RouterLink to="/links" class="more-link">管理 →</RouterLink>
@@ -555,8 +702,8 @@ onUnmounted(() => {
                 v-else-if="widgetItem.i === 'focus'"
                 class="section-meta tabular-nums focus-meta-text"
               >
-                今日 {{ dashboard.data.focus_summary.completed_sessions }} 次 ·
-                {{ dashboard.data.focus_summary.focus_minutes }} 分钟
+                今日 {{ dashboard.data.focus_summary.completed_sessions }} 轮 ·
+                {{ dashboard.data.focus_summary.focus_minutes }}m
               </span>
               <div v-else-if="widgetItem.i === 'timeline'" class="header-right">
                 <NButton
@@ -565,7 +712,7 @@ onUnmounted(() => {
                   :disabled="isPastToday"
                   @click="openCreateEventAt('09:00', '10:00')"
                 >
-                  <template #icon><Plus :size="13" /></template>
+                  <template #icon><Plus :size="13" aria-hidden="true" /></template>
                   排期
                 </NButton>
                 <RouterLink to="/calendar" class="more-link">周视图 →</RouterLink>
@@ -577,303 +724,355 @@ onUnmounted(() => {
 
             <!-- Module: Today Tasks & Habits -->
             <template v-if="widgetItem.i === 'tasks'">
-            <!-- Inline Quick Add -->
-            <div :ref="setQuickTaskBarRef" class="quick-task-bar">
-              <NInput
-                :ref="setQuickTaskInputRef"
-                v-model:value="quickTaskTitle"
-                placeholder="输入任务标题，回车直接加入今日待办…"
-                :readonly="creatingTask"
-                @keydown.enter="handleQuickTaskEnter"
-              >
-                <template #suffix>
-                  <NTooltip trigger="hover">
-                    <template #trigger>
-                      <button
-                        type="button"
-                        class="inline-star-btn"
-                        :class="{ active: quickTaskFocus }"
-                        @click="quickTaskFocus = !quickTaskFocus"
-                      >
-                        <Star :size="14" :fill="quickTaskFocus ? 'currentColor' : 'none'" />
-                      </button>
-                    </template>
-                    {{ quickTaskFocus ? '取消设为今日焦点' : '同时设为今日焦点' }}
-                  </NTooltip>
-                </template>
-              </NInput>
-              <NButton
-                type="primary"
-                secondary
-                :loading="creatingTask"
-                :disabled="!quickTaskTitle.trim()"
-                @click="handleQuickAddTask"
-              >
-                添加
-              </NButton>
-            </div>
-
-            <!-- Active Today Tasks -->
-            <div v-if="dashboard.data.today_tasks.length > 0" class="task-list">
-              <div
-                v-for="task in dashboard.data.today_tasks"
-                :key="task.id"
-                class="task-row"
-              >
-                <button
-                  type="button"
-                  class="task-check"
-                  title="标记完成"
-                  @click="toggleTaskStatus(task)"
+              <!-- Inline Quick Add -->
+              <div :ref="setQuickTaskBarRef" class="quick-task-bar">
+                <NInput
+                  :ref="setQuickTaskInputRef"
+                  v-model:value="quickTaskTitle"
+                  size="small"
+                  placeholder="输入任务标题，回车直接加入今日待办…"
+                  :readonly="creatingTask"
+                  @keydown.enter="handleQuickTaskEnter"
                 >
-                  <Circle :size="16" />
-                </button>
-
-                <button type="button" class="task-body" @click="openEditTask(task)">
-                  <span class="task-title">{{ task.title }}</span>
-                  <span class="task-meta">
-                    <span
-                      class="priority-dot"
-                      :class="`p-${task.priority}`"
-                      :title="`优先级：${task.priority}`"
-                    />
-                    <span
-                      v-if="task.due_date"
-                      class="due-text tabular-nums"
-                      :class="{ overdue: task.due_date < todayStr }"
-                    >
-                      {{ task.due_date === todayStr ? '今天' : formatShortDate(task.due_date) }}
-                    </span>
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  class="row-action-btn"
-                  :class="{ starred: task.is_today_focus }"
-                  :title="task.is_today_focus ? '移出今日焦点' : '设为今日焦点'"
-                  @click="toggleTaskFocus(task)"
-                >
-                  <Star :size="14" :fill="task.is_today_focus ? 'currentColor' : 'none'" />
-                </button>
-              </div>
-            </div>
-
-            <div v-else class="compact-empty">
-              <NEmpty size="small" description="今日待办已清空，保持节奏或添加新任务" />
-            </div>
-
-            <!-- Completed Today Collapsible -->
-            <div v-if="dashboard.data.today_completed.length > 0" class="completed-section">
-              <button
-                type="button"
-                class="completed-toggle"
-                @click="showCompleted = !showCompleted"
-              >
-                <CheckCircle2 :size="13" />
-                今日已完成 {{ dashboard.data.today_completed.length }} 项
-                <span>{{ showCompleted ? '收起' : '展开' }}</span>
-              </button>
-              <div v-if="showCompleted" class="completed-list">
-                <div
-                  v-for="task in dashboard.data.today_completed"
-                  :key="task.id"
-                  class="task-row done"
-                >
-                  <button
-                    type="button"
-                    class="task-check done"
-                    title="恢复为待办"
-                    @click="toggleTaskStatus(task)"
-                  >
-                    <CheckCircle2 :size="16" />
-                  </button>
-                  <span class="task-title done">{{ task.title }}</span>
-                </div>
-              </div>
-            </div>
-
-            <!-- Compact Habit Check-in Strip -->
-            <div class="habits-strip">
-              <div class="habits-strip-head">
-                <span class="habits-label">
-                  <Flame :size="13" />
-                  今日习惯打卡
-                </span>
-                <button type="button" class="text-action" @click="habitModalOpen = true">
-                  + 新增习惯
-                </button>
-              </div>
-              <div v-if="dashboard.data.habits.length > 0" class="habit-pills">
-                <button
-                  v-for="habit in dashboard.data.habits"
-                  :key="habit.id"
-                  type="button"
-                  class="habit-pill"
-                  :class="{ checked: habit.checked_today }"
-                  :style="{ '--habit-color': habit.color || '#059669' }"
-                  @click="toggleHabitToday(habit)"
-                >
-                  <span class="habit-indicator">
-                    <Check v-if="habit.checked_today" :size="11" />
-                  </span>
-                  <span class="habit-name">{{ habit.name }}</span>
-                  <span v-if="habit.streak > 0" class="habit-streak tabular-nums">
-                    {{ habit.streak }}天
-                  </span>
-                </button>
-              </div>
-              <div v-else class="habits-empty">
-                还没有设置每日习惯，点击右上角「+ 新增习惯」开始记录连续打卡。
-              </div>
-            </div>
-          </template>
-
-            <!-- Module: Quick Links -->
-            <template v-else-if="widgetItem.i === 'links'">
-            <div v-if="linkTabs.length > 1" class="link-tabs">
-              <button
-                v-for="tab in linkTabs"
-                :key="tab.id"
-                type="button"
-                class="link-tab"
-                :class="{ active: selectedLinkGroup === tab.id }"
-                @click="selectedLinkGroup = tab.id"
-              >
-                {{ tab.name }}
-                <span class="tab-count tabular-nums">{{ tab.count }}</span>
-              </button>
-            </div>
-
-            <div v-if="visibleLinks.length > 0" class="links-grid">
-              <div v-for="link in visibleLinks" :key="link.id" class="link-tile">
-                <a
-                  :href="link.url"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="link-anchor"
-                >
-                  <span class="link-monogram">{{ link.title.slice(0, 1).toUpperCase() }}</span>
-                  <span class="link-info">
-                    <span class="link-name">{{ link.title }}</span>
-                    <span class="link-host">{{ link.description || hostnameOf(link.url) }}</span>
-                  </span>
-                  <ExternalLink :size="12" class="link-ext" />
-                </a>
-                <button
-                  type="button"
-                  class="link-edit-btn"
-                  title="编辑书签"
-                  @click.stop="openEditLink(link)"
-                >
-                  <Pencil :size="12" />
-                </button>
-              </div>
-            </div>
-
-            <div v-else class="compact-empty">
-              <NEmpty size="small" description="暂无常用导航入口">
-                <template #extra>
-                  <NButton size="tiny" secondary @click="openCreateLink">添加第一个书签</NButton>
-                </template>
-              </NEmpty>
-            </div>
-          </template>
-
-            <!-- Module: Pomodoro Focus Timer -->
-            <template v-else-if="widgetItem.i === 'focus'">
-            <FocusTimerCard
-              embedded
-              :tasks="dashboard.data.today_tasks"
-              :completed-sessions="dashboard.data.focus_summary.completed_sessions"
-              :focus-minutes="dashboard.data.focus_summary.focus_minutes"
-            />
-          </template>
-
-            <!-- Module: Today Timeline -->
-            <template v-else-if="widgetItem.i === 'timeline'">
-            <DayTimelineCard
-              embedded
-              :date="todayStr"
-              :events="dashboard.data.events"
-              @create-at="openCreateEventAt"
-              @edit-event="openEditEvent"
-            />
-          </template>
-
-            <!-- Module: Quick Capture Inbox -->
-            <template v-else-if="widgetItem.i === 'notes'">
-            <div class="capture-box">
-              <NInput
-                v-model:value="quickNoteText"
-                type="textarea"
-                :autosize="{ minRows: 2, maxRows: 5 }"
-                placeholder="随时记录一个灵感、待跟进事项或 Markdown 片段…（Ctrl+Enter 保存）"
-                @keydown="handleNoteKeydown"
-              />
-              <div class="capture-footer">
-                <span class="capture-hint">支持 Markdown · Ctrl + Enter 速存</span>
+                  <template #suffix>
+                    <NTooltip trigger="hover">
+                      <template #trigger>
+                        <button
+                          type="button"
+                          class="inline-star-btn"
+                          :class="{ active: quickTaskFocus }"
+                          :aria-pressed="quickTaskFocus"
+                          :aria-label="quickTaskFocus ? '取消设为今日焦点' : '同时设为今日焦点'"
+                          @click="quickTaskFocus = !quickTaskFocus"
+                        >
+                          <Star
+                            :size="14"
+                            :fill="quickTaskFocus ? 'currentColor' : 'none'"
+                            aria-hidden="true"
+                          />
+                        </button>
+                      </template>
+                      {{ quickTaskFocus ? '取消设为今日焦点' : '同时设为今日焦点' }}
+                    </NTooltip>
+                  </template>
+                </NInput>
                 <NButton
                   size="small"
                   type="primary"
                   secondary
-                  :loading="savingNote"
-                  :disabled="!quickNoteText.trim()"
-                  @click="handleQuickCapture"
+                  :loading="creatingTask"
+                  :disabled="!quickTaskTitle.trim()"
+                  @click="handleQuickAddTask"
                 >
-                  <template #icon><Send :size="13" /></template>
-                  存入收集箱
+                  添加
                 </NButton>
               </div>
-            </div>
 
-            <div v-if="dashboard.data.recent_notes.length > 0" class="recent-notes">
-              <div
-                v-for="note in dashboard.data.recent_notes"
-                :key="note.id"
-                class="note-mini"
-              >
-                <button
-                  type="button"
-                  class="note-mini-body"
-                  @click="router.push({ path: '/notes', query: { id: note.id } })"
+              <!-- Active Today Tasks -->
+              <div v-if="dashboard.data.today_tasks.length > 0" class="task-list">
+                <div
+                  v-for="task in dashboard.data.today_tasks"
+                  :key="task.id"
+                  class="task-row"
+                  :class="`prio-${task.priority}`"
                 >
-                  <div class="note-mini-title">
-                    {{ note.title || extractNotePreview(note.content, 42) }}
-                  </div>
-                  <div v-if="note.title" class="note-mini-preview">
-                    {{ extractNotePreview(note.content, 68) }}
-                  </div>
-                  <div class="note-mini-meta">
-                    <span>{{ formatRelativeTime(note.updated_at) }}</span>
-                    <NTag
-                      v-for="tag in note.tags.slice(0, 2)"
-                      :key="tag"
-                      size="tiny"
-                      :bordered="false"
-                    >
-                      #{{ tag }}
-                    </NTag>
-                  </div>
-                </button>
-                <NTooltip trigger="hover">
-                  <template #trigger>
+                  <button
+                    type="button"
+                    class="task-check"
+                    :aria-label="`完成任务：${task.title}`"
+                    title="标记完成"
+                    @click="toggleTaskStatus(task)"
+                  >
+                    <Circle :size="15" aria-hidden="true" />
+                  </button>
+
+                  <button type="button" class="task-body" @click="openEditTask(task)">
+                    <span class="task-title">{{ task.title }}</span>
+                    <span class="task-meta">
+                      <span
+                        v-if="task.due_date"
+                        class="due-text tabular-nums"
+                        :class="{ overdue: task.due_date < todayStr }"
+                      >
+                        {{ task.due_date === todayStr ? '今天' : formatShortDate(task.due_date) }}
+                      </span>
+                    </span>
+                  </button>
+
+                  <div class="task-row-ops">
+                    <NTooltip trigger="hover">
+                      <template #trigger>
+                        <button
+                          type="button"
+                          class="row-action-btn row-focus-start"
+                          :class="{ active: focusTimer.linkedTaskId === task.id && focusTimer.isRunning }"
+                          :aria-label="`针对「${task.title}」开始专注`"
+                          @click="startFocusOnTask(task)"
+                        >
+                          <Play :size="12" aria-hidden="true" />
+                        </button>
+                      </template>
+                      关联此任务并开始专注
+                    </NTooltip>
+
                     <button
                       type="button"
-                      class="note-convert-btn"
-                      @click="handleConvertNote(note.id)"
+                      class="row-action-btn"
+                      :class="{ starred: task.is_today_focus }"
+                      :aria-pressed="task.is_today_focus"
+                      :aria-label="task.is_today_focus ? '移出今日焦点' : '设为今日焦点'"
+                      :title="task.is_today_focus ? '移出今日焦点' : '设为今日焦点'"
+                      @click="toggleTaskFocus(task)"
                     >
-                      <ArrowUpRight :size="14" />
+                      <Star
+                        :size="13"
+                        :fill="task.is_today_focus ? 'currentColor' : 'none'"
+                        aria-hidden="true"
+                      />
                     </button>
-                  </template>
-                  一键转为今日任务
-                </NTooltip>
+                  </div>
+                </div>
               </div>
-            </div>
-            <div v-else class="habits-empty" style="margin-top: 10px">
-              暂无闪念记录，先随手写下今天冒出来的想法吧。
-            </div>
-          </template>
+
+              <div v-else class="compact-empty">
+                <NEmpty size="small" description="今日待办已清空，保持节奏或添加新任务" />
+              </div>
+
+              <!-- Completed Today Collapsible -->
+              <div v-if="dashboard.data.today_completed.length > 0" class="completed-section">
+                <button
+                  type="button"
+                  class="completed-toggle"
+                  :aria-expanded="showCompleted"
+                  @click="showCompleted = !showCompleted"
+                >
+                  <CheckCircle2 :size="13" aria-hidden="true" />
+                  今日已完成 {{ dashboard.data.today_completed.length }} 项
+                  <span>{{ showCompleted ? '收起' : '展开' }}</span>
+                </button>
+                <div v-if="showCompleted" class="completed-list">
+                  <div
+                    v-for="task in dashboard.data.today_completed"
+                    :key="task.id"
+                    class="task-row done"
+                  >
+                    <button
+                      type="button"
+                      class="task-check done"
+                      :aria-label="`恢复任务：${task.title}`"
+                      title="恢复为待办"
+                      @click="toggleTaskStatus(task)"
+                    >
+                      <CheckCircle2 :size="15" aria-hidden="true" />
+                    </button>
+                    <span class="task-title done">{{ task.title }}</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Compact Habit Cards Strip -->
+              <div class="habits-strip">
+                <div class="habits-strip-head">
+                  <span class="habits-label">
+                    <Flame :size="13" aria-hidden="true" />
+                    今日习惯打卡
+                    <span class="habits-progress-meta tabular-nums">
+                      {{ checkedHabitsCount }}/{{ dashboard.data.habits.length }}
+                    </span>
+                  </span>
+                  <button type="button" class="text-action" @click="habitModalOpen = true">
+                    + 新增习惯
+                  </button>
+                </div>
+                <div v-if="dashboard.data.habits.length > 0" class="habit-cards">
+                  <button
+                    v-for="habit in dashboard.data.habits"
+                    :key="habit.id"
+                    type="button"
+                    class="habit-card"
+                    :class="{ checked: habit.checked_today }"
+                    :aria-pressed="habit.checked_today"
+                    :style="{ '--habit-color': habit.color || '#0F766E' }"
+                    @click="toggleHabitToday(habit)"
+                  >
+                    <div class="habit-card-top">
+                      <span class="habit-indicator" aria-hidden="true">
+                        <Check v-if="habit.checked_today" :size="10" />
+                      </span>
+                      <span class="habit-name">{{ habit.name }}</span>
+                      <span class="habit-streak tabular-nums">
+                        {{ habit.streak > 0 ? `${habit.streak}天` : '0天' }}
+                      </span>
+                    </div>
+                    <div class="habit-card-meta tabular-nums">
+                      <span>{{ habit.checked_today ? '今日已打卡' : '待打卡' }}</span>
+                      <span>目标 {{ habit.target_days_per_week }}天/周</span>
+                    </div>
+                  </button>
+                </div>
+                <div v-else class="habits-empty">
+                  还没有设置每日习惯，点击右上角「+ 新增习惯」开始记录连续打卡。
+                </div>
+              </div>
+            </template>
+
+            <!-- Module: Quick Links -->
+            <template v-else-if="widgetItem.i === 'links'">
+              <div v-if="linkTabs.length > 1" class="segmented-control link-tabs" role="tablist">
+                <button
+                  v-for="tab in linkTabs"
+                  :key="tab.id"
+                  type="button"
+                  role="tab"
+                  :aria-selected="selectedLinkGroup === tab.id"
+                  class="segmented-btn link-tab"
+                  :class="{ active: selectedLinkGroup === tab.id }"
+                  @click="selectedLinkGroup = tab.id"
+                >
+                  {{ tab.name }}
+                  <span class="tab-count tabular-nums">{{ tab.count }}</span>
+                </button>
+              </div>
+
+              <div v-if="visibleLinks.length > 0" class="links-grid">
+                <div v-for="link in visibleLinks" :key="link.id" class="link-tile">
+                  <a
+                    :href="link.url"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="link-anchor"
+                  >
+                    <span
+                      class="link-monogram"
+                      :style="getMonogramStyle(link.title || link.url)"
+                      aria-hidden="true"
+                    >
+                      {{ getMonogramChar(link.title) }}
+                    </span>
+                    <span class="link-info">
+                      <span class="link-name">{{ link.title }}</span>
+                      <span class="link-host">{{ link.description || hostnameOf(link.url) }}</span>
+                    </span>
+                    <ExternalLink :size="12" class="link-ext" aria-hidden="true" />
+                  </a>
+                  <button
+                    type="button"
+                    class="link-edit-btn"
+                    :aria-label="`编辑书签：${link.title}`"
+                    title="编辑书签"
+                    @click.stop="openEditLink(link)"
+                  >
+                    <Pencil :size="12" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+
+              <div v-else class="compact-empty">
+                <NEmpty size="small" description="暂无常用导航入口">
+                  <template #extra>
+                    <NButton size="tiny" secondary @click="openCreateLink">添加第一个书签</NButton>
+                  </template>
+                </NEmpty>
+              </div>
+            </template>
+
+            <!-- Module: Pomodoro Focus Timer -->
+            <template v-else-if="widgetItem.i === 'focus'">
+              <FocusTimerCard
+                embedded
+                :tasks="dashboard.data.today_tasks"
+                :completed-sessions="dashboard.data.focus_summary.completed_sessions"
+                :focus-minutes="dashboard.data.focus_summary.focus_minutes"
+              />
+            </template>
+
+            <!-- Module: Today Timeline -->
+            <template v-else-if="widgetItem.i === 'timeline'">
+              <DayTimelineCard
+                embedded
+                :date="todayStr"
+                :events="dashboard.data.events"
+                @create-at="openCreateEventAt"
+                @edit-event="openEditEvent"
+              />
+            </template>
+
+            <!-- Module: Quick Capture Inbox -->
+            <template v-else-if="widgetItem.i === 'notes'">
+              <div class="capture-box">
+                <NInput
+                  v-model:value="quickNoteText"
+                  type="textarea"
+                  size="small"
+                  :autosize="{ minRows: 2, maxRows: 4 }"
+                  placeholder="随时记录一个灵感、待跟进事项或 Markdown 片段…（Ctrl+Enter 保存）"
+                  @keydown="handleNoteKeydown"
+                />
+                <div class="capture-footer">
+                  <span class="capture-hint tabular-nums">
+                    <template v-if="quickNoteText.trim().length > 0">
+                      {{ quickNoteText.trim().length }} 字 · Ctrl+Enter 速存
+                    </template>
+                    <template v-else>支持 Markdown · Ctrl+Enter 速存</template>
+                  </span>
+                  <NButton
+                    size="tiny"
+                    type="primary"
+                    secondary
+                    :loading="savingNote"
+                    :disabled="!quickNoteText.trim()"
+                    @click="handleQuickCapture"
+                  >
+                    <template #icon><Send :size="12" aria-hidden="true" /></template>
+                    存入
+                  </NButton>
+                </div>
+              </div>
+
+              <div v-if="dashboard.data.recent_notes.length > 0" class="recent-notes">
+                <div v-for="note in dashboard.data.recent_notes" :key="note.id" class="note-mini">
+                  <button
+                    type="button"
+                    class="note-mini-body"
+                    @click="router.push({ path: '/notes', query: { id: note.id } })"
+                  >
+                    <div class="note-mini-title">
+                      {{ note.title || extractNotePreview(note.content, 42) }}
+                    </div>
+                    <div v-if="note.title" class="note-mini-preview">
+                      {{ extractNotePreview(note.content, 68) }}
+                    </div>
+                    <div class="note-mini-meta">
+                      <span>{{ formatRelativeTime(note.updated_at) }}</span>
+                      <NTag
+                        v-for="tag in note.tags.slice(0, 2)"
+                        :key="tag"
+                        size="tiny"
+                        :bordered="false"
+                      >
+                        #{{ tag }}
+                      </NTag>
+                    </div>
+                  </button>
+                  <NTooltip trigger="hover">
+                    <template #trigger>
+                      <button
+                        type="button"
+                        class="note-convert-btn"
+                        aria-label="一键转为今日任务"
+                        @click="handleConvertNote(note.id)"
+                      >
+                        <ArrowUpRight :size="14" aria-hidden="true" />
+                      </button>
+                    </template>
+                    一键转为今日任务
+                  </NTooltip>
+                </div>
+              </div>
+              <div v-else class="habits-empty" style="margin-top: 8px">
+                暂无闪念记录，先随手写下今天冒出来的想法吧。
+              </div>
+            </template>
           </TodayWidgetFrame>
         </GridItem>
       </GridLayout>
@@ -911,26 +1110,20 @@ onUnmounted(() => {
 .skeleton-layout {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: var(--section-gap);
 }
 
-.top-strip {
-  padding: 16px 20px;
-  margin-bottom: 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.strip-head {
+/* Compact Command Header */
+.cockpit-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 12px;
+  gap: 10px;
+  margin-bottom: var(--section-gap);
 }
 
-.date-row {
+.cockpit-title-row {
   display: flex;
   align-items: baseline;
   flex-wrap: wrap;
@@ -939,151 +1132,245 @@ onUnmounted(() => {
 
 .greeting-title {
   margin: 0;
-  font-size: 19px;
-  font-weight: 600;
-  letter-spacing: -0.02em;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  color: var(--text-primary);
 }
 
 .date-label {
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--text-secondary);
 }
 
-.metrics-row {
-  margin-top: 3px;
-  font-size: 12.5px;
-  color: var(--text-muted);
+.cockpit-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
-}
-
-.dot-sep {
-  opacity: 0.5;
-}
-
-.strip-actions {
-  display: flex;
-  align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
-.strip-pills-row {
+/* 4-Tile HUD Strip */
+.hud-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--section-gap);
+  margin-bottom: var(--section-gap);
+}
+
+.hud-tile {
+  padding: 11px 14px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  transition: border-color 0.16s ease;
+}
+
+.hud-tile-active {
+  border-color: var(--accent-border);
+}
+
+.hud-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--border-subtle);
+  gap: 8px;
+  font-size: 11.5px;
 }
 
-.focus-group,
-.countdown-group {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 7px;
-}
-
-.strip-kicker {
+.hud-label {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  font-size: 12px;
+  gap: 5px;
   font-weight: 600;
   color: var(--text-muted);
-  margin-right: 2px;
 }
 
-.focus-pill {
+.hud-alert {
+  color: var(--danger);
+  font-weight: 600;
+  font-size: 11px;
+}
+
+.hud-ok {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.hud-muted-text {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.hud-accent-text {
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 11.5px;
+}
+
+.hud-live-badge {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  max-width: 240px;
-  padding: 4px 10px;
+  gap: 5px;
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 11px;
+}
+
+.live-dot {
+  width: 6px;
+  height: 6px;
   border-radius: 999px;
-  border: 1px solid var(--accent-border);
-  background: var(--accent-soft);
-  color: var(--text-primary);
-  font-size: 12.5px;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.hud-link-btn {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 0;
   cursor: pointer;
-  transition: background-color 0.14s ease;
 }
 
-.focus-pill:hover {
-  background: var(--bg-active);
+.hud-link-btn:hover {
+  text-decoration: underline;
 }
 
-.focus-circle {
+.hud-metric-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.hud-value {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+  color: var(--text-primary);
+}
+
+.hud-sub {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.hud-seg-bar {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 3px;
+  height: 5px;
+}
+
+.hud-seg-cell {
+  border-radius: 2px;
+  background: var(--bg-subtle);
+  transition: background-color 0.2s ease;
+}
+
+.hud-seg-cell.filled {
+  background: var(--accent);
+}
+
+.hud-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.hud-focus-item {
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  margin: 0 -4px;
+  border-radius: 5px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text-primary);
+  font-size: 12px;
+  transition: background-color 0.12s ease;
+}
+
+.hud-focus-item:hover {
+  background: var(--bg-subtle);
+}
+
+.hud-focus-circle {
   color: var(--accent);
   flex-shrink: 0;
 }
 
-.focus-pill-text {
+.hud-focus-text {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.countdown-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-subtle);
-  color: var(--text-secondary);
-  font-size: 12px;
-}
-
-.countdown-pill strong {
-  color: var(--text-primary);
-  font-weight: 600;
-}
-
-.countdown-pill.urgent {
-  border-color: rgba(180, 83, 9, 0.3);
-  background: var(--warning-soft);
-  color: var(--warning);
-}
-
-.countdown-pill.urgent strong {
-  color: var(--warning);
-}
-
-.pill-add {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px 9px;
-  border-radius: 999px;
-  border: 1px dashed var(--border-strong);
-  background: transparent;
+.hud-foot {
+  font-size: 11.5px;
   color: var(--text-muted);
-  font-size: 12px;
-  cursor: pointer;
-  transition: color 0.14s ease, border-color 0.14s ease;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.pill-add:hover {
+.hud-cd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  padding: 1px 0;
+}
+
+.hud-cd-row:hover .hud-cd-name {
+  color: var(--accent);
+}
+
+.hud-cd-name {
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud-cd-days {
+  font-size: 11.5px;
+  font-weight: 600;
   color: var(--text-primary);
-  border-color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.hud-cd-days.urgent {
+  color: var(--warning);
+}
+
+.hud-empty-inline {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 4px 0;
 }
 
 /* Bento Grid (Loading Skeleton + GridLayout Integration) */
 .bento-grid {
   display: grid;
   grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
-  gap: 16px;
+  gap: var(--section-gap);
   align-items: start;
 }
 
 .bento-col {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: var(--section-gap);
   min-width: 0;
 }
 
@@ -1102,7 +1389,10 @@ onUnmounted(() => {
 }
 
 .today-grid-layout :deep(.vgl-item) {
-  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), width 160ms ease, height 160ms ease;
+  transition:
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 160ms ease,
+    height 160ms ease;
 }
 
 .today-grid-layout :deep(.vgl-item--dragging),
@@ -1114,17 +1404,24 @@ onUnmounted(() => {
   border-radius: var(--radius-lg);
   border: 1.5px dashed var(--accent);
   box-sizing: border-box;
-  transition: transform 140ms ease, width 140ms ease, height 140ms ease;
+  transition:
+    transform 140ms ease,
+    width 140ms ease,
+    height 140ms ease;
 }
 
 .today-grid-layout :deep(.vgl-item--dragging .widget-frame) {
   border-color: var(--accent);
-  box-shadow: 0 18px 40px rgba(15, 23, 42, 0.16);
+  box-shadow: var(--shadow-elevated);
 }
 
 .today-grid-layout :deep(.vgl-item--resizing .widget-frame) {
   border-color: var(--accent);
-  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.12);
+  box-shadow: var(--shadow-elevated);
+}
+
+.today-grid-layout :deep(.is-focus-running) {
+  border-color: var(--accent-border);
 }
 
 .today-grid-layout :deep(.vgl-item--dragging .size-badge),
@@ -1166,7 +1463,7 @@ onUnmounted(() => {
   height: auto !important;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: var(--section-gap);
 }
 
 .today-grid-layout.is-compact-viewport :deep(.vgl-item) {
@@ -1176,12 +1473,22 @@ onUnmounted(() => {
   height: auto !important;
 }
 
+.title-count {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
 .focus-meta-text {
   white-space: nowrap;
 }
 
 @container (max-width: 340px) {
   .links-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .habit-cards {
     grid-template-columns: 1fr;
   }
 
@@ -1220,8 +1527,8 @@ onUnmounted(() => {
 /* Tasks */
 .quick-task-bar {
   display: flex;
-  gap: 8px;
-  margin-bottom: 12px;
+  gap: 6px;
+  margin-bottom: 10px;
 }
 
 .inline-star-btn {
@@ -1241,15 +1548,31 @@ onUnmounted(() => {
 .task-list {
   display: flex;
   flex-direction: column;
+  gap: 2px;
 }
 
 .task-row {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 8px 6px;
-  border-radius: 8px;
-  transition: background-color 0.12s ease;
+  gap: 9px;
+  padding: var(--row-pad-y) 8px;
+  border-radius: var(--radius-sm);
+  border-left: 3px solid transparent;
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.task-row.prio-high {
+  border-left-color: var(--danger);
+}
+
+.task-row.prio-medium {
+  border-left-color: var(--warning);
+}
+
+.task-row.prio-low {
+  border-left-color: var(--border-strong);
 }
 
 .task-row:hover {
@@ -1262,13 +1585,24 @@ onUnmounted(() => {
   color: var(--text-muted);
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  min-height: 22px;
   padding: 2px;
+  border-radius: 999px;
   cursor: pointer;
   flex-shrink: 0;
+  transition:
+    color 0.12s ease,
+    transform 0.12s ease;
 }
 
 .task-check:hover {
   color: var(--accent);
+}
+
+.task-check:active {
+  transform: scale(0.9);
 }
 
 .task-check.done {
@@ -1290,7 +1624,8 @@ onUnmounted(() => {
 }
 
 .task-title {
-  font-size: 13.5px;
+  font-size: 13px;
+  font-weight: 500;
   color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
@@ -1300,6 +1635,7 @@ onUnmounted(() => {
 .task-title.done {
   color: var(--text-muted);
   text-decoration: line-through;
+  font-weight: 400;
 }
 
 .task-meta {
@@ -1309,47 +1645,58 @@ onUnmounted(() => {
   flex-shrink: 0;
 }
 
-.priority-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-}
-
-.priority-dot.p-high {
-  background: var(--danger);
-}
-.priority-dot.p-medium {
-  background: var(--warning);
-}
-.priority-dot.p-low {
-  background: var(--border-strong);
-}
-
 .due-text {
-  font-size: 12px;
+  font-family: var(--font-mono);
+  font-size: 11px;
   color: var(--text-muted);
 }
 
 .due-text.overdue {
   color: var(--danger);
-  font-weight: 500;
+  font-weight: 600;
+}
+
+.task-row-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
 }
 
 .row-action-btn {
   border: none;
   background: transparent;
   color: var(--text-muted);
-  padding: 4px;
+  min-width: 24px;
+  min-height: 24px;
   border-radius: 6px;
   cursor: pointer;
   display: inline-flex;
-  opacity: 0.45;
-  transition: opacity 0.14s ease, color 0.14s ease;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition:
+    opacity 0.14s ease,
+    color 0.14s ease,
+    background-color 0.14s ease;
 }
 
 .task-row:hover .row-action-btn,
-.row-action-btn.starred {
+.task-row:focus-within .row-action-btn,
+.row-action-btn.starred,
+.row-action-btn.active {
   opacity: 1;
+}
+
+.row-action-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.row-focus-start:hover,
+.row-focus-start.active {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .row-action-btn.starred {
@@ -1383,13 +1730,13 @@ onUnmounted(() => {
 }
 
 .compact-empty {
-  padding: 18px 0;
+  padding: 16px 0;
 }
 
-/* Habits strip */
+/* Compact Habit Cards Strip */
 .habits-strip {
-  margin-top: 14px;
-  padding-top: 14px;
+  margin-top: 12px;
+  padding-top: 10px;
   border-top: 1px solid var(--border-subtle);
 }
 
@@ -1397,16 +1744,25 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 10px;
+  margin-bottom: 8px;
 }
 
 .habits-label {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--text-secondary);
+}
+
+.habits-progress-meta {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
 }
 
 .text-action {
@@ -1414,110 +1770,136 @@ onUnmounted(() => {
   background: transparent;
   color: var(--accent);
   font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
   padding: 0;
 }
 
-.habit-pills {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.habit-pill {
-  display: inline-flex;
-  align-items: center;
+.habit-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
   gap: 7px;
-  padding: 5px 11px;
-  border-radius: 999px;
+}
+
+.habit-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 10px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
-  background: var(--bg-subtle);
+  background: var(--bg-canvas);
   color: var(--text-primary);
-  font-size: 12.5px;
+  text-align: left;
   cursor: pointer;
-  transition: all 0.14s ease;
+  transition:
+    border-color 0.14s ease,
+    background-color 0.14s ease,
+    transform 0.12s ease;
 }
 
-.habit-pill:hover {
+.habit-card:hover {
   border-color: var(--habit-color);
 }
 
-.habit-pill.checked {
-  border-color: var(--habit-color);
-  background: color-mix(in srgb, var(--habit-color) 13%, var(--bg-surface));
+.habit-card:active {
+  transform: scale(0.985);
+}
+
+.habit-card.checked {
+  border-color: color-mix(in srgb, var(--habit-color) 42%, var(--border-subtle));
+  background: color-mix(in srgb, var(--habit-color) 11%, var(--bg-surface));
+}
+
+.habit-card-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 
 .habit-indicator {
-  width: 15px;
-  height: 15px;
+  width: 14px;
+  height: 14px;
   border-radius: 999px;
   border: 1.5px solid var(--habit-color);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   color: #ffffff;
+  flex-shrink: 0;
 }
 
-.habit-pill.checked .habit-indicator {
+.habit-card.checked .habit-indicator {
   background: var(--habit-color);
 }
 
+.habit-name {
+  flex: 1;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .habit-streak {
+  font-family: var(--font-mono);
   font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.habit-card.checked .habit-streak {
+  color: var(--habit-color);
+}
+
+.habit-card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
   color: var(--text-muted);
 }
 
 .habits-empty {
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--text-muted);
 }
 
 /* Quick Links */
 .link-tabs {
-  display: flex;
-  align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
+  align-self: flex-start;
 }
 
 .link-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 10px;
-  border-radius: 7px;
-  border: 1px solid transparent;
-  background: var(--bg-subtle);
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-}
-
-.link-tab.active {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent);
+  font-size: 11.5px;
+  padding: 3px 8px;
+  min-height: 24px;
 }
 
 .tab-count {
-  font-size: 11px;
+  font-size: 10.5px;
   opacity: 0.7;
 }
 
 .links-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 7px;
 }
 
 .link-tile {
   position: relative;
-  border-radius: 9px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
-  transition: border-color 0.14s ease, background-color 0.14s ease;
+  transition:
+    border-color 0.14s ease,
+    background-color 0.14s ease;
 }
 
 .link-tile:hover {
@@ -1528,20 +1910,17 @@ onUnmounted(() => {
 .link-anchor {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 9px 10px;
+  gap: 9px;
+  padding: 7px 9px;
   min-width: 0;
 }
 
 .link-monogram {
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-subtle);
-  color: var(--text-primary);
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 700;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1556,15 +1935,15 @@ onUnmounted(() => {
 }
 
 .link-name {
-  font-size: 13px;
-  font-weight: 500;
+  font-size: 12.5px;
+  font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .link-host {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -1584,9 +1963,9 @@ onUnmounted(() => {
 
 .link-edit-btn {
   position: absolute;
-  top: 5px;
-  right: 5px;
-  border: none;
+  top: 4px;
+  right: 4px;
+  border: 1px solid var(--border-subtle);
   background: var(--bg-surface);
   color: var(--text-muted);
   width: 22px;
@@ -1597,10 +1976,13 @@ onUnmounted(() => {
   justify-content: center;
   cursor: pointer;
   opacity: 0;
-  transition: opacity 0.14s ease, color 0.14s ease;
+  transition:
+    opacity 0.14s ease,
+    color 0.14s ease;
 }
 
-.link-tile:hover .link-edit-btn {
+.link-tile:hover .link-edit-btn,
+.link-tile:focus-within .link-edit-btn {
   opacity: 1;
 }
 
@@ -1612,7 +1994,7 @@ onUnmounted(() => {
 .capture-box {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .capture-footer {
@@ -1623,27 +2005,32 @@ onUnmounted(() => {
 }
 
 .capture-hint {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--text-muted);
 }
 
 .recent-notes {
-  margin-top: 12px;
-  padding-top: 10px;
+  margin-top: 10px;
+  padding-top: 8px;
   border-top: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
 }
 
 .note-mini {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 8px 10px;
-  border-radius: 8px;
+  padding: 7px 9px;
+  border-radius: var(--radius-md);
   background: var(--bg-canvas);
   border: 1px solid var(--border-subtle);
+  transition: border-color 0.12s ease;
+}
+
+.note-mini:hover {
+  border-color: var(--border-strong);
 }
 
 .note-mini-body {
@@ -1657,7 +2044,7 @@ onUnmounted(() => {
 }
 
 .note-mini-title {
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 500;
   color: var(--text-primary);
   white-space: nowrap;
@@ -1667,7 +2054,7 @@ onUnmounted(() => {
 
 .note-mini-preview {
   margin-top: 2px;
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
@@ -1687,8 +2074,8 @@ onUnmounted(() => {
   border: none;
   background: transparent;
   color: var(--text-muted);
-  width: 26px;
-  height: 26px;
+  min-width: 24px;
+  min-height: 24px;
   border-radius: 6px;
   display: inline-flex;
   align-items: center;
@@ -1702,8 +2089,20 @@ onUnmounted(() => {
   color: var(--accent);
 }
 
+@media (max-width: 1120px) {
+  .hud-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 1024px) {
   .bento-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 600px) {
+  .hud-grid {
     grid-template-columns: 1fr;
   }
 }

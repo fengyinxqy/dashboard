@@ -23,6 +23,7 @@ import {
 import { onMounted, ref } from 'vue';
 import { api } from '@/api/endpoints';
 import LinkModal from '@/components/LinkModal.vue';
+import { getMonogramChar, getMonogramStyle } from '@/utils/monogram';
 
 const message = useMessage();
 
@@ -257,11 +258,17 @@ onMounted(() => {
               rel="noopener noreferrer"
               class="bookmark-main"
             >
-              <span class="monogram">{{ link.title.slice(0, 1).toUpperCase() }}</span>
+              <span
+                class="monogram"
+                :style="getMonogramStyle(link.title || link.url)"
+                aria-hidden="true"
+              >
+                {{ getMonogramChar(link.title) }}
+              </span>
               <span class="bm-text">
                 <span class="bm-title">
-                  {{ link.title }}
-                  <ExternalLink :size="11" class="ext-icon" />
+                  <span class="bm-title-text">{{ link.title }}</span>
+                  <ExternalLink :size="11" class="ext-icon" aria-hidden="true" />
                 </span>
                 <span class="bm-sub">{{ link.description || hostnameOf(link.url) }}</span>
               </span>
@@ -325,11 +332,17 @@ onMounted(() => {
               rel="noopener noreferrer"
               class="bookmark-main"
             >
-              <span class="monogram">{{ link.title.slice(0, 1).toUpperCase() }}</span>
+              <span
+                class="monogram"
+                :style="getMonogramStyle(link.title || link.url)"
+                aria-hidden="true"
+              >
+                {{ getMonogramChar(link.title) }}
+              </span>
               <span class="bm-text">
                 <span class="bm-title">
-                  {{ link.title }}
-                  <ExternalLink :size="11" class="ext-icon" />
+                  <span class="bm-title-text">{{ link.title }}</span>
+                  <ExternalLink :size="11" class="ext-icon" aria-hidden="true" />
                 </span>
                 <span class="bm-sub">{{ link.description || hostnameOf(link.url) }}</span>
               </span>
@@ -425,11 +438,11 @@ onMounted(() => {
 .groups-stack {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: var(--section-gap);
 }
 
 .group-card {
-  padding: 18px 20px;
+  padding: var(--card-pad-y) var(--card-pad-x);
 }
 
 .group-head {
@@ -437,7 +450,7 @@ onMounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
 }
 
 .group-title-wrap {
@@ -468,7 +481,7 @@ onMounted(() => {
 
 .cards-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
   gap: 10px;
 }
 
@@ -477,11 +490,13 @@ onMounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 10px 12px;
-  border-radius: 9px;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
-  transition: border-color 0.14s ease, background-color 0.14s ease;
+  transition:
+    border-color 0.14s ease,
+    background-color 0.14s ease;
 }
 
 .bookmark-card:hover {
@@ -498,14 +513,11 @@ onMounted(() => {
 }
 
 .monogram {
-  width: 32px;
-  height: 32px;
-  border-radius: 8px;
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-subtle);
-  color: var(--text-primary);
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 700;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -520,11 +532,16 @@ onMounted(() => {
 }
 
 .bm-title {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 5px;
-  font-size: 13.5px;
-  font-weight: 500;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.bm-title-text {
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -536,7 +553,7 @@ onMounted(() => {
 }
 
 .bm-sub {
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -548,6 +565,13 @@ onMounted(() => {
   align-items: center;
   gap: 1px;
   flex-shrink: 0;
+  opacity: 0.45;
+  transition: opacity 0.14s ease;
+}
+
+.bookmark-card:hover .bm-actions,
+.bookmark-card:focus-within .bm-actions {
+  opacity: 1;
 }
 
 .icon-btn {

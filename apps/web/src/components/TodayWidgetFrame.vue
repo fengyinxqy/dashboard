@@ -99,11 +99,15 @@ function clearTextSelection(): void {
   height: 100%;
   min-width: 0;
   min-height: var(--widget-min-height, 190px);
-  padding: 16px 18px;
+  padding: var(--card-pad-y) var(--card-pad-x);
   container-type: inline-size;
   transition:
     border-color 0.16s ease,
     box-shadow 0.16s ease;
+}
+
+.widget-frame:hover {
+  border-color: var(--border-strong);
 }
 
 .widget-frame.is-compact-viewport {
@@ -115,8 +119,8 @@ function clearTextSelection(): void {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin: -6px -6px 10px;
-  padding: 6px 6px;
+  margin: -4px -5px 8px;
+  padding: 4px 5px;
   border-radius: var(--radius-sm);
   min-width: 0;
   flex-shrink: 0;

@@ -75,6 +75,30 @@ npm run branches:clean:apply   # 实际执行 git branch -d 删除
 - 可用 `node scripts/cleanup-merged-branches.mjs --base <ref>` 指定对比基线，`--fetch` 先执行 `git fetch --prune origin` 再扫描。
 - 约定：PR 合并后先移除对应 worktree，再运行 `npm run branches:clean` / `branches:clean:apply` 清理本地分支；远端分支建议在 GitHub 仓库设置中开启 `Delete head branches`（`delete_branch_on_merge`），随 PR 合并自动删除。
 
+## 部署到 Vercel
+
+Vercel 侧通过 Build Output API 部署：前端 `apps/web/dist` 作为静态资源，服务端 Fastify 应用由 esbuild 打成单个 Node Function（`api.func`），`/api/*` 路由到函数，其余 GET 回退 `index.html`。
+
+```bash
+npm run build:vercel   # 构建前端并把函数与静态资源写入 .vercel/output
+```
+
+仓库根目录的 `vercel.json` 已配置 `buildCommand: npm run build:vercel`、`installCommand: npm ci`、`fluid: true`，在 Vercel 导入仓库后无需额外填写 Framework / Output Directory（检测到 `.vercel/output` 即直接使用）。
+
+项目环境变量：
+
+| 变量 | 说明 |
+| --- | --- |
+| `DASHBOARD_BASIC_USER` / `DASHBOARD_BASIC_PASSWORD` | 同时设置后对整个站点启用 HTTP Basic 认证；部署到公网时强烈建议配置 |
+| `DATA_DIR` | SQLite 与附件目录，Vercel 上默认 `/tmp/dashboard`（见下方存储限制） |
+| `TZ` | 业务日期按本地时区计算，未设置时默认为 `Asia/Shanghai` |
+| `LOG_LEVEL` | 函数日志级别，默认 `error`（本地默认 `info`） |
+
+存储与功能限制（Vercel 无服务器运行时）：
+
+- Vercel 函数只有 `/tmp` 可写且实例随冷启动回收，**SQLite 数据与附件不持久**，多实例并发时各自持有独立数据库。可通过 `GET /api/export` 导出 JSON 备份、`POST /api/import?mode=replace` 导入恢复；如需可靠持久化，需要改用外部数据库/对象存储（如 Turso、Neon）并改造数据层，当前版本未接入。
+- 页面提需求依赖本机 `multica` CLI 自动创建 issue，Vercel 函数内不可用，提交的需求会被记录为 `failed`，需本地服务重试。
+
 ## 验证
 
 ```bash

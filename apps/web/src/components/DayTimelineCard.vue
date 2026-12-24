@@ -261,6 +261,7 @@ function handleSlotClick(hour: number): void {
 .timeline-scroll {
   max-height: 292px;
   overflow-y: auto;
+  padding-top: 6px;
   padding-right: 4px;
 }
 

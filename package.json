@@ -8,13 +8,14 @@
     "packages/*"
   ],
   "scripts": {
-    "dev": "concurrently -k -n server,web \"npm:dev:server\" \"npm:dev:web\"",
-    "dev:server": "npm run dev -w @dashboard/server",
-    "dev:web": "npm run dev -w @dashboard/web --if-present",
-    "build": "npm run build --workspaces --if-present",
+    "deps:ensure": "node scripts/worktree-deps.mjs || npm ci",
+    "dev": "npm run deps:ensure && concurrently -k -n server,web \"npm:dev:server\" \"npm:dev:web\"",
+    "dev:server": "npm run deps:ensure && npm run dev -w @dashboard/server",
+    "dev:web": "npm run deps:ensure && npm run dev -w @dashboard/web --if-present",
+    "build": "npm run deps:ensure && npm run build --workspaces --if-present",
     "start": "npm run build && npm run start -w @dashboard/server",
-    "test": "npm run test -w @dashboard/server",
-    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run deps:ensure && npm run test -w @dashboard/server",
+    "typecheck": "npm run deps:ensure && npm run typecheck --workspaces --if-present",
     "branches:clean": "node scripts/cleanup-merged-branches.mjs",
     "branches:clean:apply": "node scripts/cleanup-merged-branches.mjs --apply"
   },

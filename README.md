@@ -32,6 +32,20 @@ npm run typecheck    # TypeScript 严格类型检查
 
 生产形态下服务端同时托管 `/api` 与 `apps/web/dist`，非 `/api` 的 GET 请求回退到 `index.html`。
 
+## 任务 worktree 依赖复用
+
+在 linked worktree（包括 Multica 任务 worktree）中运行项目脚本时，会先执行 `npm run deps:ensure`，复用主工作区已安装的 `node_modules`，避免每次运行都重新 `npm ci`：
+
+- 若主工作区已安装依赖、`package-lock.json` 一致且安装未过期，则直接复用：优先以目录联接 / 符号链接接入（`@dashboard/*` 等 workspace 包重新指向当前 worktree 的源码目录）；运行环境禁止链接到工作区外时，回退为多线程快速复制已安装的 `node_modules`（Windows `robocopy /MT`），同样不重新安装。
+- 若主工作区依赖缺失、`package-lock.json` 不一致或已过期，则自动回退到当前 worktree 的 `npm ci`，保证依赖版本正确。
+- 在新机器/新环境首次使用前，先在主工作区执行一次 `npm install` 作为依赖来源；更新依赖版本后同样在主工作区重新安装。
+
+需要单独准备依赖（例如直接执行 `npx vitest`）时，先运行一次：
+
+```bash
+npm run deps:ensure
+```
+
 ## 存储与备份
 
 - 数据库：`data/dashboard.db`，启动时执行 `PRAGMA journal_mode=WAL`、`synchronous=NORMAL`、`foreign_keys=ON`、`busy_timeout=5000`。

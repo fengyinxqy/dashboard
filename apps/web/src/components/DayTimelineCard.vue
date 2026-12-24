@@ -11,6 +11,7 @@ import { isPastDate, pad2, timeToMinutes } from '@/utils/date';
 const props = defineProps<{
   date: string;
   events: Event[];
+  embedded?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -106,8 +107,11 @@ function handleSlotClick(hour: number): void {
 </script>
 
 <template>
-  <section class="surface-card timeline-card">
-    <div class="section-header">
+  <component
+    :is="embedded ? 'div' : 'section'"
+    :class="embedded ? 'timeline-embedded' : 'surface-card timeline-card'"
+  >
+    <div v-if="!embedded" class="section-header">
       <h2 class="section-title">
         <CalendarClock :size="15" />
         今日日程时间线
@@ -190,12 +194,25 @@ function handleSlotClick(hour: number): void {
       {{ isPastDay ? '历史日期仅支持查看已有日程' : '点击或按住竖向拖动空白处，快速安排今日时间块' }}
     </div>
     <div class="sr-only" aria-live="polite">{{ dragAnnouncement }}</div>
-  </section>
+  </component>
 </template>
 
 <style scoped>
 .timeline-card {
   padding: 18px 20px;
+}
+
+.timeline-embedded {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.timeline-embedded .timeline-scroll {
+  flex: 1;
+  min-height: 180px;
+  max-height: none;
 }
 
 .header-actions {

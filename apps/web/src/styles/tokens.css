@@ -294,3 +294,39 @@ button {
 ::-webkit-scrollbar-thumb:hover {
   background: var(--text-muted);
 }
+
+/* Global pointer cursor locks during Today layout drag / resize */
+:root.today-layout-cursor-grabbing,
+:root.today-layout-cursor-grabbing * {
+  cursor: grabbing !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}
+
+:root.today-layout-cursor-ew,
+:root.today-layout-cursor-ew * {
+  cursor: ew-resize !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}
+
+:root.today-layout-cursor-ns,
+:root.today-layout-cursor-ns * {
+  cursor: ns-resize !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}
+
+:root.today-layout-cursor-nwse,
+:root.today-layout-cursor-nwse * {
+  cursor: nwse-resize !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}
+
+:root.today-layout-cursor-nesw,
+:root.today-layout-cursor-nesw * {
+  cursor: nesw-resize !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}

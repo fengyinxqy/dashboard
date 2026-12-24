@@ -22,7 +22,14 @@ export const datetimeSchema = z.string().datetime({ offset: true });
 
 export const idSchema = z.string().min(1).max(64);
 
-export const titleSchema = z.string().trim().min(1, '标题不能为空').max(200, '标题不能超过 200 字');
+export const TITLE_MAX_LENGTH = 200;
+export const FEATURE_REQUEST_TITLE_MAX_LENGTH = TITLE_MAX_LENGTH;
+
+export const titleSchema = z
+  .string()
+  .trim()
+  .min(1, '标题不能为空')
+  .max(TITLE_MAX_LENGTH, `标题不能超过 ${TITLE_MAX_LENGTH} 字`);
 
 export const boolQuerySchema = z.enum(['true', 'false']).transform((v) => v === 'true');
 
@@ -568,6 +575,14 @@ export const dashboardQuerySchema = z
 
 export const idParamSchema = z.object({ id: idSchema }).strict();
 export const habitDateParamSchema = z.object({ id: idSchema, date: dateSchema }).strict();
+
+/** 附件 ID 只允许本服务生成的 UUID/短 ID 字符，防止路径拼接被注入 */
+export const featureRequestAttachmentParamSchema = z
+  .object({
+    id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, '需求 ID 格式非法'),
+    attachmentId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, '附件 ID 格式非法'),
+  })
+  .strict();
 
 // ---------- 导出 / 导入 ----------
 

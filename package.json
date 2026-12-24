@@ -14,7 +14,9 @@
     "build": "npm run build --workspaces --if-present",
     "start": "npm run build && npm run start -w @dashboard/server",
     "test": "npm run test -w @dashboard/server",
-    "typecheck": "npm run typecheck --workspaces --if-present"
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "branches:clean": "node scripts/cleanup-merged-branches.mjs",
+    "branches:clean:apply": "node scripts/cleanup-merged-branches.mjs --apply"
   },
   "devDependencies": {
     "concurrently": "^9.1.2"

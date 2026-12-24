@@ -2,6 +2,7 @@
 import {
   FEATURE_REQUEST_ATTACHMENT_MIME_TYPES,
   FEATURE_REQUEST_MAX_ATTACHMENTS,
+  FEATURE_REQUEST_TITLE_MAX_LENGTH,
   type FeatureRequest,
   type FeatureRequestStatus,
 } from '@dashboard/shared';
@@ -46,6 +47,11 @@ import {
   type AddImagesResult,
 } from '@/composables/usePastedImages';
 import { formatRelativeTime } from '@/utils/date';
+import {
+  formatFeatureRequestTitleCount,
+  formatTitleForAriaLabel,
+  validateFeatureRequestTitle,
+} from '@/utils/featureRequestTitle';
 
 const props = defineProps<{
   show: boolean;
@@ -231,8 +237,17 @@ function selectFilter(next: StatusFilter): void {
   void loadRequests();
 }
 
+function renderTitleCount({ value }: { value: string }): string {
+  return formatFeatureRequestTitleCount(value);
+}
+
 function handleTitleInput(): void {
-  if (titleError.value && form.title.trim()) {
+  const result = validateFeatureRequestTitle(form.title);
+  if (result.valid) {
+    titleError.value = '';
+  } else if (result.value.length > FEATURE_REQUEST_TITLE_MAX_LENGTH) {
+    titleError.value = result.error;
+  } else if (titleError.value && titleError.value !== '请先填写需求标题') {
     titleError.value = '';
   }
 }
@@ -315,7 +330,7 @@ function handleRemovePendingImage(id: string, filename: string): void {
 }
 
 function handleShortcutKeydown(e: KeyboardEvent): void {
-  if (e.isComposing) return;
+  if (e.isComposing || e.keyCode === 229) return;
   if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
     e.preventDefault();
     void handleSubmit();
@@ -324,13 +339,14 @@ function handleShortcutKeydown(e: KeyboardEvent): void {
 
 async function handleSubmit(): Promise<void> {
   if (submitting.value) return;
-  const title = form.title.trim();
-  if (!title) {
-    titleError.value = '请先填写需求标题';
-    announce('请先填写需求标题');
+  const validation = validateFeatureRequestTitle(form.title);
+  if (!validation.valid) {
+    titleError.value = validation.error;
+    announce(validation.error);
     titleInputRef.value?.focus();
     return;
   }
+  const title = validation.value;
   titleError.value = '';
   submitting.value = true;
 
@@ -559,11 +575,19 @@ onUnmounted(() => {
               <NInput
                 ref="titleInputRef"
                 v-model:value="form.title"
-                name="title"
+                type="textarea"
+                class="title-textarea"
                 placeholder="例如：今日工作台增加按优先级筛选"
-                :maxlength="200"
+                :autosize="{ minRows: 2, maxRows: 5 }"
+                :maxlength="FEATURE_REQUEST_TITLE_MAX_LENGTH"
                 show-count
-                :input-props="{ enterkeyhint: 'next', 'aria-invalid': titleError ? 'true' : undefined }"
+                :render-count="renderTitleCount"
+                :disabled="submitting"
+                :input-props="{
+                  name: 'title',
+                  enterkeyhint: 'enter',
+                  'aria-invalid': titleError ? 'true' : undefined,
+                }"
                 @input="handleTitleInput"
                 @keydown="handleShortcutKeydown"
               />
@@ -904,7 +928,7 @@ onUnmounted(() => {
                         attr-type="button"
                         class="delete-btn"
                         :loading="deletingIds.has(item.id)"
-                        :aria-label="`删除需求「${item.title}」`"
+                        :aria-label="`删除需求「${formatTitleForAriaLabel(item.title)}」`"
                       >
                         <template #icon><Trash2 :size="13" /></template>
                       </NButton>
@@ -991,6 +1015,14 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.title-textarea :deep(.n-input-wrapper) {
+  padding-bottom: 22px;
+}
+
+.title-textarea :deep(.n-input-word-count) {
+  font-variant-numeric: tabular-nums;
 }
 
 .description-composer {
@@ -1329,6 +1361,8 @@ onUnmounted(() => {
   font-weight: 600;
   color: var(--text-primary);
   line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   word-break: break-word;
   flex: 1;
   min-width: 0;

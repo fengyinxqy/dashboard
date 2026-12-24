@@ -22,6 +22,7 @@ import {
   Star,
   Timer,
 } from 'lucide-vue-next';
+import type { InputInst } from 'naive-ui';
 import {
   NAlert,
   NButton,
@@ -32,7 +33,7 @@ import {
   NTooltip,
   useMessage,
 } from 'naive-ui';
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue';
+import { type ComponentPublicInstance, computed, nextTick, onMounted, onUnmounted, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { api } from '@/api/endpoints';
 import CountdownModal from '@/components/CountdownModal.vue';
@@ -190,6 +191,16 @@ function handleKeyboardResize(id: TodayWidgetId, dw: number, dh: number): void {
 }
 
 // Quick inputs
+const quickTaskBarRef = ref<HTMLElement | null>(null);
+const quickTaskInputRef = ref<InputInst | null>(null);
+
+function setQuickTaskBarRef(el: Element | ComponentPublicInstance | null): void {
+  quickTaskBarRef.value = el instanceof HTMLElement ? el : null;
+}
+
+function setQuickTaskInputRef(el: Element | ComponentPublicInstance | null): void {
+  quickTaskInputRef.value = el ? (el as unknown as InputInst) : null;
+}
 const quickTaskTitle = ref('');
 const quickTaskFocus = ref(false);
 const creatingTask = ref(false);
@@ -274,6 +285,25 @@ async function refresh(): Promise<void> {
   await dashboard.fetchToday({ silent: true });
 }
 
+function restoreQuickTaskFocus(): void {
+  const activeEl = document.activeElement;
+  const shouldRestore =
+    !activeEl ||
+    activeEl === document.body ||
+    activeEl === document.documentElement ||
+    Boolean(quickTaskBarRef.value?.contains(activeEl));
+  if (shouldRestore) {
+    quickTaskInputRef.value?.focus();
+  }
+}
+
+function handleQuickTaskEnter(e: KeyboardEvent): void {
+  if (e.isComposing || e.keyCode === 229) return;
+  if (!(e.target instanceof HTMLInputElement)) return;
+  e.preventDefault();
+  void handleQuickAddTask();
+}
+
 async function handleQuickAddTask(): Promise<void> {
   const title = quickTaskTitle.value.trim();
   if (!title || creatingTask.value) return;
@@ -292,6 +322,8 @@ async function handleQuickAddTask(): Promise<void> {
     message.error(err instanceof Error ? err.message : '添加任务失败');
   } finally {
     creatingTask.value = false;
+    await nextTick();
+    restoreQuickTaskFocus();
   }
 }
 
@@ -682,12 +714,13 @@ onUnmounted(() => {
           <!-- Module: Today Tasks & Habits -->
           <template v-if="widgetItem.id === 'tasks'">
             <!-- Inline Quick Add -->
-            <div class="quick-task-bar">
+            <div :ref="setQuickTaskBarRef" class="quick-task-bar">
               <NInput
+                :ref="setQuickTaskInputRef"
                 v-model:value="quickTaskTitle"
                 placeholder="输入任务标题，回车直接加入今日待办…"
-                :disabled="creatingTask"
-                @keyup.enter="handleQuickAddTask"
+                :readonly="creatingTask"
+                @keydown.enter="handleQuickTaskEnter"
               >
                 <template #suffix>
                   <NTooltip trigger="hover">

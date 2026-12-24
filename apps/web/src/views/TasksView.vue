@@ -617,6 +617,7 @@ onMounted(() => {
 .task-table {
   display: flex;
   flex-direction: column;
+  gap: var(--list-gap);
 }
 
 .task-item {
@@ -624,10 +625,12 @@ onMounted(() => {
   align-items: flex-start;
   gap: 10px;
   padding: calc(var(--row-pad-y) + 2px) 10px;
-  border-top: 1px solid var(--border-subtle);
-  border-left: 3px solid transparent;
+  border: 1px solid var(--border-subtle);
+  border-left-width: 3px;
   border-radius: var(--radius-sm);
-  transition: background-color 0.12s ease;
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease;
 }
 
 .task-item.prio-high {
@@ -644,10 +647,6 @@ onMounted(() => {
 
 .task-item.done {
   border-left-color: var(--success);
-}
-
-.task-item:first-child {
-  border-top: none;
 }
 
 .task-item:hover {

@@ -1271,7 +1271,7 @@ onUnmounted(() => {
 .skeleton-list {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: var(--list-gap-lg);
 }
 
 .skeleton-card {
@@ -1294,7 +1294,7 @@ onUnmounted(() => {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: var(--list-gap-lg);
 }
 
 .request-card {

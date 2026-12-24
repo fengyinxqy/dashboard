@@ -642,9 +642,9 @@ onUnmounted(() => {
 
 .note-row {
   width: 100%;
-  border: 1px solid transparent;
-  border-left: 3px solid transparent;
-  background: transparent;
+  border: 1px solid var(--border-subtle);
+  border-left-width: 3px;
+  background: var(--bg-surface);
   border-radius: var(--radius-md);
   padding: 8px 10px;
   text-align: left;
@@ -655,13 +655,17 @@ onUnmounted(() => {
 }
 
 .note-row:hover {
-  background: var(--bg-hover);
+  background: var(--bg-subtle);
+  border-top-color: var(--border-strong);
+  border-right-color: var(--border-strong);
+  border-bottom-color: var(--border-strong);
 }
 
 .note-row.active {
   background: var(--bg-surface);
-  border-color: var(--border-subtle);
+  border-color: var(--accent-border);
   border-left-color: var(--accent);
+  box-shadow: var(--shadow-xs);
 }
 
 .note-row-head {

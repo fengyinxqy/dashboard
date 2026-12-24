@@ -1555,9 +1555,11 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: 9px;
-  padding: var(--row-pad-y) 8px;
+  padding: var(--row-pad-y) 10px;
+  border: 1px solid var(--border-subtle);
+  border-left-width: 3px;
   border-radius: var(--radius-sm);
-  border-left: 3px solid transparent;
+  background: var(--bg-surface);
   transition:
     background-color 0.12s ease,
     border-color 0.12s ease;
@@ -1573,6 +1575,10 @@ onUnmounted(() => {
 
 .task-row.prio-low {
   border-left-color: var(--border-strong);
+}
+
+.task-row.done {
+  border-left-color: var(--success);
 }
 
 .task-row:hover {

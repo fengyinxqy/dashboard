@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { CountdownWithDays, Event } from '@dashboard/shared';
+import type { CountdownWithDays, Event, Task } from '@dashboard/shared';
 import {
   ChevronLeft,
   ChevronRight,
@@ -17,6 +17,7 @@ import CountdownModal from '@/components/CountdownModal.vue';
 import EventModal from '@/components/EventModal.vue';
 import TimelineDragOverlay from '@/components/TimelineDragOverlay.vue';
 import { useTimelineDragSelect } from '@/composables/useTimelineDragSelect';
+import { useDashboardStore } from '@/stores/dashboard';
 import {
   addDays,
   formatChineseDateFull,
@@ -31,6 +32,7 @@ import {
 
 const route = useRoute();
 const message = useMessage();
+const dashboardStore = useDashboardStore();
 
 const START_HOUR = 7;
 const END_HOUR = 22;
@@ -201,6 +203,13 @@ function handleSlotClick(date: string, hour: number): void {
 function openEditEvent(ev: Event): void {
   editingEvent.value = ev;
   eventModalOpen.value = true;
+}
+
+function handleEventSaved(_event: Event, syncedTask?: Task | null): void {
+  void loadEvents();
+  if (syncedTask) {
+    void dashboardStore.fetchToday({ silent: true });
+  }
 }
 
 function openCreateCountdown(): void {
@@ -493,7 +502,7 @@ onMounted(() => {
       :default-date="defaultEventDate"
       :default-start-time="defaultEventStart"
       :default-end-time="defaultEventEnd"
-      @saved="loadEvents"
+      @saved="handleEventSaved"
       @deleted="loadEvents"
     />
 

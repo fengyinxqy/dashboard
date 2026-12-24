@@ -8,6 +8,7 @@ export const DEFAULT_PROJECT_ID = '4c1f83ee-828d-4be2-8341-6f0ab608dcfd';
 export const DEFAULT_WORKSPACE_ID = 'ab0c5ee1-a1d6-4a81-87b6-91a2019d112d';
 /** 默认领取人：开发小队（创建 issue 后由平台自动派发给小队并启动处理） */
 export const DEFAULT_ASSIGNEE_ID = 'dbc431f1-57c2-4632-83f5-c084020562c0';
+export const DEFAULT_MULTICA_SERVER_URL = 'https://api.multica.ai';
 const DISPATCH_TIMEOUT_MS = 30_000;
 const MAX_ERROR_LENGTH = 500;
 
@@ -217,4 +218,240 @@ export class MulticaCliDispatcher implements IssueDispatcher {
       }
     }
   }
+}
+
+export interface MulticaApiConfig {
+  serverUrl: string;
+  apiToken: string;
+  workspaceId: string | null;
+  projectId: string | null;
+  assigneeId: string | null;
+}
+
+export function resolveMulticaApiConfig(options: { searchDir: string }): MulticaApiConfig {
+  return {
+    serverUrl: (process.env.MULTICA_SERVER_URL?.trim() || DEFAULT_MULTICA_SERVER_URL).replace(/\/+$/, ''),
+    apiToken: process.env.MULTICA_API_TOKEN?.trim() || '',
+    workspaceId: process.env.MULTICA_WORKSPACE_ID?.trim() || DEFAULT_WORKSPACE_ID,
+    projectId: process.env.MULTICA_PROJECT_ID?.trim() || readProjectIdFromDisk(options.searchDir) || DEFAULT_PROJECT_ID,
+    assigneeId: process.env.MULTICA_ASSIGNEE_ID?.trim() || DEFAULT_ASSIGNEE_ID,
+  };
+}
+
+/** 是否配置了线上可用的 Multica API 令牌（Vercel 等无 CLI 环境依赖它自动领取） */
+export function hasMulticaApiToken(): boolean {
+  return Boolean(process.env.MULTICA_API_TOKEN?.trim());
+}
+
+type AssigneeType = 'member' | 'agent' | 'squad';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function extractErrorMessage(json: unknown): string | null {
+  if (!isRecord(json)) return null;
+  const error = json.error;
+  if (typeof error === 'string' && error.trim()) return error.trim();
+  if (isRecord(error) && typeof error.message === 'string' && error.message.trim()) return error.message.trim();
+  if (typeof json.message === 'string' && json.message.trim()) return json.message.trim();
+  return null;
+}
+
+function apiHeaders(config: MulticaApiConfig, extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${config.apiToken}`,
+    Accept: 'application/json',
+    'X-Client-Platform': 'cli',
+    ...extra,
+  };
+  if (config.workspaceId) headers['X-Workspace-Id'] = config.workspaceId;
+  return headers;
+}
+
+async function requestMulticaJson(
+  config: MulticaApiConfig,
+  pathname: string,
+  init: { method: string; headers?: Record<string, string>; body?: string | FormData },
+): Promise<unknown> {
+  let response: Response;
+  try {
+    response = await fetch(`${config.serverUrl}${pathname}`, {
+      ...init,
+      headers: apiHeaders(config, init.headers),
+      signal: AbortSignal.timeout(DISPATCH_TIMEOUT_MS),
+    });
+  } catch (error) {
+    if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+      throw new Error(`自动领取超时（${Math.round(DISPATCH_TIMEOUT_MS / 1000)} 秒未响应）`);
+    }
+    throw new Error(`无法连接 Multica API（${config.serverUrl}）：${error instanceof Error ? error.message : String(error)}`);
+  }
+  let text = '';
+  try {
+    text = await response.text();
+  } catch {
+    text = '';
+  }
+  let json: unknown = null;
+  if (text) {
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = null;
+    }
+  }
+  if (!response.ok) {
+    const detail = extractErrorMessage(json) ?? text ?? '';
+    throw new Error(`Multica API 请求失败（${response.status}）：${truncate(detail || response.statusText, MAX_ERROR_LENGTH)}`);
+  }
+  return json;
+}
+
+function findItemById(list: unknown, id: string): boolean {
+  if (!Array.isArray(list)) return false;
+  return list.some((item) => isRecord(item) && item.id === id);
+}
+
+function parseAttachmentRecord(json: unknown): Record<string, unknown> | null {
+  if (!isRecord(json)) return null;
+  const data = isRecord(json.data) ? json.data : null;
+  const candidates: unknown[] = [json.attachment, data?.attachment, data, json];
+  for (const candidate of candidates) {
+    if (isRecord(candidate)) return candidate;
+  }
+  return null;
+}
+
+function parseIssueRecord(json: unknown): ParsedIssue | null {
+  const candidates: unknown[] = [];
+  if (isRecord(json)) {
+    candidates.push(json, json.issue, json.data, isRecord(json.data) ? json.data.issue : undefined);
+  }
+  for (const candidate of candidates) {
+    if (!isRecord(candidate)) continue;
+    const id = typeof candidate.id === 'string' ? candidate.id : null;
+    const identifier = typeof candidate.identifier === 'string' ? candidate.identifier : null;
+    if (id && identifier) return { issueId: id, issueIdentifier: identifier };
+  }
+  return null;
+}
+
+interface UploadedAttachment {
+  id: string;
+  markdown: string;
+}
+
+export class MulticaApiDispatcher implements IssueDispatcher {
+  constructor(private readonly config: MulticaApiConfig) {}
+
+  async dispatch(input: IssueDispatchInput): Promise<IssueDispatchResult> {
+    const { apiToken, projectId, assigneeId } = this.config;
+    if (!apiToken) {
+      throw new Error('未配置 Multica API 令牌（请设置 MULTICA_API_TOKEN）');
+    }
+    if (!projectId) {
+      throw new Error('未配置 Multica 项目 ID（请设置 MULTICA_PROJECT_ID 或提供 .multica/project/resources.json）');
+    }
+    if (!assigneeId) {
+      throw new Error('未配置 Multica 领取人 ID（请设置 MULTICA_ASSIGNEE_ID）');
+    }
+
+    const assigneeType = await this.resolveAssigneeType(assigneeId);
+    const uploaded: UploadedAttachment[] = [];
+    for (const attachmentPath of input.attachments ?? []) {
+      uploaded.push(await this.uploadAttachment(attachmentPath));
+    }
+
+    let description = buildIssueDescription(input);
+    if (uploaded.length > 0) {
+      description += `\n\n${uploaded.map((item) => item.markdown).join('\n')}`;
+    }
+
+    const payload: Record<string, unknown> = {
+      title: input.title,
+      description,
+      project_id: projectId,
+      assignee_id: assigneeId,
+      assignee_type: assigneeType,
+    };
+    if (uploaded.length > 0) payload.attachment_ids = uploaded.map((item) => item.id);
+
+    let result: unknown;
+    try {
+      result = await requestMulticaJson(this.config, '/api/issues', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`创建 Multica issue 失败：${message}`);
+    }
+    const parsed = parseIssueRecord(result);
+    if (!parsed) {
+      throw new Error(`无法解析创建 issue 响应：${truncate(JSON.stringify(result ?? ''), MAX_ERROR_LENGTH)}`);
+    }
+    return parsed;
+  }
+
+  private async resolveAssigneeType(assigneeId: string): Promise<AssigneeType> {
+    const { workspaceId } = this.config;
+    const lookups: Array<{ type: AssigneeType; path: string }> = [];
+    if (workspaceId) {
+      lookups.push(
+        { type: 'member', path: `/api/workspaces/${encodeURIComponent(workspaceId)}/members` },
+        { type: 'agent', path: `/api/agents?workspace_id=${encodeURIComponent(workspaceId)}` },
+      );
+    }
+    lookups.push({ type: 'squad', path: '/api/squads' });
+    for (const lookup of lookups) {
+      let list: unknown;
+      try {
+        list = await requestMulticaJson(this.config, lookup.path, { method: 'GET' });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(`解析领取人失败：${message}`);
+      }
+      if (findItemById(list, assigneeId)) return lookup.type;
+    }
+    throw new Error(`未找到领取人（${assigneeId}），请检查 MULTICA_ASSIGNEE_ID`);
+  }
+
+  private async uploadAttachment(filePath: string): Promise<UploadedAttachment> {
+    const filename = path.basename(filePath);
+    let bytes: Buffer;
+    try {
+      bytes = readFileSync(filePath);
+    } catch (error) {
+      throw new Error(`读取附件失败（${filename}）：${error instanceof Error ? error.message : String(error)}`);
+    }
+    const form = new FormData();
+    form.append('file', new Blob([new Uint8Array(bytes)], { type: 'application/octet-stream' }), filename);
+    let result: unknown;
+    try {
+      result = await requestMulticaJson(this.config, '/api/upload-file', { method: 'POST', body: form });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`上传附件失败（${filename}）：${message}`);
+    }
+    const record = parseAttachmentRecord(result);
+    const id = record && typeof record.id === 'string' ? record.id : null;
+    if (!id) {
+      throw new Error(`无法解析附件上传响应：${truncate(JSON.stringify(result ?? ''), MAX_ERROR_LENGTH)}`);
+    }
+    const markdownUrl =
+      record && typeof record.markdown_url === 'string' && record.markdown_url.trim()
+        ? record.markdown_url.trim()
+        : `/api/attachments/${id}/download`;
+    return { id, markdown: `![${filename}](${markdownUrl})` };
+  }
+}
+
+/** 本地无 MULTICA_API_TOKEN 时继续使用 CLI；配置令牌后改用 HTTP API（Vercel 等无 CLI 环境必须配置令牌） */
+export function createMulticaDispatcher(options: { searchDir: string; workDir: string }): IssueDispatcher {
+  if (hasMulticaApiToken()) {
+    return new MulticaApiDispatcher(resolveMulticaApiConfig({ searchDir: options.searchDir }));
+  }
+  return new MulticaCliDispatcher(resolveMulticaCliConfig(options));
 }

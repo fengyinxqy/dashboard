@@ -107,14 +107,17 @@ npm run build:vercel   # 构建前端并把函数与静态资源写入 .vercel/o
 | `DATABASE_URL` | PostgreSQL 连接串（如 Neon），设置后数据持久化在 Postgres；也兼容 Vercel/Neon 集成写入的 `POSTGRES_URL` / `DATABASE_URL_UNPOOLED` / `POSTGRES_URL_NON_POOLING` |
 | `DASHBOARD_BASIC_USER` / `DASHBOARD_BASIC_PASSWORD` | 同时设置后对整个站点启用 HTTP Basic 认证；部署到公网时强烈建议配置 |
 | `DATA_DIR` | 本地数据库（SQLite 模式）与附件目录，Vercel 上默认 `/tmp/dashboard`（见下方存储限制） |
+| `MULTICA_API_TOKEN` | Multica 个人访问令牌（`mul_...`，即 `multica login --token` 使用的令牌）。配置后页面提需求通过 Multica HTTP API 自动创建 issue 并上传附件；Vercel 函数内无法使用本机 CLI，必须配置该变量才能自动领取 |
+| `MULTICA_SERVER_URL` | Multica API 地址，默认 `https://api.multica.ai` |
+| `MULTICA_WORKSPACE_ID` / `MULTICA_PROJECT_ID` / `MULTICA_ASSIGNEE_ID` | 可选，覆盖默认工作区、项目与领取人（小队/成员/Agent）；未设置时沿用内置默认值 |
 | `TZ` | 业务日期按本地时区计算，未设置时默认为 `Asia/Shanghai` |
 | `LOG_LEVEL` | 函数日志级别，默认 `error`（本地默认 `info`） |
 
 存储与功能限制（Vercel 无服务器运行时）：
 
 - 配置 `DATABASE_URL` 指向 Neon 等 PostgreSQL 后，业务数据（任务、便签、日程、习惯、导航等）持久化在数据库中；首次启动自动执行迁移并写入默认高频导航。
-- 函数本地只有 `/tmp` 可写且实例随冷启动回收，**提需求附件文件仍保存在 `/tmp/dashboard/attachments`，不跨实例持久**（元数据在数据库）；`GET /api/export` / `POST /api/import` 仍可用于 JSON 全量备份与恢复。
-- 页面提需求依赖本机 `multica` CLI 自动创建 issue，Vercel 函数内不可用，提交的需求会被记录为 `failed`，需本地服务重试。
+- 提需求附件的二进制与元数据均保存在数据库（`feature_request_attachments.data`，PostgreSQL `BYTEA`），`/tmp/dashboard/attachments` 仅作为当前实例的临时缓存，冷启动或重试时会自动从数据库回填；`GET /api/export` / `POST /api/import` 仍可用于 JSON 全量备份与恢复。
+- 页面提需求自动领取：配置 `MULTICA_API_TOKEN` 后由服务端直接调用 Multica HTTP API（解析领取人、上传附件、创建 issue），不再依赖本机 `multica` CLI；未配置令牌时提交的需求会被记录为 `failed` 并提示配置令牌，可后续点击「重试领取」。本地开发未设置 `MULTICA_API_TOKEN` 时仍沿用本机 `multica` CLI。
 - Vercel 新项目默认开启 Deployment Protection（Vercel Authentication），直接访问 `*.vercel.app` 会跳转登录 Vercel 账号。如需公网匿名访问，请先在 Vercel 项目 Settings → Deployment Protection 中调整保护策略，并同时配置 `DASHBOARD_BASIC_USER` / `DASHBOARD_BASIC_PASSWORD`。
 
 ## 验证

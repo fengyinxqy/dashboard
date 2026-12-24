@@ -13,6 +13,7 @@ const MIGRATIONS: Migration[] = [
   { version: 3, file: '003_feature_request_attachments.sql' },
   { version: 4, file: '004_task_source_event.sql' },
   { version: 5, run: seedDefaultQuickLinks },
+  { version: 6, file: '005_feature_request_attachment_data.sql' },
 ];
 
 /**
@@ -32,6 +33,7 @@ function readMigrationSql(file: string): string {
 function toPostgresDdl(sql: string): string {
   return sql
     .replace(/\)\s*WITHOUT\s+ROWID\s*;/gi, ');')
+    .replace(/\bBLOB\b/gi, 'BYTEA')
     .replace(
       /\bALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+(?!IF\s+NOT\s+EXISTS\b)/gi,
       'ALTER TABLE $1 ADD COLUMN IF NOT EXISTS ',

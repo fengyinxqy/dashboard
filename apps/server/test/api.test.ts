@@ -1,10 +1,13 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app';
 import { openDb, type Db } from '../src/db';
+import { DEFAULT_QUICK_LINK_COUNT, DEFAULT_QUICK_LINK_GROUPS } from '../src/db/default-links';
+import { runMigrations } from '../src/db/migrate';
 import { addDays, todayLocal } from '../src/dates';
 import type { IssueDispatchInput, IssueDispatcher } from '../src/services/multica-dispatcher';
 import {
@@ -355,8 +358,12 @@ describe('高频导航', () => {
     expect(ungrouped.body.data).toHaveLength(1);
     expect(ungrouped.body.data[0].title).toBe('未分组');
 
-    const reorderGroups = await call('PUT', '/api/link-groups/reorder', { ids: [g2.body.data.id, groupId] });
+    const presetGroupIds = DEFAULT_QUICK_LINK_GROUPS.map((g) => g.id);
+    const reorderGroups = await call('PUT', '/api/link-groups/reorder', {
+      ids: [g2.body.data.id, groupId, ...presetGroupIds],
+    });
     expect(reorderGroups.body.data[0].id).toBe(g2.body.data.id);
+    expect(reorderGroups.body.data[1].id).toBe(groupId);
 
     const reorderLinks = await call('PUT', '/api/links/reorder', {
       items: [
@@ -370,6 +377,166 @@ describe('高频导航', () => {
     expect(del.status).toBe(204);
     const linksAfter = await call('GET', '/api/links?group_id=');
     expect(linksAfter.body.data.map((l: { title: string }) => l.title).sort()).toEqual(['GitHub', '未分组']);
+  });
+
+  it('新库默认预置 3 个分类与 8 个高频导航入口，并在今日工作台与搜索中可见', async () => {
+    const dashboard = await call('GET', '/api/dashboard/today');
+    expect(dashboard.status).toBe(200);
+    const groups = dashboard.body.data.link_groups as Array<{
+      id: string;
+      name: string;
+      links: Array<{ id: string; title: string; url: string; icon: string; description: string }>;
+    }>;
+    expect(groups).toHaveLength(DEFAULT_QUICK_LINK_GROUPS.length);
+    const allLinks = groups.flatMap((g) => g.links);
+    expect(allLinks).toHaveLength(DEFAULT_QUICK_LINK_COUNT);
+    expect(allLinks.map((l) => l.title)).toEqual(
+      expect.arrayContaining(['GitHub', 'MDN Web Docs', '掘金', '百度', 'DeepSeek', '知乎', 'Bilibili', '微信读书']),
+    );
+    for (const link of allLinks) {
+      expect(link.url).toMatch(/^https:\/\//);
+      expect(link.icon.length).toBeGreaterThan(0);
+      expect(link.description.length).toBeGreaterThan(0);
+    }
+
+    const searchRes = await call('GET', '/api/search?q=Bilibili');
+    expect(searchRes.status).toBe(200);
+    expect(searchRes.body.data.links).toHaveLength(1);
+    expect(searchRes.body.data.links[0].url).toBe('https://www.bilibili.com');
+
+    // 支持沿用现有编辑与删除行为
+    const github = allLinks.find((l) => l.title === 'GitHub')!;
+    const patched = await call('PATCH', `/api/links/${github.id}`, { title: 'GitHub 主页', icon: 'compass' });
+    expect(patched.status).toBe(200);
+    expect(patched.body.data).toMatchObject({ title: 'GitHub 主页', icon: 'compass' });
+  });
+
+  it('已有数据的 v4 老库升级到 v5 时补齐预置入口且不覆盖/不重复用户既有项', () => {
+    const upgradeDir = mkdtempSync(path.join(os.tmpdir(), 'dashboard-upgrade-'));
+    const dbPath = path.join(upgradeDir, 'dashboard.db');
+    try {
+      const legacyDb = new DatabaseSync(dbPath);
+      legacyDb.exec('PRAGMA foreign_keys = ON');
+      runMigrations(legacyDb, 4);
+      const now = '2026-12-20T00:00:00.000Z';
+      legacyDb
+        .prepare('INSERT INTO link_groups (id, name, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
+        .run('user-group-custom', '我的常用', 0, now, now);
+      legacyDb
+        .prepare('INSERT INTO link_groups (id, name, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
+        .run('user-group-dev', '开发效率', 1, now, now);
+      legacyDb
+        .prepare(
+          'INSERT INTO links (id, group_id, title, url, icon, description, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run('user-link-intra', 'user-group-custom', '公司内网', 'https://intra.example.com', '', '内部门户', 0, now, now);
+      legacyDb
+        .prepare(
+          'INSERT INTO links (id, group_id, title, url, icon, description, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run('user-link-gh', 'user-group-custom', '我的 GitHub', 'https://github.com/', 'bookmark', '个人收藏', 1, now, now);
+      legacyDb
+        .prepare(
+          'INSERT INTO links (id, group_id, title, url, icon, description, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run('user-link-local', 'user-group-dev', '本地服务', 'http://localhost:3000', '', '调试', 0, now, now);
+      legacyDb.close();
+
+      // 升级打开数据库，触发 v5 迁移
+      const upgradedDb = openDb(dbPath);
+      try {
+        const version = upgradedDb.prepare('PRAGMA user_version').get() as { user_version: number };
+        expect(version.user_version).toBe(5);
+
+        const groups = upgradedDb
+          .prepare('SELECT id, name, sort_order FROM link_groups ORDER BY sort_order ASC, created_at ASC')
+          .all() as Array<{ id: string; name: string; sort_order: number }>;
+        // 复用已有「开发效率」，新增「搜索与 AI」「资讯与影音」，总计 4 个分组
+        expect(groups.map((g) => g.name)).toEqual(['我的常用', '开发效率', '搜索与 AI', '资讯与影音']);
+        expect(groups.find((g) => g.name === '开发效率')?.id).toBe('user-group-dev');
+
+        const links = upgradedDb
+          .prepare('SELECT id, group_id, title, url, icon, description, sort_order FROM links ORDER BY group_id ASC, sort_order ASC')
+          .all() as Array<{
+            id: string;
+            group_id: string | null;
+            title: string;
+            url: string;
+            icon: string;
+            description: string;
+            sort_order: number;
+          }>;
+        // 原有 3 条 + 补齐的 7 条（GitHub 已存在故不重复添加）= 10 条
+        expect(links).toHaveLength(3 + DEFAULT_QUICK_LINK_COUNT - 1);
+
+        // 用户原有条目完整保留，未被覆盖
+        expect(links.find((l) => l.id === 'user-link-gh')).toMatchObject({
+          group_id: 'user-group-custom',
+          title: '我的 GitHub',
+          url: 'https://github.com/',
+          icon: 'bookmark',
+          description: '个人收藏',
+        });
+        expect(links.find((l) => l.id === 'user-link-intra')).toMatchObject({
+          title: '公司内网',
+          url: 'https://intra.example.com',
+        });
+
+        // 复用分组中的新增预置项排在用户原有项之后
+        const devLinks = links.filter((l) => l.group_id === 'user-group-dev');
+        expect(devLinks.map((l) => l.title)).toEqual(['本地服务', 'MDN Web Docs', '掘金']);
+
+        // 用户删除一条预置项后重启，不会再次被重新注入
+        const zhihu = links.find((l) => l.title === '知乎')!;
+        upgradedDb.prepare('DELETE FROM links WHERE id = ?').run(zhihu.id);
+      } finally {
+        upgradedDb.close();
+      }
+
+      const reopenedDb = openDb(dbPath);
+      try {
+        const zhihuRow = reopenedDb.prepare("SELECT * FROM links WHERE title = '知乎'").get();
+        expect(zhihuRow).toBeUndefined();
+      } finally {
+        reopenedDb.close();
+      }
+    } finally {
+      rmSync(upgradeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('老库升级时若某预置分类下入口均已存在则不创建空分组', () => {
+    const upgradeDir = mkdtempSync(path.join(os.tmpdir(), 'dashboard-upgrade-dedup-'));
+    const dbPath = path.join(upgradeDir, 'dashboard.db');
+    try {
+      const legacyDb = new DatabaseSync(dbPath);
+      legacyDb.exec('PRAGMA foreign_keys = ON');
+      runMigrations(legacyDb, 4);
+      const now = '2026-12-20T00:00:00.000Z';
+      legacyDb
+        .prepare(
+          'INSERT INTO links (id, group_id, title, url, icon, description, sort_order, created_at, updated_at) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run('u-baidu', '百度一下', 'http://baidu.com/', '', '', 0, now, now);
+      legacyDb
+        .prepare(
+          'INSERT INTO links (id, group_id, title, url, icon, description, sort_order, created_at, updated_at) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run('u-ds', 'DS', 'https://chat.deepseek.com/', '', '', 1, now, now);
+      legacyDb.close();
+
+      const upgradedDb = openDb(dbPath);
+      try {
+        const groupNames = (
+          upgradedDb.prepare('SELECT name FROM link_groups ORDER BY sort_order ASC').all() as Array<{ name: string }>
+        ).map((g) => g.name);
+        expect(groupNames).toEqual(['开发效率', '资讯与影音']);
+      } finally {
+        upgradedDb.close();
+      }
+    } finally {
+      rmSync(upgradeDir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -403,8 +570,9 @@ describe('今日聚合与搜索', () => {
     expect(data.events).toHaveLength(1);
     expect(data.countdowns[0].days_remaining).toBe(5);
     expect(data.recent_notes).toHaveLength(1);
-    expect(data.link_groups).toHaveLength(1);
-    expect(data.link_groups[0].links).toHaveLength(1);
+    expect(data.link_groups).toHaveLength(DEFAULT_QUICK_LINK_GROUPS.length + 1);
+    const customGroup = data.link_groups.find((g: { id: string }) => g.id === group.body.data.id);
+    expect(customGroup.links).toHaveLength(1);
     expect(data.ungrouped_links).toHaveLength(1);
     expect(data.focus_summary).toEqual({ completed_sessions: 1, focus_minutes: 25 });
   });
@@ -459,7 +627,10 @@ describe('导出与导入', () => {
 
     const imported = await call('POST', '/api/import?mode=replace', exported.body);
     expect(imported.status).toBe(200);
-    expect(imported.body.data).toMatchObject({ mode: 'replace', counts: { tasks: 1, notes: 1, links: 1 } });
+    expect(imported.body.data).toMatchObject({
+      mode: 'replace',
+      counts: { tasks: 1, notes: 1, links: DEFAULT_QUICK_LINK_COUNT + 1 },
+    });
 
     const tasks = await call('GET', '/api/tasks');
     expect(tasks.body.data[0].id).toBe(seeded.task.id);

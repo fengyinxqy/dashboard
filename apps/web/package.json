@@ -12,6 +12,7 @@
   "dependencies": {
     "@dashboard/shared": "*",
     "dompurify": "^3.2.4",
+    "grid-layout-plus": "^1.1.1",
     "lucide-vue-next": "^0.475.0",
     "markdown-it": "^14.1.0",
     "naive-ui": "^2.41.0",

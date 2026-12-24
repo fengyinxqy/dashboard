@@ -1,14 +1,12 @@
+import type { Layout } from 'grid-layout-plus';
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 import {
+  clampWidgetItem,
   getDefaultTodayLayout,
-  getGridRowCount,
   isDefaultTodayLayout,
-  moveWidgetInLayout,
-  nudgeWidgetInLayout,
-  type ResizeDirection,
-  type ResizeResult,
-  resizeWidgetInLayout,
+  isTodayWidgetId,
+  LEGACY_TODAY_LAYOUT_STORAGE_KEY,
   sanitizeTodayLayout,
   serializeTodayLayout,
   sortLayoutReadingOrder,
@@ -22,9 +20,17 @@ function loadPersistedLayout(): TodayWidgetLayoutItem[] {
     return getDefaultTodayLayout();
   }
   try {
-    const raw = window.localStorage.getItem(TODAY_LAYOUT_STORAGE_KEY);
-    if (!raw) return getDefaultTodayLayout();
-    return sanitizeTodayLayout(JSON.parse(raw));
+    const rawV2 = window.localStorage.getItem(TODAY_LAYOUT_STORAGE_KEY);
+    if (rawV2) {
+      return sanitizeTodayLayout(JSON.parse(rawV2));
+    }
+    const rawV1 = window.localStorage.getItem(LEGACY_TODAY_LAYOUT_STORAGE_KEY);
+    if (rawV1) {
+      const migrated = sanitizeTodayLayout(JSON.parse(rawV1));
+      savePersistedLayout(migrated);
+      return migrated;
+    }
+    return getDefaultTodayLayout();
   } catch {
     return getDefaultTodayLayout();
   }
@@ -41,89 +47,70 @@ function savePersistedLayout(items: readonly TodayWidgetLayoutItem[]): void {
 
 export const useTodayLayoutStore = defineStore('todayLayout', () => {
   const items = ref<TodayWidgetLayoutItem[]>(loadPersistedLayout());
-  const editMode = ref(false);
 
   const orderedItems = computed(() => sortLayoutReadingOrder(items.value));
-  const totalRows = computed(() => getGridRowCount(items.value));
   const isCustomized = computed(() => !isDefaultTodayLayout(items.value));
 
   function getItem(id: TodayWidgetId): TodayWidgetLayoutItem | undefined {
-    return items.value.find((it) => it.id === id);
+    return items.value.find((it) => it.i === id);
   }
 
-  function commitLayout(next: TodayWidgetLayoutItem[]): void {
-    items.value = sortLayoutReadingOrder(next);
+  /**
+   * 同步并持久化来自 GridLayout 的最新布局（不打乱现有数组顺序，保证拖拽动画顺滑不断裂）。
+   */
+  function syncFromGridLayout(nextLayout?: Layout): void {
+    if (nextLayout && nextLayout !== items.value) {
+      const byId = new Map<TodayWidgetId, TodayWidgetLayoutItem>();
+      for (const raw of nextLayout) {
+        if (!isTodayWidgetId(raw.i)) continue;
+        byId.set(
+          raw.i,
+          clampWidgetItem({
+            i: raw.i,
+            x: raw.x,
+            y: raw.y,
+            w: raw.w,
+            h: raw.h,
+          }),
+        );
+      }
+
+      if (byId.size !== items.value.length) {
+        items.value = sanitizeTodayLayout({ version: 2, items: [...byId.values()] });
+      } else {
+        for (const cur of items.value) {
+          const next = byId.get(cur.i);
+          if (next) {
+            cur.x = next.x;
+            cur.y = next.y;
+            cur.w = next.w;
+            cur.h = next.h;
+          }
+        }
+      }
+    } else {
+      for (const cur of items.value) {
+        const clamped = clampWidgetItem(cur);
+        cur.x = clamped.x;
+        cur.y = clamped.y;
+        cur.w = clamped.w;
+        cur.h = clamped.h;
+      }
+    }
     savePersistedLayout(items.value);
   }
 
-  function moveWidget(id: TodayWidgetId, x: number, y: number): TodayWidgetLayoutItem[] {
-    const next = moveWidgetInLayout(items.value, id, x, y);
-    commitLayout(next);
-    return next;
-  }
-
-  function resizeWidget(
-    id: TodayWidgetId,
-    proposed: { x?: number; y?: number; w: number; h: number },
-    direction: ResizeDirection = 'se',
-  ): ResizeResult {
-    const result = resizeWidgetInLayout(items.value, id, proposed, direction);
-    commitLayout(result.items);
-    return result;
-  }
-
-  function nudgeWidget(id: TodayWidgetId, dx: number, dy: number): TodayWidgetLayoutItem[] {
-    const next = nudgeWidgetInLayout(items.value, id, dx, dy);
-    commitLayout(next);
-    return next;
-  }
-
-  function resizeWidgetByDelta(
-    id: TodayWidgetId,
-    dw: number,
-    dh: number,
-  ): ResizeResult | null {
-    const current = getItem(id);
-    if (!current) return null;
-    const direction: ResizeDirection = dw !== 0 && dh !== 0 ? 'se' : dw !== 0 ? 'e' : 's';
-    return resizeWidget(
-      id,
-      {
-        x: current.x,
-        y: current.y,
-        w: current.w + dw,
-        h: current.h + dh,
-      },
-      direction,
-    );
-  }
-
   function resetLayout(): void {
-    commitLayout(getDefaultTodayLayout());
-  }
-
-  function setEditMode(active: boolean): void {
-    editMode.value = active;
-  }
-
-  function toggleEditMode(): void {
-    editMode.value = !editMode.value;
+    items.value = getDefaultTodayLayout();
+    savePersistedLayout(items.value);
   }
 
   return {
     items,
     orderedItems,
-    totalRows,
-    editMode,
     isCustomized,
     getItem,
-    commitLayout,
-    moveWidget,
-    resizeWidget,
-    nudgeWidget,
-    resizeWidgetByDelta,
+    syncFromGridLayout,
     resetLayout,
-    setEditMode,
-    toggleEditMode,
   };
 });

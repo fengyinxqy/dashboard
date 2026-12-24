@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { Event, HabitWithStats, Link, Task } from '@dashboard/shared';
+import { GridItem, GridLayout, type Layout } from 'grid-layout-plus';
 import {
   ArrowUpRight,
   CalendarClock,
@@ -11,7 +12,6 @@ import {
   ExternalLink,
   Flame,
   Hourglass,
-  LayoutGrid,
   ListTodo,
   Pencil,
   Plus,
@@ -44,7 +44,6 @@ import HabitModal from '@/components/HabitModal.vue';
 import LinkModal from '@/components/LinkModal.vue';
 import TaskModal from '@/components/TaskModal.vue';
 import TodayWidgetFrame from '@/components/TodayWidgetFrame.vue';
-import { useTodayGridInteraction } from '@/composables/useTodayGridInteraction';
 import { useDashboardStore } from '@/stores/dashboard';
 import { useTodayLayoutStore } from '@/stores/todayLayout';
 import {
@@ -57,12 +56,9 @@ import {
 } from '@/utils/date';
 import { extractNotePreview } from '@/utils/markdown';
 import {
-  computeWidgetWeightPercent,
   TODAY_GRID_COLS,
-  TODAY_GRID_GAP,
+  TODAY_GRID_MARGIN,
   TODAY_GRID_ROW_HEIGHT,
-  TODAY_WIDGET_CONSTRAINTS,
-  type TodayWidgetId,
 } from '@/utils/todayLayout';
 
 const dashboard = useDashboardStore();
@@ -70,124 +66,40 @@ const layoutStore = useTodayLayoutStore();
 const router = useRouter();
 const message = useMessage();
 
-// Layout grid interaction & responsive state
-const bentoGridRef = ref<HTMLElement | null>(null);
+// Direct drag & fine-grain resize layout (grid-layout-plus)
 const isCompactViewport = ref(false);
-const layoutAnnouncement = ref('');
-let announceTimer: number | null = null;
 let compactMediaQuery: MediaQueryList | null = null;
 
-function announceLayout(text: string): void {
-  layoutAnnouncement.value = '';
-  if (announceTimer !== null) {
-    window.clearTimeout(announceTimer);
-  }
-  announceTimer = window.setTimeout(() => {
-    layoutAnnouncement.value = text;
-    announceTimer = null;
-  }, 60);
-}
-
-const {
-  displayItems,
-  activeId,
-  interactionMode,
-  activePlaceholder,
-  activeDragTransform,
-  activeGridRows,
-  limitState,
-  startDrag,
-  startResize,
-  cancelInteraction,
-} = useTodayGridInteraction({
-  gridRef: bentoGridRef,
-  items: computed(() => layoutStore.items),
-  onCommit: (nextItems) => {
-    layoutStore.commitLayout(nextItems);
+const GRID_RESIZE_OPTION = {
+  edges: {
+    right: '.vgl-item__resizer, .widget-resize-e',
+    bottom: '.vgl-item__resizer, .widget-resize-s',
+    left: false,
+    top: false,
   },
-  onAnnounce: announceLayout,
-});
+};
 
-const showGridGuides = computed(
-  () => !isCompactViewport.value && (layoutStore.editMode || interactionMode.value !== 'idle'),
+const renderedWidgets = computed(() =>
+  isCompactViewport.value ? layoutStore.orderedItems : layoutStore.items,
 );
 
-const bentoGridStyle = computed<Record<string, string>>(() => {
-  if (isCompactViewport.value) {
-    return {} as Record<string, string>;
-  }
-  return {
-    '--today-grid-cols': String(TODAY_GRID_COLS),
-    '--today-row-height': `${TODAY_GRID_ROW_HEIGHT}px`,
-    '--today-grid-gap': `${TODAY_GRID_GAP}px`,
-    gridTemplateRows: `repeat(${activeGridRows.value}, ${TODAY_GRID_ROW_HEIGHT}px)`,
-  };
-});
-
 function handleCompactMediaChange(ev?: MediaQueryListEvent): void {
-  const matches = ev ? ev.matches : Boolean(compactMediaQuery?.matches);
-  isCompactViewport.value = matches;
-  if (matches) {
-    cancelInteraction();
-    if (layoutStore.editMode) {
-      layoutStore.setEditMode(false);
-    }
-  }
+  isCompactViewport.value = ev ? ev.matches : Boolean(compactMediaQuery?.matches);
 }
 
-function handleToggleEditMode(): void {
-  if (isCompactViewport.value) {
-    message.info('当前屏幕较窄，请在桌面端宽屏下拖拽调整 12 列网格布局');
-    return;
-  }
-  layoutStore.toggleEditMode();
-  if (!layoutStore.editMode) {
-    cancelInteraction();
-  }
+function handleLayoutUpdated(nextLayout: Layout): void {
+  if (isCompactViewport.value) return;
+  layoutStore.syncFromGridLayout(nextLayout);
+}
+
+function handleItemSettled(): void {
+  if (isCompactViewport.value) return;
+  layoutStore.syncFromGridLayout();
 }
 
 function handleResetLayout(): void {
-  cancelInteraction();
   layoutStore.resetLayout();
   message.success('已恢复默认工作台布局');
-  announceLayout('已恢复默认工作台布局');
-}
-
-async function restoreWidgetHandleFocus(id: TodayWidgetId): Promise<void> {
-  await nextTick();
-  const card = bentoGridRef.value?.querySelector<HTMLElement>(`[data-widget-id="${id}"]`);
-  card?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  const handle = card?.querySelector<HTMLButtonElement>('.drag-handle');
-  handle?.focus({ preventScroll: true });
-}
-
-function handleKeyboardNudge(id: TodayWidgetId, dx: number, dy: number): void {
-  layoutStore.nudgeWidget(id, dx, dy);
-  const updated = layoutStore.getItem(id);
-  if (updated) {
-    const title = TODAY_WIDGET_CONSTRAINTS[id].title;
-    announceLayout(`已移动「${title}」至第 ${updated.y + 1} 行、第 ${updated.x + 1} 列`);
-  }
-  void restoreWidgetHandleFocus(id);
-}
-
-function handleKeyboardResize(id: TodayWidgetId, dw: number, dh: number): void {
-  const result = layoutStore.resizeWidgetByDelta(id, dw, dh);
-  const updated = layoutStore.getItem(id);
-  if (updated && result) {
-    const c = TODAY_WIDGET_CONSTRAINTS[id];
-    const pct = computeWidgetWeightPercent(updated.w);
-    if (result.limits.hitMinW) {
-      announceLayout(`「${c.title}」已达最小宽度 ${c.minW}/${TODAY_GRID_COLS}`);
-    } else if (result.limits.hitMinH) {
-      announceLayout(`「${c.title}」已达最小高度 ${c.minH} 行`);
-    } else {
-      announceLayout(
-        `已调整「${c.title}」大小为 ${updated.w}/${TODAY_GRID_COLS} (${pct}%) 宽、${updated.h} 行高`,
-      );
-    }
-  }
-  void restoreWidgetHandleFocus(id);
 }
 
 // Quick inputs
@@ -437,10 +349,6 @@ onMounted(() => {
 
 onUnmounted(() => {
   compactMediaQuery?.removeEventListener('change', handleCompactMediaChange);
-  if (announceTimer !== null) {
-    window.clearTimeout(announceTimer);
-    announceTimer = null;
-  }
 });
 </script>
 
@@ -500,38 +408,15 @@ onUnmounted(() => {
           </div>
 
           <div class="strip-actions">
-            <NTooltip v-if="!isCompactViewport" trigger="hover">
+            <NTooltip v-if="!isCompactViewport && layoutStore.isCustomized" trigger="hover">
               <template #trigger>
-                <NButton
-                  size="small"
-                  :type="layoutStore.editMode ? 'primary' : 'default'"
-                  :secondary="layoutStore.editMode"
-                  :quaternary="!layoutStore.editMode"
-                  @click="handleToggleEditMode"
-                >
-                  <template #icon>
-                    <Check v-if="layoutStore.editMode" :size="14" />
-                    <LayoutGrid v-else :size="14" />
-                  </template>
-                  {{ layoutStore.editMode ? '完成布局' : '调整布局' }}
+                <NButton size="small" quaternary @click="handleResetLayout">
+                  <template #icon><RotateCcw :size="14" /></template>
+                  恢复默认布局
                 </NButton>
               </template>
-              {{
-                layoutStore.editMode
-                  ? '退出网格参考线视图（更改已自动保存）'
-                  : '显示 12 列网格参考线并微调各模块位置与宽高占比'
-              }}
+              将各模块位置与大小重置为默认 7:5 布局
             </NTooltip>
-            <NButton
-              v-if="!isCompactViewport && (layoutStore.editMode || layoutStore.isCustomized)"
-              size="small"
-              quaternary
-              :disabled="!layoutStore.isCustomized"
-              @click="handleResetLayout"
-            >
-              <template #icon><RotateCcw :size="14" /></template>
-              恢复默认
-            </NButton>
             <NButton size="small" secondary @click="openCreateEventAt('09:00', '10:00')">
               <template #icon><CalendarPlus :size="14" /></template>
               排日程
@@ -597,122 +482,101 @@ onUnmounted(() => {
         </div>
       </header>
 
-      <!-- Layout Edit Hint Bar -->
-      <div v-if="layoutStore.editMode && !isCompactViewport" class="layout-edit-banner">
-        <span>
-          拖拽模块标题左侧手柄调整位置；拖拽左右/底部边缘或右下角调整宽高占比（12 列网格，自动防重叠与最小宽高约束，修改自动保存）。
-        </span>
-        <span class="layout-edit-kbd">按 Esc 取消当前拖拽</span>
-      </div>
-
-      <!-- 12-Col Draggable & Resizable Bento Grid -->
-      <div
-        ref="bentoGridRef"
-        class="today-bento-grid"
-        :class="{
-          'is-edit-mode': layoutStore.editMode,
-          'is-interacting': interactionMode !== 'idle',
-          'is-compact-viewport': isCompactViewport,
-        }"
-        :style="bentoGridStyle"
+      <!-- 24-Col Direct Drag & Fine-Grain Resize Bento Grid -->
+      <GridLayout
+        v-model:layout="layoutStore.items"
+        class="today-grid-layout"
+        :class="{ 'is-compact-viewport': isCompactViewport }"
+        :col-num="TODAY_GRID_COLS"
+        :row-height="TODAY_GRID_ROW_HEIGHT"
+        :margin="[TODAY_GRID_MARGIN, TODAY_GRID_MARGIN]"
+        :is-draggable="!isCompactViewport"
+        :is-resizable="!isCompactViewport"
+        :vertical-compact="true"
+        :use-css-transforms="true"
+        :use-style-cursor="true"
+        @layout-updated="handleLayoutUpdated"
       >
-        <!-- 12-Column Visual Grid Guide -->
-        <div v-if="showGridGuides" class="grid-guide-overlay" aria-hidden="true">
-          <div v-for="col in TODAY_GRID_COLS" :key="col" class="grid-guide-col" />
-        </div>
-
-        <!-- Live Snapped Target Slot Placeholder -->
-        <div
-          v-if="activePlaceholder && !isCompactViewport"
-          class="drop-placeholder"
-          :style="{
-            gridColumn: `${activePlaceholder.x + 1} / span ${activePlaceholder.w}`,
-            gridRow: `${activePlaceholder.y + 1} / span ${activePlaceholder.h}`,
-          }"
-          aria-hidden="true"
-        />
-
-        <!-- Dynamic Widgets in Reading Order -->
-        <TodayWidgetFrame
-          v-for="widgetItem in displayItems"
-          :key="widgetItem.id"
-          :item="widgetItem"
-          :edit-mode="layoutStore.editMode"
-          :is-dragging="interactionMode === 'drag' && activeId === widgetItem.id"
-          :is-resizing="interactionMode === 'resize' && activeId === widgetItem.id"
-          :is-compact-viewport="isCompactViewport"
-          :drag-transform="
-            interactionMode === 'drag' && activeId === widgetItem.id ? activeDragTransform : ''
-          "
-          :limit-state="
-            interactionMode === 'resize' && activeId === widgetItem.id ? limitState : null
-          "
-          @drag-start="startDrag"
-          @resize-start="startResize"
-          @keyboard-nudge="handleKeyboardNudge"
-          @keyboard-resize="handleKeyboardResize"
-          @keyboard-announce="announceLayout"
+        <GridItem
+          v-for="widgetItem in renderedWidgets"
+          :key="widgetItem.i"
+          :i="widgetItem.i"
+          :x="widgetItem.x"
+          :y="widgetItem.y"
+          :w="widgetItem.w"
+          :h="widgetItem.h"
+          :min-w="widgetItem.minW"
+          :max-w="widgetItem.maxW"
+          :min-h="widgetItem.minH"
+          :max-h="widgetItem.maxH"
+          drag-allow-from=".widget-drag-handle"
+          drag-ignore-from="a, button, input, textarea, select, [data-no-drag]"
+          resize-ignore-from="a, button, input, textarea, select"
+          :resize-option="GRID_RESIZE_OPTION"
+          @moved="handleItemSettled"
+          @resized="handleItemSettled"
         >
-          <template #title>
-            <template v-if="widgetItem.id === 'tasks'">
-              <ListTodo :size="15" />
-              今日任务与习惯
+          <TodayWidgetFrame :item="widgetItem" :is-compact-viewport="isCompactViewport">
+            <template #title>
+              <template v-if="widgetItem.i === 'tasks'">
+                <ListTodo :size="15" />
+                今日任务与习惯
+              </template>
+              <template v-else-if="widgetItem.i === 'links'">
+                <Compass :size="15" />
+                高频快捷导航
+              </template>
+              <template v-else-if="widgetItem.i === 'focus'">
+                <Timer :size="15" />
+                专注番茄钟
+              </template>
+              <template v-else-if="widgetItem.i === 'timeline'">
+                <CalendarClock :size="15" />
+                今日日程时间线
+              </template>
+              <template v-else-if="widgetItem.i === 'notes'">
+                <Sparkles :size="15" />
+                闪念收集箱
+              </template>
             </template>
-            <template v-else-if="widgetItem.id === 'links'">
-              <Compass :size="15" />
-              高频快捷导航
-            </template>
-            <template v-else-if="widgetItem.id === 'focus'">
-              <Timer :size="15" />
-              专注番茄钟
-            </template>
-            <template v-else-if="widgetItem.id === 'timeline'">
-              <CalendarClock :size="15" />
-              今日日程时间线
-            </template>
-            <template v-else-if="widgetItem.id === 'notes'">
-              <Sparkles :size="15" />
-              闪念收集箱
-            </template>
-          </template>
 
-          <template #actions>
-            <RouterLink v-if="widgetItem.id === 'tasks'" to="/tasks" class="more-link">
-              全部任务 →
-            </RouterLink>
-            <div v-else-if="widgetItem.id === 'links'" class="header-right">
-              <NButton size="tiny" quaternary @click="openCreateLink">
-                <template #icon><Plus :size="13" /></template>
-                添加
-              </NButton>
-              <RouterLink to="/links" class="more-link">管理 →</RouterLink>
-            </div>
-            <span
-              v-else-if="widgetItem.id === 'focus'"
-              class="section-meta tabular-nums focus-meta-text"
-            >
-              今日 {{ dashboard.data.focus_summary.completed_sessions }} 次 ·
-              {{ dashboard.data.focus_summary.focus_minutes }} 分钟
-            </span>
-            <div v-else-if="widgetItem.id === 'timeline'" class="header-right">
-              <NButton
-                size="tiny"
-                quaternary
-                :disabled="isPastToday"
-                @click="openCreateEventAt('09:00', '10:00')"
+            <template #actions>
+              <RouterLink v-if="widgetItem.i === 'tasks'" to="/tasks" class="more-link">
+                全部任务 →
+              </RouterLink>
+              <div v-else-if="widgetItem.i === 'links'" class="header-right">
+                <NButton size="tiny" quaternary @click="openCreateLink">
+                  <template #icon><Plus :size="13" /></template>
+                  添加
+                </NButton>
+                <RouterLink to="/links" class="more-link">管理 →</RouterLink>
+              </div>
+              <span
+                v-else-if="widgetItem.i === 'focus'"
+                class="section-meta tabular-nums focus-meta-text"
               >
-                <template #icon><Plus :size="13" /></template>
-                排期
-              </NButton>
-              <RouterLink to="/calendar" class="more-link">周视图 →</RouterLink>
-            </div>
-            <RouterLink v-else-if="widgetItem.id === 'notes'" to="/notes" class="more-link">
-              全部便签 →
-            </RouterLink>
-          </template>
+                今日 {{ dashboard.data.focus_summary.completed_sessions }} 次 ·
+                {{ dashboard.data.focus_summary.focus_minutes }} 分钟
+              </span>
+              <div v-else-if="widgetItem.i === 'timeline'" class="header-right">
+                <NButton
+                  size="tiny"
+                  quaternary
+                  :disabled="isPastToday"
+                  @click="openCreateEventAt('09:00', '10:00')"
+                >
+                  <template #icon><Plus :size="13" /></template>
+                  排期
+                </NButton>
+                <RouterLink to="/calendar" class="more-link">周视图 →</RouterLink>
+              </div>
+              <RouterLink v-else-if="widgetItem.i === 'notes'" to="/notes" class="more-link">
+                全部便签 →
+              </RouterLink>
+            </template>
 
-          <!-- Module: Today Tasks & Habits -->
-          <template v-if="widgetItem.id === 'tasks'">
+            <!-- Module: Today Tasks & Habits -->
+            <template v-if="widgetItem.i === 'tasks'">
             <!-- Inline Quick Add -->
             <div :ref="setQuickTaskBarRef" class="quick-task-bar">
               <NInput
@@ -865,8 +729,8 @@ onUnmounted(() => {
             </div>
           </template>
 
-          <!-- Module: Quick Links -->
-          <template v-else-if="widgetItem.id === 'links'">
+            <!-- Module: Quick Links -->
+            <template v-else-if="widgetItem.i === 'links'">
             <div v-if="linkTabs.length > 1" class="link-tabs">
               <button
                 v-for="tab in linkTabs"
@@ -916,8 +780,8 @@ onUnmounted(() => {
             </div>
           </template>
 
-          <!-- Module: Pomodoro Focus Timer -->
-          <template v-else-if="widgetItem.id === 'focus'">
+            <!-- Module: Pomodoro Focus Timer -->
+            <template v-else-if="widgetItem.i === 'focus'">
             <FocusTimerCard
               embedded
               :tasks="dashboard.data.today_tasks"
@@ -926,8 +790,8 @@ onUnmounted(() => {
             />
           </template>
 
-          <!-- Module: Today Timeline -->
-          <template v-else-if="widgetItem.id === 'timeline'">
+            <!-- Module: Today Timeline -->
+            <template v-else-if="widgetItem.i === 'timeline'">
             <DayTimelineCard
               embedded
               :date="todayStr"
@@ -937,8 +801,8 @@ onUnmounted(() => {
             />
           </template>
 
-          <!-- Module: Quick Capture Inbox -->
-          <template v-else-if="widgetItem.id === 'notes'">
+            <!-- Module: Quick Capture Inbox -->
+            <template v-else-if="widgetItem.i === 'notes'">
             <div class="capture-box">
               <NInput
                 v-model:value="quickNoteText"
@@ -1010,10 +874,9 @@ onUnmounted(() => {
               暂无闪念记录，先随手写下今天冒出来的想法吧。
             </div>
           </template>
-        </TodayWidgetFrame>
-      </div>
-
-      <div class="sr-only" aria-live="polite">{{ layoutAnnouncement }}</div>
+          </TodayWidgetFrame>
+        </GridItem>
+      </GridLayout>
     </template>
 
     <!-- Modals -->
@@ -1209,7 +1072,7 @@ onUnmounted(() => {
   border-color: var(--text-secondary);
 }
 
-/* Bento Grid */
+/* Bento Grid (Loading Skeleton + GridLayout Integration) */
 .bento-grid {
   display: grid;
   grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
@@ -1224,94 +1087,97 @@ onUnmounted(() => {
   min-width: 0;
 }
 
-.layout-edit-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 12px;
-  padding: 8px 14px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--accent-border);
+.today-grid-layout {
+  margin: -14px -14px 0;
+  --vgl-placeholder-bg: var(--accent);
+  --vgl-placeholder-opacity: 14%;
+  --vgl-placeholder-z-index: 1;
+  --vgl-item-dragging-z-index: 30;
+  --vgl-item-dragging-opacity: 100%;
+  --vgl-item-resizing-z-index: 25;
+  --vgl-item-resizing-opacity: 98%;
+  --vgl-resizer-size: 18px;
+  --vgl-resizer-border-color: var(--border-strong);
+  --vgl-resizer-border-width: 2px;
+}
+
+.today-grid-layout :deep(.vgl-item) {
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), width 160ms ease, height 160ms ease;
+}
+
+.today-grid-layout :deep(.vgl-item--dragging),
+.today-grid-layout :deep(.vgl-item--resizing) {
+  transition: none;
+}
+
+.today-grid-layout :deep(.vgl-item--placeholder) {
+  border-radius: var(--radius-lg);
+  border: 1.5px dashed var(--accent);
+  box-sizing: border-box;
+  transition: transform 140ms ease, width 140ms ease, height 140ms ease;
+}
+
+.today-grid-layout :deep(.vgl-item--dragging .widget-frame) {
+  border-color: var(--accent);
+  box-shadow: 0 18px 40px rgba(15, 23, 42, 0.16);
+}
+
+.today-grid-layout :deep(.vgl-item--resizing .widget-frame) {
+  border-color: var(--accent);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.12);
+}
+
+.today-grid-layout :deep(.vgl-item--dragging .size-badge),
+.today-grid-layout :deep(.vgl-item--resizing .size-badge) {
+  opacity: 1;
+}
+
+.today-grid-layout :deep(.vgl-item--dragging .widget-drag-handle) {
+  cursor: grabbing;
   background: var(--accent-soft);
-  color: var(--text-primary);
-  font-size: 12.5px;
 }
 
-.layout-edit-kbd {
-  font-size: 11.5px;
+.today-grid-layout :deep(.vgl-item--dragging .drag-grip) {
+  opacity: 1;
   color: var(--accent);
-  font-weight: 500;
 }
 
-.today-bento-grid {
-  position: relative;
-  display: grid;
-  grid-template-columns: repeat(var(--today-grid-cols, 12), minmax(0, 1fr));
-  grid-auto-rows: var(--today-row-height, 48px);
-  gap: var(--today-grid-gap, 16px);
-  align-items: stretch;
+.today-grid-layout :deep(.vgl-item__resizer) {
+  right: 2px;
+  bottom: 2px;
+  z-index: 8;
+  opacity: 0;
+  touch-action: none;
+  transition: opacity 0.14s ease;
 }
 
-.today-bento-grid.is-compact-viewport {
+.today-grid-layout :deep(.vgl-item:hover .vgl-item__resizer),
+.today-grid-layout :deep(.vgl-item--resizing .vgl-item__resizer) {
+  opacity: 0.9;
+}
+
+.today-grid-layout :deep(.vgl-item__resizer:hover::before),
+.today-grid-layout :deep(.vgl-item--resizing .vgl-item__resizer::before) {
+  border-color: var(--accent);
+}
+
+.today-grid-layout.is-compact-viewport {
+  margin: 0;
+  height: auto !important;
   display: flex;
   flex-direction: column;
   gap: 16px;
 }
 
-.grid-guide-overlay {
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
-  display: grid;
-  grid-template-columns: repeat(var(--today-grid-cols, 12), minmax(0, 1fr));
-  gap: var(--today-grid-gap, 16px);
-}
-
-.grid-guide-col {
-  height: 100%;
-  border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--accent) 4%, transparent);
-  border: 1px dashed color-mix(in srgb, var(--border-strong) 45%, transparent);
-}
-
-.drop-placeholder {
-  z-index: 1;
-  border-radius: var(--radius-lg);
-  border: 1.5px dashed var(--accent);
-  background: var(--accent-soft);
-  pointer-events: none;
-  transition: all 0.12s ease;
-}
-
-.today-bento-grid > :deep(.widget-frame) {
-  z-index: 2;
-}
-
-.today-bento-grid > :deep(.widget-frame.is-resizing) {
-  z-index: 25;
-}
-
-.today-bento-grid > :deep(.widget-frame.is-dragging) {
-  z-index: 30;
+.today-grid-layout.is-compact-viewport :deep(.vgl-item) {
+  position: static !important;
+  transform: none !important;
+  width: 100% !important;
+  height: auto !important;
 }
 
 .focus-meta-text {
   white-space: nowrap;
-}
-
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
 }
 
 @container (max-width: 340px) {
@@ -1329,7 +1195,8 @@ onUnmounted(() => {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .drop-placeholder {
+  .today-grid-layout :deep(.vgl-item),
+  .today-grid-layout :deep(.vgl-item--placeholder) {
     transition: none;
   }
 }

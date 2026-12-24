@@ -637,7 +637,7 @@ onUnmounted(() => {
   padding: 8px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: var(--list-gap);
 }
 
 .note-row {

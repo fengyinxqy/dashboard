@@ -654,7 +654,7 @@ onUnmounted(() => {
   border-left: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: var(--list-gap-tight);
 }
 
 .allday-pill {
@@ -822,7 +822,7 @@ onUnmounted(() => {
 .cd-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--list-gap);
 }
 
 .cd-card {

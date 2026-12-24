@@ -573,7 +573,7 @@ onUnmounted(() => {
   width: 100%;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: var(--list-gap-tight);
   flex: 1;
 }
 
@@ -688,7 +688,7 @@ onUnmounted(() => {
   width: 100%;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: var(--list-gap-tight);
 }
 
 .app-shell.collapsed .utility-row {
@@ -766,7 +766,7 @@ onUnmounted(() => {
 .mobile-nav-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: var(--list-gap-tight);
 }
 
 .mobile-divider {

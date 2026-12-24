@@ -76,6 +76,9 @@
   --card-pad-x: 18px;
   --section-gap: 16px;
   --row-pad-y: 8px;
+  --list-gap-tight: 4px;
+  --list-gap: 8px;
+  --list-gap-lg: 10px;
   --font-size-base: 14px;
 
   --font-sans: 'Segoe UI Variable', 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC',
@@ -95,6 +98,9 @@
   --card-pad-x: 15px;
   --section-gap: 12px;
   --row-pad-y: 6px;
+  --list-gap-tight: 4px;
+  --list-gap: 6px;
+  --list-gap-lg: 8px;
   --font-size-base: 13px;
 }
 

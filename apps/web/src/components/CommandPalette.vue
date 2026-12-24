@@ -487,12 +487,18 @@ function handleKeydown(e: KeyboardEvent): void {
   font-size: 13px;
 }
 
+.palette-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--list-gap-tight);
+}
+
 .palette-group + .palette-group {
-  margin-top: 8px;
+  margin-top: var(--list-gap);
 }
 
 .palette-group-title {
-  padding: 6px 10px 4px;
+  padding: 6px 10px 2px;
   font-size: 11px;
   font-weight: 600;
   color: var(--text-muted);

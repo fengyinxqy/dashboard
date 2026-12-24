@@ -1280,7 +1280,7 @@ onUnmounted(() => {
 .hud-list {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: var(--list-gap-tight);
 }
 
 .hud-focus-item {
@@ -1548,7 +1548,7 @@ onUnmounted(() => {
 .task-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: var(--list-gap);
 }
 
 .task-row {
@@ -1726,7 +1726,10 @@ onUnmounted(() => {
 }
 
 .completed-list {
-  margin-top: 4px;
+  margin-top: var(--list-gap);
+  display: flex;
+  flex-direction: column;
+  gap: var(--list-gap);
 }
 
 .compact-empty {
@@ -1778,7 +1781,7 @@ onUnmounted(() => {
 .habit-cards {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
-  gap: 7px;
+  gap: var(--list-gap);
 }
 
 .habit-card {
@@ -1889,7 +1892,7 @@ onUnmounted(() => {
 .links-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
-  gap: 7px;
+  gap: var(--list-gap);
 }
 
 .link-tile {
@@ -2015,7 +2018,7 @@ onUnmounted(() => {
   border-top: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: var(--list-gap);
 }
 
 .note-mini {

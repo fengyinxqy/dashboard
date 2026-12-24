@@ -463,6 +463,12 @@ describe('导出与导入', () => {
 });
 
 describe('提需求与自动领取', () => {
+  const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+
+  function pngAttachment(filename = 'screenshot.png') {
+    return { filename, mime_type: 'image/png', data_base64: PNG_BYTES.toString('base64') };
+  }
+
   it('提交需求后创建 issue 并标记 claimed，可按状态查询', async () => {
     const seen: IssueDispatchInput[] = [];
     activeDispatcher = {
@@ -560,6 +566,128 @@ describe('提需求与自动领取', () => {
     const del = await call('DELETE', `/api/feature-requests/${id}`);
     expect(del.status).toBe(204);
     expect((await call('DELETE', `/api/feature-requests/${id}`)).status).toBe(404);
+  });
+
+  it('提交带图片需求时保存附件、返回可读取 URL 并在重试时透传附件路径', async () => {
+    const seen: IssueDispatchInput[] = [];
+    activeDispatcher = {
+      async dispatch(input) {
+        seen.push(input);
+        throw new Error('CLI 暂时不可用');
+      },
+    };
+
+    const created = await call('POST', '/api/feature-requests', {
+      title: '带截图的需求',
+      description: '见截图',
+      attachments: [pngAttachment()],
+    });
+    expect(created.status).toBe(201);
+    expect(created.body.data.status).toBe('failed');
+    expect(created.body.data.attachments).toHaveLength(1);
+    const attachment = created.body.data.attachments[0];
+    expect(attachment).toMatchObject({
+      filename: 'screenshot.png',
+      mime_type: 'image/png',
+      size: PNG_BYTES.length,
+      url: `/api/feature-requests/${created.body.data.id}/attachments/${attachment.id}`,
+    });
+    expect(seen).toHaveLength(1);
+    const firstPath = seen[0]?.attachments?.[0];
+    expect(firstPath).toBeTruthy();
+    expect(existsSync(firstPath as string)).toBe(true);
+
+    const fetched = await call('GET', `/api/feature-requests/${created.body.data.id}`);
+    expect(fetched.body.data.attachments).toEqual(created.body.data.attachments);
+    const list = await call('GET', '/api/feature-requests');
+    expect(list.body.data[0].attachments).toEqual(created.body.data.attachments);
+
+    const fileRes = await ctx.app.inject({ method: 'GET', url: attachment.url });
+    expect(fileRes.statusCode).toBe(200);
+    expect(fileRes.headers['content-type']).toBe('image/png');
+    expect(fileRes.headers['x-content-type-options']).toBe('nosniff');
+    expect(fileRes.rawPayload.equals(PNG_BYTES)).toBe(true);
+
+    const missingAttachment = await call('GET', `/api/feature-requests/${created.body.data.id}/attachments/unknown-id`);
+    expect(missingAttachment.status).toBe(404);
+
+    activeDispatcher = {
+      async dispatch(input) {
+        seen.push(input);
+        return { issueId: 'issue-uuid-4', issueIdentifier: 'ARIE-102' };
+      },
+    };
+    const retried = await call('POST', `/api/feature-requests/${created.body.data.id}/retry`);
+    expect(retried.status).toBe(200);
+    expect(retried.body.data.status).toBe('claimed');
+    expect(retried.body.data.attachments).toHaveLength(1);
+    expect(seen).toHaveLength(2);
+    const retryPath = seen[1]?.attachments?.[0];
+    expect(retryPath).toBeTruthy();
+    expect(existsSync(retryPath as string)).toBe(true);
+  });
+
+  it('拦截非法 Base64、类型伪装、超大图片与超出数量限制的附件', async () => {
+    activeDispatcher = {
+      async dispatch() {
+        return { issueId: 'issue-uuid-5', issueIdentifier: 'ARIE-103' };
+      },
+    };
+
+    const badBase64 = await call('POST', '/api/feature-requests', {
+      title: '坏图片',
+      attachments: [{ filename: 'a.png', mime_type: 'image/png', data_base64: 'not-base64!!' }],
+    });
+    expect(badBase64.status).toBe(400);
+    expect(badBase64.body.error.code).toBe('BAD_REQUEST');
+
+    const spoofed = await call('POST', '/api/feature-requests', {
+      title: '伪装图片',
+      attachments: [
+        { filename: 'a.png', mime_type: 'image/png', data_base64: Buffer.from('<html></html>').toString('base64') },
+      ],
+    });
+    expect(spoofed.status).toBe(400);
+
+    const tooMany = await call('POST', '/api/feature-requests', {
+      title: '图片太多',
+      attachments: Array.from({ length: 6 }, (_, index) => pngAttachment(`shot-${index}.png`)),
+    });
+    expect(tooMany.status).toBe(400);
+    expect(tooMany.body.error.code).toBe('VALIDATION_ERROR');
+
+    const oversizedBytes = Buffer.alloc(5 * 1024 * 1024 + 1);
+    PNG_BYTES.copy(oversizedBytes);
+    const oversized = await call('POST', '/api/feature-requests', {
+      title: '超大图片',
+      attachments: [{ filename: 'big.png', mime_type: 'image/png', data_base64: oversizedBytes.toString('base64') }],
+    });
+    expect(oversized.status).toBe(400);
+    expect(oversized.body.error.code).toBe('BAD_REQUEST');
+
+    const list = await call('GET', '/api/feature-requests');
+    expect(list.body.meta.total).toBe(0);
+  });
+
+  it('删除需求时同步清理磁盘上的附件文件', async () => {
+    activeDispatcher = {
+      async dispatch() {
+        return { issueId: 'issue-uuid-6', issueIdentifier: 'ARIE-104' };
+      },
+    };
+    const created = await call('POST', '/api/feature-requests', {
+      title: '带图待删除',
+      attachments: [pngAttachment()],
+    });
+    const id = created.body.data.id as string;
+    const dir = path.join(ctx.dataDir, 'attachments', 'feature-requests', id);
+    expect(existsSync(dir)).toBe(true);
+    const url = created.body.data.attachments[0].url as string;
+
+    const del = await call('DELETE', `/api/feature-requests/${id}`);
+    expect(del.status).toBe(204);
+    expect(existsSync(dir)).toBe(false);
+    expect((await call('GET', url)).status).toBe(404);
   });
 });
 

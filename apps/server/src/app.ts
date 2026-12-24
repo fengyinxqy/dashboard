@@ -18,7 +18,8 @@ export interface BuildAppOptions extends Omit<AppContext, 'dispatcher'> {
 export function buildApp(options: BuildAppOptions): FastifyInstance {
   const app = Fastify({
     logger: options.logger ?? false,
-    bodyLimit: 10 * 1024 * 1024,
+    // 提需求最多附带 5 张 5MB 图片，Base64 后约 36MB，留出 JSON 包装余量
+    bodyLimit: 36 * 1024 * 1024,
   });
 
   const staticDir = options.staticDir;

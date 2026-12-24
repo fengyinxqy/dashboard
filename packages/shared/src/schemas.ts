@@ -150,6 +150,34 @@ export const linkEntitySchema = z.object({
   updated_at: datetimeSchema,
 });
 
+export const featureRequestAttachmentMimeSchema = z.enum([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+]);
+
+export const FEATURE_REQUEST_ATTACHMENT_MIME_TYPES = featureRequestAttachmentMimeSchema.options;
+export const FEATURE_REQUEST_MAX_ATTACHMENTS = 5;
+export const FEATURE_REQUEST_MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+
+export const featureRequestAttachmentInputSchema = z
+  .object({
+    filename: z.string().trim().min(1, '文件名不能为空').max(200, '文件名不能超过 200 字符'),
+    mime_type: featureRequestAttachmentMimeSchema,
+    /** 纯 Base64 字符串（不含 data:...;base64, 前缀），5MB 原始文件约 6.99MB Base64 */
+    data_base64: z.string().min(1, '图片数据不能为空').max(7_200_000, '单张图片不能超过 5MB'),
+  })
+  .strict();
+
+export const featureRequestAttachmentSchema = z.object({
+  id: z.string(),
+  filename: z.string(),
+  mime_type: z.string(),
+  size: z.number().int().nonnegative(),
+  url: z.string(),
+});
+
 export const featureRequestEntitySchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -162,11 +190,15 @@ export const featureRequestEntitySchema = z.object({
   created_at: datetimeSchema,
   updated_at: datetimeSchema,
   claimed_at: datetimeSchema.nullable(),
+  attachments: z.array(featureRequestAttachmentSchema).optional(),
 });
 
 export type Task = z.infer<typeof taskEntitySchema>;
 export type FeatureRequest = z.infer<typeof featureRequestEntitySchema>;
 export type FeatureRequestStatus = z.infer<typeof featureRequestStatusSchema>;
+export type FeatureRequestAttachmentMimeType = z.infer<typeof featureRequestAttachmentMimeSchema>;
+export type FeatureRequestAttachmentInput = z.infer<typeof featureRequestAttachmentInputSchema>;
+export type FeatureRequestAttachment = z.infer<typeof featureRequestAttachmentSchema>;
 export type Habit = z.infer<typeof habitEntitySchema>;
 export type HabitCheckin = z.infer<typeof habitCheckinEntitySchema>;
 export type FocusSession = z.infer<typeof focusSessionEntitySchema>;
@@ -504,6 +536,10 @@ export const featureRequestCreateSchema = z
   .object({
     title: titleSchema,
     description: z.string().max(20000).optional(),
+    attachments: z
+      .array(featureRequestAttachmentInputSchema)
+      .max(FEATURE_REQUEST_MAX_ATTACHMENTS, `最多支持附带 ${FEATURE_REQUEST_MAX_ATTACHMENTS} 张图片`)
+      .optional(),
   })
   .strict();
 
@@ -532,6 +568,14 @@ export const dashboardQuerySchema = z
 
 export const idParamSchema = z.object({ id: idSchema }).strict();
 export const habitDateParamSchema = z.object({ id: idSchema, date: dateSchema }).strict();
+
+/** 附件 ID 只允许本服务生成的 UUID/短 ID 字符，防止路径拼接被注入 */
+export const featureRequestAttachmentParamSchema = z
+  .object({
+    id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, '需求 ID 格式非法'),
+    attachmentId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, '附件 ID 格式非法'),
+  })
+  .strict();
 
 // ---------- 导出 / 导入 ----------
 

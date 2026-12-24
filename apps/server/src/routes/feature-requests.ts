@@ -1,20 +1,28 @@
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import type { FastifyInstance } from 'fastify';
 import {
+  featureRequestAttachmentParamSchema,
   featureRequestCreateSchema,
   featureRequestListQuerySchema,
   idParamSchema,
 } from '@dashboard/shared';
 import type { AppContext } from '../context';
+import { withTransaction } from '../db';
 import { nowIso } from '../dates';
 import { AppError } from '../errors';
-import { mapFeatureRequest, type FeatureRequestRow } from '../db/mappers';
+import type { FeatureRequestRow } from '../db/mappers';
+import {
+  decodeAttachments,
+  resolveFeatureRequestAttachmentFile,
+  saveFeatureRequestAttachments,
+} from '../services/feature-request-attachments';
 import { FeatureRequestService } from '../services/feature-requests';
 import { parseOrThrow } from '../validate';
 
 export function registerFeatureRequestRoutes(app: FastifyInstance, ctx: AppContext): void {
   const { db } = ctx;
-  const service = new FeatureRequestService(db, ctx.dispatcher);
+  const service = new FeatureRequestService(db, ctx.dispatcher, ctx.dataDir);
 
   app.get('/api/feature-requests', async (request) => {
     const query = parseOrThrow(featureRequestListQuerySchema, request.query);
@@ -31,22 +39,26 @@ export function registerFeatureRequestRoutes(app: FastifyInstance, ctx: AppConte
     const rows = db
       .prepare(`SELECT * FROM feature_requests${whereSql} ORDER BY created_at DESC, id ASC LIMIT @limit OFFSET @offset`)
       .all({ ...params, limit: query.limit, offset: query.offset }) as unknown as FeatureRequestRow[];
-    return { data: rows.map(mapFeatureRequest), meta: { total: total.total } };
+    return { data: rows.map((row) => service.entity(row)), meta: { total: total.total } };
   });
 
   app.post('/api/feature-requests', async (request, reply) => {
     const body = parseOrThrow(featureRequestCreateSchema, request.body ?? {});
+    const attachments = decodeAttachments(body.attachments);
     const id = randomUUID();
     const now = nowIso();
-    db.prepare(
-      `INSERT INTO feature_requests (id, title, description, status, issue_id, issue_identifier, error, attempts, created_at, updated_at, claimed_at)
-       VALUES (@id, @title, @description, 'pending', NULL, NULL, NULL, 0, @created_at, @updated_at, NULL)`,
-    ).run({
-      id,
-      title: body.title,
-      description: body.description ?? '',
-      created_at: now,
-      updated_at: now,
+    withTransaction(db, () => {
+      db.prepare(
+        `INSERT INTO feature_requests (id, title, description, status, issue_id, issue_identifier, error, attempts, created_at, updated_at, claimed_at)
+         VALUES (@id, @title, @description, 'pending', NULL, NULL, NULL, 0, @created_at, @updated_at, NULL)`,
+      ).run({
+        id,
+        title: body.title,
+        description: body.description ?? '',
+        created_at: now,
+        updated_at: now,
+      });
+      saveFeatureRequestAttachments(db, ctx.dataDir, id, attachments);
     });
     const dispatched = await service.dispatch(id);
     return reply.code(201).send({ data: dispatched });
@@ -55,6 +67,18 @@ export function registerFeatureRequestRoutes(app: FastifyInstance, ctx: AppConte
   app.get('/api/feature-requests/:id', async (request) => {
     const { id } = parseOrThrow(idParamSchema, request.params);
     return { data: service.get(id) };
+  });
+
+  app.get('/api/feature-requests/:id/attachments/:attachmentId', async (request, reply) => {
+    const { id, attachmentId } = parseOrThrow(featureRequestAttachmentParamSchema, request.params);
+    const file = resolveFeatureRequestAttachmentFile(db, ctx.dataDir, id, attachmentId);
+    if (!file) throw AppError.notFound('附件');
+    const data = readFileSync(file.filePath);
+    return reply
+      .header('Content-Type', file.mimeType)
+      .header('X-Content-Type-Options', 'nosniff')
+      .header('Cache-Control', 'private, max-age=3600')
+      .send(data);
   });
 
   app.post('/api/feature-requests/:id/retry', async (request) => {
@@ -68,8 +92,7 @@ export function registerFeatureRequestRoutes(app: FastifyInstance, ctx: AppConte
 
   app.delete('/api/feature-requests/:id', async (request, reply) => {
     const { id } = parseOrThrow(idParamSchema, request.params);
-    const result = db.prepare('DELETE FROM feature_requests WHERE id = ?').run(id);
-    if (result.changes === 0) throw AppError.notFound('需求');
+    service.remove(id);
     return reply.code(204).send();
   });
 }

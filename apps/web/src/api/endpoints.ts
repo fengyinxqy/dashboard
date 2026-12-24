@@ -5,6 +5,7 @@ import type {
   Event,
   ExportPayload,
   FeatureRequest,
+  FeatureRequestAttachmentInput,
   FeatureRequestStatus,
   FocusSession,
   Habit,
@@ -126,6 +127,7 @@ export type LinkUpdateInput = Partial<LinkCreateInput>;
 export interface FeatureRequestCreateInput {
   title: string;
   description?: string;
+  attachments?: FeatureRequestAttachmentInput[];
 }
 
 export interface FeatureRequestListParams {

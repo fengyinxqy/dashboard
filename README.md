@@ -62,6 +62,19 @@ npm run typecheck    # TypeScript 严格类型检查
 | 高频导航 | `GET/POST /api/link-groups`、`PATCH/DELETE /api/link-groups/:id`、`PUT /api/link-groups/reorder`、`GET/POST /api/links`、`PATCH/DELETE /api/links/:id`、`PUT /api/links/reorder` |
 | 搜索与系统 | `GET /api/search?q=&limit=`、`GET /api/export`、`POST /api/import?mode=merge\|replace`、`GET /api/health` |
 
+## 分支清理
+
+任务分支合并进 `master` 后应及时删除，避免本地残留堆积：
+
+```bash
+npm run branches:clean         # 预演：列出已合并进 origin/master（退回 master）的本地分支
+npm run branches:clean:apply   # 实际执行 git branch -d 删除
+```
+
+- 脚本 `scripts/cleanup-merged-branches.mjs` 只删除已合并进主线且未被任何 worktree 占用的本地分支，使用 `git branch -d` 安全删除；未合并或被 worktree 占用的分支会跳过并列出。
+- 可用 `node scripts/cleanup-merged-branches.mjs --base <ref>` 指定对比基线，`--fetch` 先执行 `git fetch --prune origin` 再扫描。
+- 约定：PR 合并后先移除对应 worktree，再运行 `npm run branches:clean` / `branches:clean:apply` 清理本地分支；远端分支建议在 GitHub 仓库设置中开启 `Delete head branches`（`delete_branch_on_merge`），随 PR 合并自动删除。
+
 ## 验证
 
 ```bash

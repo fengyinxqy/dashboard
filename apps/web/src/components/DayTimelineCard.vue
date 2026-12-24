@@ -2,7 +2,7 @@
 import type { Event } from '@dashboard/shared';
 import { CalendarClock, Plus } from 'lucide-vue-next';
 import { NButton } from 'naive-ui';
-import { computed, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import TimelineDragOverlay from '@/components/TimelineDragOverlay.vue';
 import { useTimelineDragSelect } from '@/composables/useTimelineDragSelect';
@@ -21,9 +21,13 @@ const emit = defineEmits<{
 
 const START_HOUR = 8;
 const END_HOUR = 22;
-const HOUR_HEIGHT = 36;
+const HOUR_HEIGHT = 34;
 
 const timelineScrollRef = ref<HTMLElement | null>(null);
+const hoveredHour = ref<number | null>(null);
+const nowTick = ref(Date.now());
+let clockTimer: number | null = null;
+
 const isPastDay = computed(() => isPastDate(props.date));
 
 const {
@@ -55,6 +59,7 @@ watch(
   () => props.date,
   () => {
     cancelDrag();
+    hoveredHour.value = null;
   },
 );
 
@@ -67,14 +72,23 @@ const timedEvents = computed(() =>
   props.events.filter((e) => !e.all_day && e.start_time && e.end_time),
 );
 
-const nowMarkerTop = computed<number | null>(() => {
-  const now = new Date();
+const nowInfo = computed<{ top: number; label: string } | null>(() => {
+  const now = new Date(nowTick.value);
   const minutes = now.getHours() * 60 + now.getMinutes();
   const minStart = START_HOUR * 60;
   const maxEnd = (END_HOUR + 1) * 60;
   if (minutes < minStart || minutes > maxEnd) return null;
-  return ((minutes - minStart) / 60) * HOUR_HEIGHT;
+  return {
+    top: ((minutes - minStart) / 60) * HOUR_HEIGHT,
+    label: `${pad2(now.getHours())}:${pad2(now.getMinutes())}`,
+  };
 });
+
+function isHourLabelNearNow(hour: number): boolean {
+  if (!nowInfo.value) return false;
+  const hourTop = (hour - START_HOUR) * HOUR_HEIGHT;
+  return Math.abs(nowInfo.value.top - hourTop) < 13;
+}
 
 function eventStyle(ev: Event): Record<string, string> {
   const startMin = timeToMinutes(ev.start_time ?? '09:00');
@@ -88,8 +102,12 @@ function eventStyle(ev: Event): Record<string, string> {
   return {
     top: `${top}px`,
     height: `${height}px`,
-    '--ev-color': ev.color || '#2563EB',
+    '--ev-color': ev.color || '#0F766E',
   };
+}
+
+function formatHoverRange(hour: number): string {
+  return `${pad2(hour)}:00–${pad2(Math.min(23, hour + 1))}:00`;
 }
 
 function handleQuickCreate(): void {
@@ -104,6 +122,16 @@ function handleSlotClick(hour: number): void {
   const end = `${pad2(Math.min(23, hour + 1))}:00`;
   emit('create-at', start, end);
 }
+
+onMounted(() => {
+  clockTimer = window.setInterval(() => {
+    nowTick.value = Date.now();
+  }, 30_000);
+});
+
+onUnmounted(() => {
+  if (clockTimer !== null) window.clearInterval(clockTimer);
+});
 </script>
 
 <template>
@@ -113,12 +141,12 @@ function handleSlotClick(hour: number): void {
   >
     <div v-if="!embedded" class="section-header">
       <h2 class="section-title">
-        <CalendarClock :size="15" />
+        <CalendarClock :size="15" aria-hidden="true" />
         今日日程时间线
       </h2>
       <div class="header-actions">
         <NButton size="tiny" quaternary :disabled="isPastDay" @click="handleQuickCreate">
-          <template #icon><Plus :size="13" /></template>
+          <template #icon><Plus :size="13" aria-hidden="true" /></template>
           排期
         </NButton>
         <RouterLink to="/calendar" class="more-link">周视图 →</RouterLink>
@@ -131,7 +159,7 @@ function handleSlotClick(hour: number): void {
         :key="ev.id"
         type="button"
         class="allday-chip"
-        :style="{ '--ev-color': ev.color || '#2563EB' }"
+        :style="{ '--ev-color': ev.color || '#0F766E' }"
         @click="emit('edit-event', ev)"
       >
         <span class="chip-dot" />
@@ -143,6 +171,7 @@ function handleSlotClick(hour: number): void {
       ref="timelineScrollRef"
       class="timeline-scroll"
       :class="{ 'is-dragging': isDragging }"
+      @mouseleave="hoveredHour = null"
     >
       <div
         class="timeline-canvas"
@@ -155,25 +184,38 @@ function handleSlotClick(hour: number): void {
           :key="hour"
           class="hour-row"
           :style="{ height: `${HOUR_HEIGHT}px` }"
+          @mouseenter="!isPastDay && !isDragging && (hoveredHour = hour)"
           @click="handleSlotClick(hour)"
         >
-          <span class="hour-label tabular-nums">{{ pad2(hour) }}:00</span>
-          <div class="hour-line" />
+          <span
+            class="hour-label tabular-nums"
+            :class="{ 'is-suppressed': isHourLabelNearNow(hour) }"
+          >
+            {{ pad2(hour) }}:00
+          </span>
+          <div class="hour-line">
+            <span
+              v-if="hoveredHour === hour && !isPastDay && !isDragging"
+              class="slot-hover-hint tabular-nums"
+            >
+              + {{ formatHoverRange(hour) }} 点击或拖选排期
+            </span>
+          </div>
         </div>
 
         <div
-          v-if="nowMarkerTop !== null"
+          v-if="nowInfo !== null"
           class="now-line"
-          :style="{ top: `${nowMarkerTop}px` }"
+          :style="{ top: `${nowInfo.top}px` }"
         >
-          <span class="now-dot" />
+          <span class="now-pill tabular-nums">{{ nowInfo.label }}</span>
         </div>
 
         <TimelineDragOverlay
           v-if="dragSelection"
           :selection="dragSelection"
           layout="inline"
-          style="--drag-inset-left: 50px; --drag-inset-right: 2px"
+          style="--drag-inset-left: 48px; --drag-inset-right: 2px"
         />
 
         <button
@@ -182,6 +224,7 @@ function handleSlotClick(hour: number): void {
           type="button"
           class="event-block"
           :style="eventStyle(ev)"
+          @mouseenter="hoveredHour = null"
           @click.stop="emit('edit-event', ev)"
         >
           <span class="event-time tabular-nums">{{ ev.start_time }}–{{ ev.end_time }}</span>
@@ -199,7 +242,7 @@ function handleSlotClick(hour: number): void {
 
 <style scoped>
 .timeline-card {
-  padding: 18px 20px;
+  padding: var(--card-pad-y) var(--card-pad-x);
 }
 
 .timeline-embedded {
@@ -235,7 +278,7 @@ function handleSlotClick(hour: number): void {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-bottom: 10px;
+  margin-bottom: 8px;
 }
 
 .allday-chip {
@@ -243,11 +286,12 @@ function handleSlotClick(hour: number): void {
   align-items: center;
   gap: 6px;
   padding: 3px 9px;
-  border-radius: 6px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-subtle);
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--ev-color) 25%, var(--border-subtle));
+  background: color-mix(in srgb, var(--ev-color) 10%, var(--bg-surface));
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: 11.5px;
+  font-weight: 500;
   cursor: pointer;
 }
 
@@ -261,7 +305,7 @@ function handleSlotClick(hour: number): void {
 .timeline-scroll {
   max-height: 292px;
   overflow-y: auto;
-  padding-top: 6px;
+  padding-top: 8px;
   padding-right: 4px;
 }
 
@@ -276,11 +320,46 @@ function handleSlotClick(hour: number): void {
   align-items: flex-start;
   gap: 8px;
   cursor: pointer;
-  border-radius: 4px;
+}
+
+.hour-label {
+  width: 38px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  transform: translateY(-6px);
+  flex-shrink: 0;
+  transition: opacity 0.12s ease;
+}
+
+.hour-label.is-suppressed {
+  opacity: 0;
+}
+
+.hour-line {
+  position: relative;
+  flex: 1;
+  height: 100%;
+  border-top: 1px solid color-mix(in srgb, var(--border-subtle) 75%, transparent);
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  border-radius: 5px;
+  transition: background-color 0.12s ease;
 }
 
 .hour-row:hover .hour-line {
-  background: var(--bg-hover);
+  background: var(--accent-soft);
+}
+
+.slot-hover-hint {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
 }
 
 .timeline-canvas.is-past {
@@ -324,24 +403,9 @@ function handleSlotClick(hour: number): void {
   padding: 0;
   margin: -1px;
   overflow: hidden;
-  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
   white-space: nowrap;
   border: 0;
-}
-
-.hour-label {
-  width: 40px;
-  font-size: 11px;
-  color: var(--text-muted);
-  transform: translateY(-6px);
-  flex-shrink: 0;
-}
-
-.hour-line {
-  flex: 1;
-  height: 100%;
-  border-top: 1px dashed var(--border-subtle);
-  transition: background-color 0.12s ease;
 }
 
 .now-line {
@@ -351,61 +415,71 @@ function handleSlotClick(hour: number): void {
   height: 1.5px;
   background: var(--danger);
   pointer-events: none;
-  z-index: 3;
+  z-index: 4;
 }
 
-.now-dot {
+.now-pill {
   position: absolute;
-  left: -3px;
-  top: -3px;
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
+  left: -44px;
+  top: -8px;
+  padding: 0 5px;
+  border-radius: 4px;
   background: var(--danger);
+  color: #ffffff;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.5;
 }
 
 .event-block {
   position: absolute;
-  left: 50px;
+  left: 48px;
   right: 2px;
   z-index: 2;
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 3px 9px;
-  border-radius: 6px;
-  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--ev-color) 24%, var(--border-subtle));
   border-left: 3px solid var(--ev-color);
-  background: var(--bg-surface);
+  background: color-mix(in srgb, var(--ev-color) 11%, var(--bg-surface));
   color: var(--text-primary);
   text-align: left;
   cursor: pointer;
   overflow: hidden;
-  transition: border-color 0.14s ease, background-color 0.14s ease;
+  transition:
+    border-color 0.14s ease,
+    background-color 0.14s ease,
+    transform 0.12s ease;
 }
 
 .event-block:hover {
   border-color: var(--ev-color);
-  background: var(--bg-subtle);
+  background: color-mix(in srgb, var(--ev-color) 18%, var(--bg-surface));
+  z-index: 3;
 }
 
 .event-time {
-  font-size: 11px;
-  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ev-color);
   flex-shrink: 0;
 }
 
 .event-title {
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .empty-hint {
-  margin-top: 8px;
-  font-size: 12px;
+  margin-top: 6px;
+  font-size: 11.5px;
   color: var(--text-muted);
   text-align: center;
 }

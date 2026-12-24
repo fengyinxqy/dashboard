@@ -11,6 +11,7 @@ import {
   Moon,
   Play,
   Plus,
+  Rows3,
   Search,
   Sun,
   Timer,
@@ -39,7 +40,18 @@ interface PaletteItem {
   group: string;
   label: string;
   sublabel?: string;
-  icon: 'task' | 'note' | 'event' | 'link' | 'habit' | 'action' | 'nav' | 'theme' | 'timer' | 'request';
+  icon:
+    | 'task'
+    | 'note'
+    | 'event'
+    | 'link'
+    | 'habit'
+    | 'action'
+    | 'nav'
+    | 'theme'
+    | 'density'
+    | 'timer'
+    | 'request';
   external?: boolean;
   run: () => void;
 }
@@ -130,6 +142,17 @@ const quickItems = computed<PaletteItem[]>(() => [
     icon: 'theme',
     run: () => {
       themeStore.toggle();
+      close();
+    },
+  },
+  {
+    id: 'act-toggle-density',
+    group: '快捷操作',
+    label: themeStore.isCompact ? '切换为舒适视图密度' : '切换为紧凑视图密度',
+    sublabel: `当前：${themeStore.isCompact ? '紧凑驾驶舱' : '舒适留白'}`,
+    icon: 'density',
+    run: () => {
+      themeStore.toggleDensity();
       close();
     },
   },
@@ -391,6 +414,7 @@ function handleKeydown(e: KeyboardEvent): void {
                 v-else-if="item.icon === 'theme'"
                 :size="15"
               />
+              <Rows3 v-else-if="item.icon === 'density'" :size="15" />
               <Plus v-else :size="15" />
             </span>
 
@@ -420,6 +444,7 @@ function handleKeydown(e: KeyboardEvent): void {
   display: flex;
   flex-direction: column;
   max-height: 70vh;
+  box-shadow: var(--shadow-elevated), var(--highlight-top);
 }
 
 .palette-search {

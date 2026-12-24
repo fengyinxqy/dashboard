@@ -715,12 +715,12 @@ onUnmounted(() => {
             </div>
 
             <div class="history-controls">
-              <div class="filter-pills" role="group" aria-label="按领取状态筛选">
+              <div class="segmented-control" role="group" aria-label="按领取状态筛选">
                 <button
                   v-for="opt in filterOptions"
                   :key="opt.value"
                   type="button"
-                  class="filter-pill"
+                  class="segmented-btn"
                   :class="{ active: statusFilter === opt.value }"
                   :aria-pressed="statusFilter === opt.value"
                   @click="selectFilter(opt.value)"
@@ -1255,37 +1255,6 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-}
-
-.filter-pills {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px;
-  border-radius: 8px;
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-subtle);
-}
-
-.filter-pill {
-  padding: 3px 9px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 0.14s ease, color 0.14s ease;
-}
-
-.filter-pill:hover {
-  color: var(--text-primary);
-}
-
-.filter-pill.active {
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
 }
 
 .history-alert {

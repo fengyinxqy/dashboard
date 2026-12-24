@@ -15,11 +15,14 @@ const props = defineProps<{
 const timer = useFocusTimerStore();
 const message = useMessage();
 
-const PRESETS: Array<{ label: string; mode: TimerMode; minutes: number }> = [
-  { label: '专注 25m', mode: 'focus', minutes: 25 },
-  { label: '深度 50m', mode: 'focus', minutes: 50 },
-  { label: '短休 5m', mode: 'break', minutes: 5 },
-  { label: '长休 15m', mode: 'break', minutes: 15 },
+const RING_RADIUS = 38;
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+
+const PRESETS: Array<{ label: string; shortLabel: string; mode: TimerMode; minutes: number }> = [
+  { label: '专注 25m', shortLabel: '25m', mode: 'focus', minutes: 25 },
+  { label: '深度 50m', shortLabel: '50m', mode: 'focus', minutes: 50 },
+  { label: '短休 5m', shortLabel: '5m', mode: 'break', minutes: 5 },
+  { label: '长休 15m', shortLabel: '15m', mode: 'break', minutes: 15 },
 ];
 
 const taskOptions = computed(() =>
@@ -28,6 +31,19 @@ const taskOptions = computed(() =>
     value: t.id,
   })),
 );
+
+const ringDashOffset = computed(() => {
+  const ratio = Math.min(1, Math.max(0, timer.progressPercent / 100));
+  return RING_CIRCUMFERENCE * (1 - ratio);
+});
+
+const statusLabel = computed(() => {
+  if (timer.isRunning) {
+    return timer.mode === 'focus' ? '专注中' : '休息中';
+  }
+  if (timer.startedAt) return '已暂停';
+  return timer.mode === 'focus' ? '待开始' : '休息档';
+});
 
 function selectPreset(preset: (typeof PRESETS)[number]): void {
   if (timer.isRunning) {
@@ -59,7 +75,9 @@ watch(
   () => timer.lastCompletedEvent,
   (val, prev) => {
     if (val && val !== prev) {
-      message.success(timer.mode === 'focus' ? '完成一个专注番茄，干得漂亮！' : '休息结束，准备进入下一轮');
+      message.success(
+        timer.mode === 'focus' ? '完成一个专注番茄，干得漂亮' : '休息结束，准备进入下一轮',
+      );
     }
   },
 );
@@ -68,11 +86,14 @@ watch(
 <template>
   <component
     :is="embedded ? 'div' : 'section'"
-    :class="embedded ? 'focus-embedded' : 'surface-card focus-card'"
+    :class="[
+      embedded ? 'focus-embedded' : 'surface-card focus-card',
+      { 'is-running': timer.isRunning, 'is-break': timer.mode === 'break' },
+    ]"
   >
     <div v-if="!embedded" class="section-header">
       <h2 class="section-title">
-        <Timer :size="15" />
+        <Timer :size="15" aria-hidden="true" />
         专注番茄钟
       </h2>
       <span class="section-meta tabular-nums">
@@ -80,135 +101,200 @@ watch(
       </span>
     </div>
 
-    <div class="preset-bar">
-      <button
-        v-for="preset in PRESETS"
-        :key="preset.label"
-        type="button"
-        class="preset-pill"
-        :class="{
-          active: timer.mode === preset.mode && timer.plannedMinutes === preset.minutes,
-        }"
-        @click="selectPreset(preset)"
-      >
-        {{ preset.label }}
-      </button>
-    </div>
-
-    <div class="clock-stage">
-      <div class="clock-digits tabular-nums" :class="{ running: timer.isRunning }">
-        {{ timer.formattedRemaining }}
+    <div class="instrument-stage">
+      <!-- Circular Progress Ring -->
+      <div class="dial-shell" :class="{ running: timer.isRunning, break: timer.mode === 'break' }">
+        <svg class="dial-svg" viewBox="0 0 92 92" aria-hidden="true">
+          <circle class="dial-track" cx="46" cy="46" :r="RING_RADIUS" />
+          <circle
+            class="dial-progress"
+            :class="{ break: timer.mode === 'break' }"
+            cx="46"
+            cy="46"
+            :r="RING_RADIUS"
+            :stroke-dasharray="RING_CIRCUMFERENCE"
+            :stroke-dashoffset="ringDashOffset"
+          />
+        </svg>
+        <div class="dial-readout">
+          <div
+            class="clock-digits tabular-nums"
+            :class="{ running: timer.isRunning, break: timer.mode === 'break' }"
+          >
+            {{ timer.formattedRemaining }}
+          </div>
+          <div class="dial-status">
+            <span v-if="timer.isRunning" class="status-dot" aria-hidden="true" />
+            <span>{{ statusLabel }}</span>
+          </div>
+        </div>
       </div>
-      <div class="progress-track">
-        <div
-          class="progress-fill"
-          :class="{ break: timer.mode === 'break' }"
-          :style="{ width: `${timer.progressPercent}%` }"
-        />
+
+      <!-- Right Controls Stack -->
+      <div class="controls-stack">
+        <div class="segmented-control preset-bar" role="group" aria-label="计时预设">
+          <button
+            v-for="preset in PRESETS"
+            :key="preset.label"
+            type="button"
+            class="segmented-btn preset-pill"
+            :class="{
+              active: timer.mode === preset.mode && timer.plannedMinutes === preset.minutes,
+            }"
+            :aria-pressed="timer.mode === preset.mode && timer.plannedMinutes === preset.minutes"
+            :title="preset.label"
+            @click="selectPreset(preset)"
+          >
+            <span class="preset-full">{{ preset.label }}</span>
+            <span class="preset-short">{{ preset.shortLabel }}</span>
+          </button>
+        </div>
+
+        <div class="focus-task-row">
+          <NSelect
+            :value="timer.linkedTaskId"
+            :options="taskOptions"
+            size="small"
+            clearable
+            filterable
+            placeholder="关联一项今日任务（可选）"
+            @update:value="handleTaskChange"
+          />
+        </div>
+
+        <div class="focus-actions">
+          <NButton
+            size="small"
+            type="primary"
+            :secondary="timer.isRunning"
+            style="flex: 1"
+            @click="timer.toggle()"
+          >
+            <template #icon>
+              <Pause v-if="timer.isRunning" :size="14" aria-hidden="true" />
+              <Play v-else :size="14" aria-hidden="true" />
+            </template>
+            {{ timer.isRunning ? '暂停' : timer.startedAt ? '继续专注' : '开始专注' }}
+          </NButton>
+
+          <NTooltip v-if="timer.startedAt" trigger="hover">
+            <template #trigger>
+              <NButton
+                size="small"
+                quaternary
+                aria-label="提前完成并记入今日专注"
+                @click="handleFinishEarly"
+              >
+                <template #icon><Check :size="14" aria-hidden="true" /></template>
+              </NButton>
+            </template>
+            提前完成并记入今日专注
+          </NTooltip>
+
+          <NTooltip trigger="hover">
+            <template #trigger>
+              <NButton
+                size="small"
+                quaternary
+                aria-label="重置计时"
+                :disabled="!timer.startedAt && !timer.isRunning"
+                @click="handleReset"
+              >
+                <template #icon><RotateCcw :size="14" aria-hidden="true" /></template>
+              </NButton>
+            </template>
+            重置计时
+          </NTooltip>
+        </div>
       </div>
-    </div>
-
-    <div class="focus-task-row">
-      <NSelect
-        :value="timer.linkedTaskId"
-        :options="taskOptions"
-        size="small"
-        clearable
-        filterable
-        placeholder="关联一项今日任务（可选）"
-        @update:value="handleTaskChange"
-      />
-    </div>
-
-    <div class="focus-actions">
-      <NButton
-        type="primary"
-        :secondary="timer.isRunning"
-        style="flex: 1"
-        @click="timer.toggle()"
-      >
-        <template #icon>
-          <Pause v-if="timer.isRunning" :size="15" />
-          <Play v-else :size="15" />
-        </template>
-        {{ timer.isRunning ? '暂停' : timer.startedAt ? '继续专注' : '开始专注' }}
-      </NButton>
-
-      <NTooltip v-if="timer.startedAt" trigger="hover">
-        <template #trigger>
-          <NButton quaternary @click="handleFinishEarly">
-            <template #icon><Check :size="15" /></template>
-          </NButton>
-        </template>
-        提前完成并记入今日专注
-      </NTooltip>
-
-      <NTooltip trigger="hover">
-        <template #trigger>
-          <NButton quaternary :disabled="!timer.startedAt && !timer.isRunning" @click="handleReset">
-            <template #icon><RotateCcw :size="15" /></template>
-          </NButton>
-        </template>
-        重置计时
-      </NTooltip>
     </div>
   </component>
 </template>
 
 <style scoped>
 .focus-card {
-  padding: 18px 20px;
+  padding: var(--card-pad-y) var(--card-pad-x);
 }
 
 .focus-embedded {
   display: flex;
   flex-direction: column;
   height: 100%;
-  justify-content: space-between;
+  justify-content: center;
 }
 
-.preset-bar {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 6px;
-  padding: 3px;
-  border-radius: 8px;
-  background: var(--bg-subtle);
+.instrument-stage {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.dial-shell {
+  position: relative;
+  width: 96px;
+  height: 96px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: var(--bg-canvas);
   border: 1px solid var(--border-subtle);
+  transition:
+    border-color 0.2s ease,
+    box-shadow 0.2s ease;
 }
 
-.preset-pill {
-  border: none;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 500;
-  padding: 5px 4px;
-  border-radius: 6px;
-  cursor: pointer;
-  transition: all 0.14s ease;
+.dial-shell.running {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
-.preset-pill:hover {
-  color: var(--text-primary);
+.dial-shell.running.break {
+  border-color: color-mix(in srgb, var(--success) 40%, transparent);
+  box-shadow: 0 0 0 3px var(--success-soft);
 }
 
-.preset-pill.active {
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+.dial-svg {
+  width: 92px;
+  height: 92px;
+  transform: rotate(-90deg);
 }
 
-.clock-stage {
-  margin: 18px 0 14px;
-  text-align: center;
+.dial-track {
+  fill: none;
+  stroke: var(--bg-subtle);
+  stroke-width: 5;
+}
+
+.dial-progress {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 5;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 0.4s linear;
+}
+
+.dial-progress.break {
+  stroke: var(--success);
+}
+
+.dial-readout {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
 }
 
 .clock-digits {
-  font-size: 44px;
-  font-weight: 600;
-  letter-spacing: -0.04em;
-  line-height: 1.05;
+  font-family: var(--font-mono);
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.1;
   color: var(--text-primary);
   transition: color 0.15s ease;
 }
@@ -217,47 +303,105 @@ watch(
   color: var(--accent);
 }
 
-.progress-track {
-  margin-top: 12px;
-  height: 4px;
+.clock-digits.running.break {
+  color: var(--success);
+}
+
+.dial-status {
+  margin-top: 2px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.status-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+.controls-stack {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.preset-bar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   width: 100%;
-  border-radius: 999px;
-  background: var(--bg-subtle);
-  overflow: hidden;
 }
 
-.progress-fill {
-  height: 100%;
-  border-radius: 999px;
-  background: var(--accent);
-  transition: width 0.4s linear;
+.preset-pill {
+  padding: 3px 4px;
+  font-size: 11.5px;
+  min-height: 24px;
 }
 
-.progress-fill.break {
-  background: var(--success);
+.preset-full {
+  display: none;
+}
+
+.preset-short {
+  display: inline;
+  font-family: var(--font-mono);
 }
 
 .focus-task-row {
-  margin-bottom: 12px;
+  min-width: 0;
 }
 
 .focus-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 }
 
-@container (max-width: 340px) {
-  .preset-bar {
-    grid-template-columns: repeat(2, 1fr);
+@container (min-width: 440px) {
+  .preset-full {
+    display: inline;
   }
 
-  .clock-stage {
-    margin: 12px 0 10px;
+  .preset-short {
+    display: none;
+  }
+}
+
+@container (max-width: 320px) {
+  .instrument-stage {
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .dial-shell {
+    width: 84px;
+    height: 84px;
+  }
+
+  .dial-svg {
+    width: 80px;
+    height: 80px;
   }
 
   .clock-digits {
-    font-size: 36px;
+    font-size: 17px;
+  }
+
+  .controls-stack {
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dial-shell,
+  .dial-progress,
+  .clock-digits {
+    transition: none;
   }
 }
 </style>

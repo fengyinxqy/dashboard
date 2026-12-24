@@ -95,6 +95,12 @@ const isDirty = computed(() => {
 
 const renderedHtml = computed(() => renderMarkdownSafe(draft.content));
 
+const editorStats = computed(() => {
+  const chars = draft.content.trim().length;
+  const lines = draft.content.length === 0 ? 0 : draft.content.split('\n').length;
+  return { chars, lines };
+});
+
 function syncDraftFromNote(note: Note | null): void {
   if (!note) {
     draft.title = '';
@@ -312,10 +318,12 @@ onUnmounted(() => {
             <template #prefix><Search :size="13" /></template>
           </NInput>
 
-          <div class="list-toggle-row">
+          <div class="segmented-control list-toggle-row" role="tablist" aria-label="便签分类">
             <button
               type="button"
-              class="mini-tab"
+              role="tab"
+              :aria-selected="!showArchived"
+              class="segmented-btn"
               :class="{ active: !showArchived }"
               @click="showArchived = false"
             >
@@ -323,7 +331,9 @@ onUnmounted(() => {
             </button>
             <button
               type="button"
-              class="mini-tab"
+              role="tab"
+              :aria-selected="showArchived"
+              class="segmented-btn"
               :class="{ active: showArchived }"
               @click="showArchived = true"
             >
@@ -395,34 +405,49 @@ onUnmounted(() => {
       <section class="editor-pane">
         <template v-if="activeNote">
           <div class="editor-toolbar">
-            <div class="mode-pills">
-              <button
-                type="button"
-                class="mode-btn"
-                :class="{ active: viewMode === 'edit' }"
-                @click="viewMode = 'edit'"
-              >
-                <FileEdit :size="13" />
-                编辑
-              </button>
-              <button
-                type="button"
-                class="mode-btn"
-                :class="{ active: viewMode === 'split' }"
-                @click="viewMode = 'split'"
-              >
-                <Columns2 :size="13" />
-                分栏
-              </button>
-              <button
-                type="button"
-                class="mode-btn"
-                :class="{ active: viewMode === 'preview' }"
-                @click="viewMode = 'preview'"
-              >
-                <Eye :size="13" />
-                预览
-              </button>
+            <div class="toolbar-left">
+              <div class="segmented-control" role="tablist" aria-label="编辑器视图模式">
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="viewMode === 'edit'"
+                  class="segmented-btn"
+                  :class="{ active: viewMode === 'edit' }"
+                  @click="viewMode = 'edit'"
+                >
+                  <FileEdit :size="13" aria-hidden="true" />
+                  编辑
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="viewMode === 'split'"
+                  class="segmented-btn"
+                  :class="{ active: viewMode === 'split' }"
+                  @click="viewMode = 'split'"
+                >
+                  <Columns2 :size="13" aria-hidden="true" />
+                  分栏
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="viewMode === 'preview'"
+                  class="segmented-btn"
+                  :class="{ active: viewMode === 'preview' }"
+                  @click="viewMode = 'preview'"
+                >
+                  <Eye :size="13" aria-hidden="true" />
+                  预览
+                </button>
+              </div>
+
+              <span class="editor-status tabular-nums">
+                <span class="status-dot" :class="{ dirty: isDirty }" aria-hidden="true" />
+                <span>{{ isDirty ? '有未保存修改' : '已同步' }}</span>
+                <span class="status-sep">·</span>
+                <span>{{ editorStats.chars }} 字 / {{ editorStats.lines }} 行</span>
+              </span>
             </div>
 
             <div class="editor-ops">
@@ -581,27 +606,7 @@ onUnmounted(() => {
 .list-toggle-row {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 4px;
-  padding: 2px;
-  border-radius: 7px;
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-subtle);
-}
-
-.mini-tab {
-  border: none;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 500;
-  padding: 4px;
-  border-radius: 5px;
-  cursor: pointer;
-}
-
-.mini-tab.active {
-  background: var(--bg-surface);
-  color: var(--text-primary);
+  width: 100%;
 }
 
 .tag-filter-row {
@@ -638,12 +643,15 @@ onUnmounted(() => {
 .note-row {
   width: 100%;
   border: 1px solid transparent;
+  border-left: 3px solid transparent;
   background: transparent;
-  border-radius: 8px;
-  padding: 9px 10px;
+  border-radius: var(--radius-md);
+  padding: 8px 10px;
   text-align: left;
   cursor: pointer;
-  transition: background-color 0.12s ease, border-color 0.12s ease;
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease;
 }
 
 .note-row:hover {
@@ -653,6 +661,7 @@ onUnmounted(() => {
 .note-row.active {
   background: var(--bg-surface);
   border-color: var(--border-subtle);
+  border-left-color: var(--accent);
 }
 
 .note-row-head {
@@ -719,31 +728,34 @@ onUnmounted(() => {
   border-bottom: 1px solid var(--border-subtle);
 }
 
-.mode-pills {
-  display: inline-flex;
-  padding: 2px;
-  border-radius: 7px;
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-subtle);
+.toolbar-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
 }
 
-.mode-btn {
+.editor-status {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  border: none;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 500;
-  padding: 4px 10px;
-  border-radius: 5px;
-  cursor: pointer;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-muted);
 }
 
-.mode-btn.active {
-  background: var(--bg-surface);
-  color: var(--text-primary);
+.status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--success);
+}
+
+.status-dot.dirty {
+  background: var(--warning);
+}
+
+.status-sep {
+  opacity: 0.5;
 }
 
 .editor-ops {

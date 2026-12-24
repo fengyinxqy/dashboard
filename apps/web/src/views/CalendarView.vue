@@ -10,7 +10,7 @@ import {
   Trash2,
 } from 'lucide-vue-next';
 import { NButton, NEmpty, NPopconfirm, NSkeleton, NTooltip, useMessage } from 'naive-ui';
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { api } from '@/api/endpoints';
 import CountdownModal from '@/components/CountdownModal.vue';
@@ -59,6 +59,8 @@ const defaultEventEnd = ref('10:00');
 const countdownModalOpen = ref(false);
 const editingCountdown = ref<CountdownWithDays | null>(null);
 const gridScrollRef = ref<HTMLElement | null>(null);
+const nowTick = ref(Date.now());
+let clockTimer: number | null = null;
 
 const {
   selection: dragSelection,
@@ -101,13 +103,16 @@ const rangeLabel = computed(() => {
   return `${dates[0]} — ${dates[dates.length - 1]}`;
 });
 
-const nowMarkerTop = computed<number | null>(() => {
-  const now = new Date();
+const nowInfo = computed<{ top: number; label: string } | null>(() => {
+  const now = new Date(nowTick.value);
   const mins = now.getHours() * 60 + now.getMinutes();
   const minStart = START_HOUR * 60;
   const maxEnd = (END_HOUR + 1) * 60;
   if (mins < minStart || mins > maxEnd) return null;
-  return ((mins - minStart) / 60) * HOUR_HEIGHT;
+  return {
+    top: ((mins - minStart) / 60) * HOUR_HEIGHT,
+    label: `${pad2(now.getHours())}:${pad2(now.getMinutes())}`,
+  };
 });
 
 function allDayEventsFor(date: string): Event[] {
@@ -257,6 +262,13 @@ watch(
 
 onMounted(() => {
   void Promise.all([loadEvents(), loadCountdowns()]);
+  clockTimer = window.setInterval(() => {
+    nowTick.value = Date.now();
+  }, 30_000);
+});
+
+onUnmounted(() => {
+  if (clockTimer !== null) window.clearInterval(clockTimer);
 });
 </script>
 
@@ -294,10 +306,12 @@ onMounted(() => {
             <span class="range-title tabular-nums">{{ rangeLabel }}</span>
           </div>
 
-          <div class="mode-switch">
+          <div class="segmented-control" role="tablist" aria-label="日程视图切换">
             <button
               type="button"
-              class="mode-btn"
+              role="tab"
+              :aria-selected="viewMode === 'day'"
+              class="segmented-btn"
               :class="{ active: viewMode === 'day' }"
               @click="viewMode = 'day'"
             >
@@ -305,7 +319,9 @@ onMounted(() => {
             </button>
             <button
               type="button"
-              class="mode-btn"
+              role="tab"
+              :aria-selected="viewMode === 'week'"
+              class="segmented-btn"
               :class="{ active: viewMode === 'week' }"
               @click="viewMode = 'week'"
             >
@@ -388,11 +404,11 @@ onMounted(() => {
                 />
 
                 <div
-                  v-if="date === todayStr && nowMarkerTop !== null"
+                  v-if="date === todayStr && nowInfo !== null"
                   class="now-indicator"
-                  :style="{ top: `${nowMarkerTop}px` }"
+                  :style="{ top: `${nowInfo.top}px` }"
                 >
-                  <span class="now-dot" />
+                  <span class="now-pill tabular-nums">{{ nowInfo.label }}</span>
                 </div>
 
                 <TimelineDragOverlay
@@ -522,14 +538,14 @@ onMounted(() => {
 
 .calendar-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 300px;
-  gap: 16px;
+  grid-template-columns: minmax(0, 1fr) 292px;
+  gap: var(--section-gap);
   align-items: start;
 }
 
 .schedule-card,
 .countdown-panel {
-  padding: 18px 20px;
+  padding: var(--card-pad-y) var(--card-pad-x);
 }
 
 .schedule-toolbar {
@@ -538,7 +554,7 @@ onMounted(() => {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
 }
 
 .nav-group {
@@ -549,33 +565,8 @@ onMounted(() => {
 
 .range-title {
   margin-left: 6px;
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 600;
-}
-
-.mode-switch {
-  display: inline-flex;
-  padding: 3px;
-  border-radius: 8px;
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-subtle);
-}
-
-.mode-btn {
-  border: none;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 12.5px;
-  font-weight: 500;
-  padding: 4px 12px;
-  border-radius: 6px;
-  cursor: pointer;
-}
-
-.mode-btn.active {
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
 }
 
 .grid-scroll {
@@ -719,13 +710,13 @@ onMounted(() => {
 }
 
 .hour-slot {
-  border-bottom: 1px dashed var(--border-subtle);
+  border-bottom: 1px solid color-mix(in srgb, var(--border-subtle) 65%, transparent);
   cursor: pointer;
   transition: background-color 0.12s ease;
 }
 
 .hour-slot:hover {
-  background: var(--bg-hover);
+  background: var(--accent-soft);
 }
 
 .grid-scroll.is-dragging {
@@ -772,14 +763,18 @@ onMounted(() => {
   pointer-events: none;
 }
 
-.now-dot {
+.now-pill {
   position: absolute;
-  left: -4px;
-  top: -3px;
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
+  left: 4px;
+  top: -8px;
+  padding: 0 5px;
+  border-radius: 4px;
   background: var(--danger);
+  color: #ffffff;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.5;
 }
 
 .ev-block {
@@ -787,32 +782,37 @@ onMounted(() => {
   left: 3px;
   right: 3px;
   z-index: 2;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid color-mix(in srgb, var(--ev-color) 24%, var(--border-subtle));
   border-left: 3px solid var(--ev-color);
-  background: var(--bg-surface);
+  background: color-mix(in srgb, var(--ev-color) 11%, var(--bg-surface));
   color: var(--text-primary);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   padding: 3px 6px;
   text-align: left;
   cursor: pointer;
   overflow: hidden;
-  transition: border-color 0.14s ease;
+  transition:
+    border-color 0.14s ease,
+    background-color 0.14s ease;
 }
 
 .ev-block:hover {
   border-color: var(--ev-color);
+  background: color-mix(in srgb, var(--ev-color) 18%, var(--bg-surface));
   z-index: 3;
 }
 
 .ev-time {
-  font-size: 10.5px;
-  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ev-color);
   line-height: 1.2;
 }
 
 .ev-name {
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

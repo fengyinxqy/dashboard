@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   FEATURE_REQUEST_MAX_ATTACHMENT_BYTES,
@@ -97,8 +97,8 @@ export async function saveFeatureRequestAttachments(
   const dir = featureRequestAttachmentDir(dataDir, requestId);
   const now = nowIso();
   const insert = db.prepare(
-    `INSERT INTO feature_request_attachments (id, request_id, filename, mime_type, size, sort_order, created_at)
-     VALUES (@id, @request_id, @filename, @mime_type, @size, @sort_order, @created_at)`,
+    `INSERT INTO feature_request_attachments (id, request_id, filename, mime_type, size, sort_order, created_at, data)
+     VALUES (@id, @request_id, @filename, @mime_type, @size, @sort_order, @created_at, @data)`,
   );
   try {
     mkdirSync(dir, { recursive: true });
@@ -113,6 +113,7 @@ export async function saveFeatureRequestAttachments(
         size: attachment.bytes.length,
         sort_order: index,
         created_at: now,
+        data: attachment.bytes,
       });
     }
   } catch (error) {
@@ -125,9 +126,11 @@ export async function listFeatureRequestAttachmentRows(
   db: Db,
   requestId: string,
 ): Promise<FeatureRequestAttachmentRow[]> {
+  // 不查询 data 列，避免列表/详情接口把图片二进制一并读出
   return db
     .prepare<FeatureRequestAttachmentRow>(
-      'SELECT * FROM feature_request_attachments WHERE request_id = ? ORDER BY sort_order ASC, id ASC',
+      `SELECT id, request_id, filename, mime_type, size, sort_order, created_at
+       FROM feature_request_attachments WHERE request_id = ? ORDER BY sort_order ASC, id ASC`,
     )
     .all(requestId);
 }
@@ -145,6 +148,59 @@ export interface FeatureRequestAttachmentFile {
   mimeType: string;
 }
 
+function asBuffer(value: unknown): Buffer | null {
+  if (Buffer.isBuffer(value)) return value;
+  if (value instanceof Uint8Array) return Buffer.from(value);
+  return null;
+}
+
+/**
+ * 读取附件二进制：优先本地文件，文件不存在时从数据库回填（Vercel 等无服务器实例会回收 /tmp）。
+ * 返回二进制时同时把文件写回磁盘，便于 CLI 调度器继续通过附件路径读取。
+ */
+export async function readFeatureRequestAttachmentBytes(
+  db: Db,
+  dataDir: string,
+  row: FeatureRequestAttachmentRow,
+): Promise<Buffer | null> {
+  const filePath = featureRequestAttachmentPath(dataDir, row.request_id, row.id, row.mime_type);
+  if (existsSync(filePath)) {
+    try {
+      return readFileSync(filePath);
+    } catch {
+      // 读取失败时继续尝试数据库中的副本
+    }
+  }
+  const blob = await db
+    .prepare<{ data: unknown }>('SELECT data FROM feature_request_attachments WHERE id = ?')
+    .get(row.id);
+  const bytes = asBuffer(blob?.data);
+  if (!bytes) return null;
+  try {
+    mkdirSync(path.dirname(filePath), { recursive: true });
+    writeFileSync(filePath, bytes);
+  } catch {
+    // 回填失败不影响直接使用数据库内容
+  }
+  return bytes;
+}
+
+/** 确保某个需求的所有附件文件都在磁盘上，返回可访问的文件路径列表 */
+export async function ensureFeatureRequestAttachmentFiles(
+  db: Db,
+  dataDir: string,
+  requestId: string,
+): Promise<string[]> {
+  const rows = await listFeatureRequestAttachmentRows(db, requestId);
+  const paths: string[] = [];
+  for (const row of rows) {
+    const bytes = await readFeatureRequestAttachmentBytes(db, dataDir, row);
+    if (!bytes) continue;
+    paths.push(featureRequestAttachmentPath(dataDir, row.request_id, row.id, row.mime_type));
+  }
+  return paths;
+}
+
 export async function resolveFeatureRequestAttachmentFile(
   db: Db,
   dataDir: string,
@@ -157,9 +213,13 @@ export async function resolveFeatureRequestAttachmentFile(
     )
     .get(attachmentId, requestId);
   if (!row) return null;
-  const filePath = featureRequestAttachmentPath(dataDir, row.request_id, row.id, row.mime_type);
-  if (!existsSync(filePath)) return null;
-  return { filePath, filename: row.filename, mimeType: row.mime_type };
+  const bytes = await readFeatureRequestAttachmentBytes(db, dataDir, row);
+  if (!bytes) return null;
+  return {
+    filePath: featureRequestAttachmentPath(dataDir, row.request_id, row.id, row.mime_type),
+    filename: row.filename,
+    mimeType: row.mime_type,
+  };
 }
 
 export function deleteFeatureRequestAttachmentFiles(dataDir: string, requestId: string): void {

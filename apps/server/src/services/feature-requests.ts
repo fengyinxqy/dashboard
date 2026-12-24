@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs';
 import type { FeatureRequest } from '@dashboard/shared';
 import type { Db } from '../db';
 import { mapFeatureRequest, type FeatureRequestRow } from '../db/mappers';
@@ -7,8 +6,7 @@ import { AppError } from '../errors';
 import type { IssueDispatcher } from './multica-dispatcher';
 import {
   deleteFeatureRequestAttachmentFiles,
-  featureRequestAttachmentPath,
-  listFeatureRequestAttachmentRows,
+  ensureFeatureRequestAttachmentFiles,
   listFeatureRequestAttachments,
 } from './feature-request-attachments';
 
@@ -43,13 +41,9 @@ export class FeatureRequestService {
 
     try {
       if (!this.dispatcher) {
-        throw new Error('未配置自动领取：缺少 Multica CLI 或项目配置');
+        throw new Error('未配置自动领取：本地需 multica CLI，线上需配置 MULTICA_API_TOKEN');
       }
-      const attachmentPaths = (await listFeatureRequestAttachmentRows(this.db, row.id))
-        .map((attachment) =>
-          featureRequestAttachmentPath(this.dataDir, attachment.request_id, attachment.id, attachment.mime_type),
-        )
-        .filter((filePath) => existsSync(filePath));
+      const attachmentPaths = await ensureFeatureRequestAttachmentFiles(this.db, this.dataDir, row.id);
       const result = await this.dispatcher.dispatch({
         requestId: row.id,
         title: row.title,

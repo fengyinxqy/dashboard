@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from './app';
 import { openConfiguredDb } from './db';
+import { hasMulticaApiToken, MulticaApiDispatcher, resolveMulticaApiConfig } from './services/multica-dispatcher';
 
 // Vercel 函数默认 UTC；业务日期按本地日期计算，未显式配置时默认使用东八区
 if (!process.env.TZ) {
@@ -45,12 +46,15 @@ async function createApp(): Promise<FastifyInstance> {
   const dataDir = process.env.DATA_DIR?.trim() || DEFAULT_DATA_DIR;
   mkdirSync(dataDir, { recursive: true });
   const db = await openConfiguredDb(path.join(dataDir, 'dashboard.db'), resolveDatabaseUrl());
-  // 无服务器运行时不具备本机 Multica CLI，关闭页面提需求的自动领取
+  // 无服务器运行时不具备本机 Multica CLI，配置 MULTICA_API_TOKEN 后通过 HTTP API 自动领取
+  const dispatcher = hasMulticaApiToken()
+    ? new MulticaApiDispatcher(resolveMulticaApiConfig({ searchDir: process.cwd() }))
+    : null;
   const app = buildApp({
     db,
     dataDir,
     logger: { level: process.env.LOG_LEVEL ?? 'error' },
-    dispatcher: null,
+    dispatcher,
   });
   await app.ready();
   return app;

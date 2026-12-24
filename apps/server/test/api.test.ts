@@ -441,11 +441,11 @@ describe('高频导航', () => {
         .run('user-link-local', 'user-group-dev', '本地服务', 'http://localhost:3000', '', '调试', 0, now, now);
       await legacyDb.close();
 
-      // 升级打开数据库，触发 v5 迁移
+      // 升级打开数据库，触发 v5 及其后的迁移
       const upgradedDb = await openDb(dbPath);
       try {
         const version = (await upgradedDb.prepare('PRAGMA user_version').get()) as { user_version: number };
-        expect(version.user_version).toBe(5);
+        expect(version.user_version).toBe(6);
 
         const groups = (await upgradedDb
           .prepare('SELECT id, name, sort_order FROM link_groups ORDER BY sort_order ASC, created_at ASC')
@@ -937,6 +937,45 @@ describe('提需求与自动领取', () => {
     expect(del.status).toBe(204);
     expect(existsSync(dir)).toBe(false);
     expect((await call('GET', url)).status).toBe(404);
+  });
+
+  it('本地附件文件丢失时从数据库回填，读取与重试均可继续', async () => {
+    const seen: IssueDispatchInput[] = [];
+    activeDispatcher = {
+      async dispatch(input) {
+        seen.push(input);
+        throw new Error('模拟临时失败');
+      },
+    };
+    const created = await call('POST', '/api/feature-requests', {
+      title: '带图重试',
+      attachments: [pngAttachment()],
+    });
+    const id = created.body.data.id as string;
+    const dir = path.join(ctx.dataDir, 'attachments', 'feature-requests', id);
+    const url = created.body.data.attachments[0].url as string;
+    // 模拟 Vercel 冷启动后 /tmp 文件被回收
+    rmSync(dir, { recursive: true, force: true });
+    expect(existsSync(dir)).toBe(false);
+
+    const fileRes = await ctx.app.inject({ method: 'GET', url });
+    expect(fileRes.statusCode).toBe(200);
+    expect(fileRes.rawPayload.equals(PNG_BYTES)).toBe(true);
+
+    rmSync(dir, { recursive: true, force: true });
+    activeDispatcher = {
+      async dispatch(input) {
+        seen.push(input);
+        return { issueId: 'issue-uuid-7', issueIdentifier: 'ARIE-105' };
+      },
+    };
+    const retried = await call('POST', `/api/feature-requests/${id}/retry`);
+    expect(retried.status).toBe(200);
+    expect(retried.body.data.status).toBe('claimed');
+    const retryPath = seen[1]?.attachments?.[0];
+    expect(retryPath).toBeTruthy();
+    expect(existsSync(retryPath as string)).toBe(true);
+    expect((await ctx.app.inject({ method: 'GET', url: created.body.data.attachments[0].url })).statusCode).toBe(200);
   });
 });
 

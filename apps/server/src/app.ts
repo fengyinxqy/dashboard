@@ -6,12 +6,12 @@ import { ZodError } from 'zod';
 import type { AppContext } from './context';
 import { AppError } from './errors';
 import { registerRoutes } from './routes';
-import { MulticaCliDispatcher, resolveMulticaCliConfig, type IssueDispatcher } from './services/multica-dispatcher';
+import { createMulticaDispatcher, type IssueDispatcher } from './services/multica-dispatcher';
 
 export interface BuildAppOptions extends Omit<AppContext, 'dispatcher'> {
   staticDir?: string;
   logger?: boolean | Record<string, unknown>;
-  /** 未传入时使用基于环境变量与 .multica/project/resources.json 的默认 Multica CLI 调度器 */
+  /** 未传入时按环境变量选择：配置 MULTICA_API_TOKEN 走 HTTP API，否则使用本机 Multica CLI */
   dispatcher?: IssueDispatcher | null;
 }
 
@@ -64,7 +64,7 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
 
   const dispatcher =
     options.dispatcher === undefined
-      ? new MulticaCliDispatcher(resolveMulticaCliConfig({ searchDir: process.cwd(), workDir: options.dataDir }))
+      ? createMulticaDispatcher({ searchDir: process.cwd(), workDir: options.dataDir })
       : options.dispatcher;
   registerRoutes(app, { db: options.db, dataDir: options.dataDir, dispatcher });
   return app;

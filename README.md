@@ -101,6 +101,7 @@ npm run build:vercel   # 构建前端并把函数与静态资源写入 .vercel/o
 - 配置 `DATABASE_URL` 指向 Neon 等 PostgreSQL 后，业务数据（任务、便签、日程、习惯、导航等）持久化在数据库中；首次启动自动执行迁移并写入默认高频导航。
 - 函数本地只有 `/tmp` 可写且实例随冷启动回收，**提需求附件文件仍保存在 `/tmp/dashboard/attachments`，不跨实例持久**（元数据在数据库）；`GET /api/export` / `POST /api/import` 仍可用于 JSON 全量备份与恢复。
 - 页面提需求依赖本机 `multica` CLI 自动创建 issue，Vercel 函数内不可用，提交的需求会被记录为 `failed`，需本地服务重试。
+- Vercel 新项目默认开启 Deployment Protection（Vercel Authentication），直接访问 `*.vercel.app` 会跳转登录 Vercel 账号。如需公网匿名访问，请先在 Vercel 项目 Settings → Deployment Protection 中调整保护策略，并同时配置 `DASHBOARD_BASIC_USER` / `DASHBOARD_BASIC_PASSWORD`。
 
 ## 验证
 

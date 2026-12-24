@@ -12,9 +12,9 @@ export class ApiError extends Error {
   }
 }
 
-interface Envelope<T> {
+interface Envelope<T, M = { total?: number }> {
   data: T;
-  meta?: { total?: number };
+  meta?: M;
 }
 
 interface ErrorEnvelope {
@@ -53,7 +53,10 @@ async function parseError(response: Response): Promise<ApiError> {
   return new ApiError(response.status, 'API_ERROR', `请求失败 (${response.status})`);
 }
 
-export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function requestEnvelope<T, M = { total?: number }>(
+  path: string,
+  init?: RequestInit,
+): Promise<Envelope<T, M>> {
   const headers = new Headers(init?.headers);
   if (init?.body !== undefined && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
@@ -67,9 +70,13 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw await parseError(response);
   }
   if (response.status === 204) {
-    return undefined as T;
+    return { data: undefined as T };
   }
-  const body = (await response.json()) as Envelope<T>;
+  return (await response.json()) as Envelope<T, M>;
+}
+
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const body = await requestEnvelope<T>(path, init);
   return body.data;
 }
 

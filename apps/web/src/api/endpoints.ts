@@ -20,7 +20,7 @@ import type {
   TaskPriority,
   TaskStatus,
 } from '@dashboard/shared';
-import { buildQuery, request, requestRaw, requestWithMeta } from './client';
+import { buildQuery, request, requestEnvelope, requestRaw, requestWithMeta } from './client';
 
 export interface TaskCreateInput {
   title: string;
@@ -94,9 +94,15 @@ export interface EventCreateInput {
   all_day?: boolean;
   color?: string;
   note?: string;
+  sync_to_task?: boolean;
 }
 
-export type EventUpdateInput = Partial<EventCreateInput>;
+export type EventUpdateInput = Partial<Omit<EventCreateInput, 'sync_to_task'>>;
+
+export interface EventCreateResult {
+  event: Event;
+  synced_task: Task | null;
+}
 
 export interface CountdownCreateInput {
   title: string;
@@ -264,11 +270,15 @@ export const api = {
   listEvents(params?: { from?: string; to?: string }): Promise<Event[]> {
     return request<Event[]>(`/api/events${buildQuery(params)}`);
   },
-  createEvent(input: EventCreateInput): Promise<Event> {
-    return request<Event>('/api/events', {
+  async createEvent(input: EventCreateInput): Promise<EventCreateResult> {
+    const res = await requestEnvelope<Event, { synced_task?: Task }>('/api/events', {
       method: 'POST',
       body: JSON.stringify(input),
     });
+    return {
+      event: res.data,
+      synced_task: res.meta?.synced_task ?? null,
+    };
   },
   updateEvent(id: string, input: EventUpdateInput): Promise<Event> {
     return request<Event>(`/api/events/${encodeURIComponent(id)}`, {

@@ -70,6 +70,7 @@ export const taskEntitySchema = z.object({
   sort_order: z.number().int(),
   completed_at: datetimeSchema.nullable(),
   source_note_id: z.string().nullable(),
+  source_event_id: z.string().nullable().default(null),
   created_at: datetimeSchema,
   updated_at: datetimeSchema,
 });
@@ -414,6 +415,7 @@ export const eventCreateSchema = z
     all_day: z.boolean().optional(),
     color: z.string().trim().max(32).optional(),
     note: z.string().max(2000).optional(),
+    sync_to_task: z.boolean().optional(),
   })
   .strict();
 

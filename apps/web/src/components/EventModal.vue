@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import type { Event } from '@dashboard/shared';
+import type { Event, Task } from '@dashboard/shared';
 import {
   NButton,
+  NCheckbox,
   NDatePicker,
   NForm,
   NFormItem,
@@ -13,7 +14,7 @@ import {
   NTimePicker,
   useMessage,
 } from 'naive-ui';
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, reactive, ref, useId, watch } from 'vue';
 import { api } from '@/api/endpoints';
 import { formatLocalDate, isPastDate, timeToMinutes } from '@/utils/date';
 
@@ -27,7 +28,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'update:show': [value: boolean];
-  saved: [event: Event];
+  saved: [event: Event, syncedTask?: Task | null];
   deleted: [id: string];
 }>();
 
@@ -43,6 +44,8 @@ const COLOR_SWATCHES = [
 const message = useMessage();
 const submitting = ref(false);
 const deleting = ref(false);
+const currentToday = ref(formatLocalDate());
+const syncHintId = useId();
 
 const form = reactive<{
   title: string;
@@ -52,6 +55,7 @@ const form = reactive<{
   end_time: string | null;
   color: string;
   note: string;
+  sync_to_task: boolean;
 }>({
   title: '',
   date: formatLocalDate(),
@@ -60,19 +64,31 @@ const form = reactive<{
   end_time: '10:00',
   color: '#2563EB',
   note: '',
+  sync_to_task: false,
 });
 
 const isEdit = computed(() => Boolean(props.event));
+const isTodayEvent = computed(() => form.date === currentToday.value);
+const syncTaskLabel = computed(() =>
+  isTodayEvent.value ? '同时添加到今日任务' : '同时添加到待办任务',
+);
+const syncTaskHint = computed(() =>
+  isTodayEvent.value
+    ? '同步生成一条今日待办（截止日期为今天），可在任务列表勾选完成或绑定专注计时'
+    : `同步生成一条待办（截止日期为 ${form.date || '所选日期'}），到期当天将自动出现在「今日任务」`,
+);
 
 function isDateDisabled(ts: number): boolean {
   if (isEdit.value) return false;
-  return isPastDate(formatLocalDate(new Date(ts)));
+  return isPastDate(formatLocalDate(new Date(ts)), currentToday.value);
 }
 
 watch(
   () => [props.show, props.event, props.defaultDate, props.defaultStartTime, props.defaultEndTime] as const,
   ([visible, event, defaultDate, defaultStart, defaultEnd]) => {
     if (!visible) return;
+    const today = formatLocalDate();
+    currentToday.value = today;
     if (event) {
       form.title = event.title;
       form.date = event.date;
@@ -81,8 +97,8 @@ watch(
       form.end_time = event.end_time ?? '10:00';
       form.color = event.color || '#2563EB';
       form.note = event.note;
+      form.sync_to_task = false;
     } else {
-      const today = formatLocalDate();
       form.title = '';
       form.date = defaultDate && !isPastDate(defaultDate, today) ? defaultDate : today;
       form.all_day = false;
@@ -90,12 +106,14 @@ watch(
       form.end_time = defaultEnd || '10:00';
       form.color = '#2563EB';
       form.note = '';
+      form.sync_to_task = false;
     }
   },
   { immediate: true },
 );
 
 async function handleSubmit(): Promise<void> {
+  if (submitting.value) return;
   const title = form.title.trim();
   if (!title) {
     message.warning('请输入日程标题');
@@ -122,7 +140,7 @@ async function handleSubmit(): Promise<void> {
 
   submitting.value = true;
   try {
-    const payload = {
+    const basePayload = {
       title,
       date: form.date,
       all_day: form.all_day,
@@ -131,11 +149,24 @@ async function handleSubmit(): Promise<void> {
       color: form.color,
       note: form.note,
     };
-    const saved = props.event
-      ? await api.updateEvent(props.event.id, payload)
-      : await api.createEvent(payload);
-    message.success(props.event ? '日程已更新' : '日程已添加');
-    emit('saved', saved);
+    if (props.event) {
+      const saved = await api.updateEvent(props.event.id, basePayload);
+      message.success('日程已更新');
+      emit('saved', saved, null);
+    } else {
+      const result = await api.createEvent({
+        ...basePayload,
+        ...(form.sync_to_task ? { sync_to_task: true } : {}),
+      });
+      if (result.synced_task) {
+        message.success(
+          isTodayEvent.value ? '日程已添加，并同步到今日任务' : '日程已添加，并同步到待办任务',
+        );
+      } else {
+        message.success('日程已添加');
+      }
+      emit('saved', result.event, result.synced_task);
+    }
     emit('update:show', false);
   } catch (err) {
     message.error(err instanceof Error ? err.message : '保存日程失败');
@@ -242,6 +273,24 @@ async function handleDelete(): Promise<void> {
             placeholder="地点、议程或准备事项（可选）"
           />
         </NFormItem>
+
+        <div
+          v-if="!isEdit"
+          class="sync-task-row"
+          :class="{ active: form.sync_to_task, disabled: submitting }"
+        >
+          <NCheckbox
+            v-model:checked="form.sync_to_task"
+            :disabled="submitting"
+            class="sync-task-checkbox"
+            :aria-describedby="syncHintId"
+          >
+            <div class="sync-task-copy">
+              <span class="sync-task-label">{{ syncTaskLabel }}</span>
+              <span :id="syncHintId" class="sync-task-hint">{{ syncTaskHint }}</span>
+            </div>
+          </NCheckbox>
+        </div>
       </div>
     </NForm>
 
@@ -256,8 +305,8 @@ async function handleDelete(): Promise<void> {
           </NPopconfirm>
         </div>
         <NSpace>
-          <NButton @click="emit('update:show', false)">取消</NButton>
-          <NButton type="primary" :loading="submitting" @click="handleSubmit">
+          <NButton :disabled="submitting" @click="emit('update:show', false)">取消</NButton>
+          <NButton type="primary" :loading="submitting" :disabled="submitting" @click="handleSubmit">
             {{ isEdit ? '保存' : '添加日程' }}
           </NButton>
         </NSpace>
@@ -315,10 +364,77 @@ async function handleDelete(): Promise<void> {
   box-shadow: 0 0 0 2px var(--bg-surface), 0 0 0 4px var(--swatch);
 }
 
+.sync-task-row {
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.sync-task-row:hover:not(.disabled) {
+  border-color: var(--border-strong);
+}
+
+.sync-task-row:has(:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.sync-task-row.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.sync-task-row.disabled {
+  opacity: 0.6;
+}
+
+.sync-task-checkbox {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 12px;
+  align-items: flex-start;
+}
+
+.sync-task-checkbox :deep(.n-checkbox-box-wrapper) {
+  margin-top: 2px;
+}
+
+.sync-task-checkbox :deep(.n-checkbox__label) {
+  flex: 1;
+  min-width: 0;
+  padding-right: 0;
+}
+
+.sync-task-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sync-task-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+  line-height: 1.4;
+}
+
+.sync-task-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
 .modal-footer-split {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+@media (max-width: 520px) {
+  .form-row-2 {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

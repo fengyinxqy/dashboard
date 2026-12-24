@@ -4,7 +4,8 @@ import { eventCreateSchema, eventListQuerySchema, eventUpdateSchema, idParamSche
 import type { AppContext } from '../context';
 import { AppError } from '../errors';
 import { nowIso } from '../dates';
-import { mapEvent, type EventRow } from '../db/mappers';
+import { withTransaction } from '../db';
+import { mapEvent, mapTask, type EventRow, type TaskRow } from '../db/mappers';
 import { parseOrThrow } from '../validate';
 
 function normalizeTimes(allDay: boolean, startTime: string | null, endTime: string | null): { start_time: string | null; end_time: string | null } {
@@ -44,23 +45,53 @@ export function registerEventRoutes(app: FastifyInstance, ctx: AppContext): void
     const { start_time, end_time } = normalizeTimes(allDay, body.start_time ?? null, body.end_time ?? null);
     const id = randomUUID();
     const now = nowIso();
-    db.prepare(
-      `INSERT INTO events (id, title, date, start_time, end_time, all_day, color, note, created_at, updated_at)
-       VALUES (@id, @title, @date, @start_time, @end_time, @all_day, @color, @note, @created_at, @updated_at)`,
-    ).run({
-      id,
-      title: body.title,
-      date: body.date,
-      start_time,
-      end_time,
-      all_day: allDay ? 1 : 0,
-      color: body.color ?? '',
-      note: body.note ?? '',
-      created_at: now,
-      updated_at: now,
-    });
+    const syncToTask = body.sync_to_task ?? false;
+    const taskId = syncToTask ? randomUUID() : null;
+
+    const insertAll = () => {
+      db.prepare(
+        `INSERT INTO events (id, title, date, start_time, end_time, all_day, color, note, created_at, updated_at)
+         VALUES (@id, @title, @date, @start_time, @end_time, @all_day, @color, @note, @created_at, @updated_at)`,
+      ).run({
+        id,
+        title: body.title,
+        date: body.date,
+        start_time,
+        end_time,
+        all_day: allDay ? 1 : 0,
+        color: body.color ?? '',
+        note: body.note ?? '',
+        created_at: now,
+        updated_at: now,
+      });
+      if (taskId) {
+        db.prepare(
+          `INSERT INTO tasks (id, title, description, status, priority, is_today_focus, due_date, sort_order, completed_at, source_note_id, source_event_id, created_at, updated_at)
+           VALUES (@id, @title, @description, 'todo', 'medium', 0, @due_date, 0, NULL, NULL, @source_event_id, @created_at, @updated_at)`,
+        ).run({
+          id: taskId,
+          title: body.title,
+          description: body.note ?? '',
+          due_date: body.date,
+          source_event_id: id,
+          created_at: now,
+          updated_at: now,
+        });
+      }
+    };
+
+    if (taskId) {
+      withTransaction(db, insertAll);
+    } else {
+      insertAll();
+    }
+
     const row = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as unknown as EventRow;
-    return reply.code(201).send({ data: mapEvent(row) });
+    if (!taskId) {
+      return reply.code(201).send({ data: mapEvent(row) });
+    }
+    const taskRow = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId) as unknown as TaskRow;
+    return reply.code(201).send({ data: mapEvent(row), meta: { synced_task: mapTask(taskRow) } });
   });
 
   app.patch('/api/events/:id', async (request) => {

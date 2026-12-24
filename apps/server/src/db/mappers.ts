@@ -26,6 +26,7 @@ export interface TaskRow {
   sort_order: number;
   completed_at: string | null;
   source_note_id: string | null;
+  source_event_id: string | null;
   created_at: string;
   updated_at: string;
 }

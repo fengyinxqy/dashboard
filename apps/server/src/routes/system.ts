@@ -84,12 +84,12 @@ export function registerSystemRoutes(app: FastifyInstance, ctx: AppContext): voi
     const deleteNoteTags = db.prepare('DELETE FROM note_tags WHERE note_id = ?');
     const insertNoteTag = db.prepare('INSERT OR IGNORE INTO note_tags (note_id, tag) VALUES (?, ?)');
     const upsertTask = db.prepare(
-      `INSERT INTO tasks (id, title, description, status, priority, is_today_focus, due_date, sort_order, completed_at, source_note_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO tasks (id, title, description, status, priority, is_today_focus, due_date, sort_order, completed_at, source_note_id, source_event_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET title = excluded.title, description = excluded.description, status = excluded.status,
          priority = excluded.priority, is_today_focus = excluded.is_today_focus, due_date = excluded.due_date,
          sort_order = excluded.sort_order, completed_at = excluded.completed_at, source_note_id = excluded.source_note_id,
-         created_at = excluded.created_at, updated_at = excluded.updated_at`,
+         source_event_id = excluded.source_event_id, created_at = excluded.created_at, updated_at = excluded.updated_at`,
     );
     const upsertHabit = db.prepare(
       `INSERT INTO habits (id, name, icon, color, target_days_per_week, archived, sort_order, created_at, updated_at)
@@ -168,22 +168,6 @@ export function registerSystemRoutes(app: FastifyInstance, ctx: AppContext): voi
           deleteNoteTags.run(note.id);
           for (const tag of new Set(note.tags)) insertNoteTag.run(note.id, tag);
         }
-        for (const task of data.tasks) {
-          upsertTask.run(
-            task.id,
-            task.title,
-            task.description,
-            task.status,
-            task.priority,
-            flag(task.is_today_focus),
-            task.due_date,
-            task.sort_order,
-            task.completed_at,
-            task.source_note_id,
-            task.created_at,
-            task.updated_at,
-          );
-        }
         for (const habit of data.habits) {
           upsertHabit.run(
             habit.id,
@@ -225,6 +209,24 @@ export function registerSystemRoutes(app: FastifyInstance, ctx: AppContext): voi
             event.note,
             event.created_at,
             event.updated_at,
+          );
+        }
+        // 任务可能引用 events(source_event_id)，外键约束要求先写入日程再写入任务
+        for (const task of data.tasks) {
+          upsertTask.run(
+            task.id,
+            task.title,
+            task.description,
+            task.status,
+            task.priority,
+            flag(task.is_today_focus),
+            task.due_date,
+            task.sort_order,
+            task.completed_at,
+            task.source_note_id,
+            task.source_event_id,
+            task.created_at,
+            task.updated_at,
           );
         }
         for (const countdown of data.countdowns) {

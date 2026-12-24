@@ -22,7 +22,14 @@ export const datetimeSchema = z.string().datetime({ offset: true });
 
 export const idSchema = z.string().min(1).max(64);
 
-export const titleSchema = z.string().trim().min(1, '标题不能为空').max(200, '标题不能超过 200 字');
+export const TITLE_MAX_LENGTH = 200;
+export const FEATURE_REQUEST_TITLE_MAX_LENGTH = TITLE_MAX_LENGTH;
+
+export const titleSchema = z
+  .string()
+  .trim()
+  .min(1, '标题不能为空')
+  .max(TITLE_MAX_LENGTH, `标题不能超过 ${TITLE_MAX_LENGTH} 字`);
 
 export const boolQuerySchema = z.enum(['true', 'false']).transform((v) => v === 'true');
 

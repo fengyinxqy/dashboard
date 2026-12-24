@@ -196,7 +196,7 @@ async function handleDelete(): Promise<void> {
     :show="show"
     preset="card"
     :title="isEdit ? '编辑日程' : '新建日程'"
-    style="width: 480px; max-width: calc(100vw - 24px)"
+    style="width: 480px; max-width: calc(100dvw - 24px)"
     :bordered="true"
     @update:show="emit('update:show', $event)"
   >
@@ -260,6 +260,8 @@ async function handleDelete(): Promise<void> {
               :class="{ active: form.color === swatch.value }"
               :style="{ '--swatch': swatch.value }"
               :title="swatch.label"
+              :aria-label="`选择色标：${swatch.label}`"
+              :aria-pressed="form.color === swatch.value"
               @click="form.color = swatch.value"
             />
           </div>
@@ -343,6 +345,7 @@ async function handleDelete(): Promise<void> {
 .swatch-list {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
 }
 
@@ -429,12 +432,25 @@ async function handleDelete(): Promise<void> {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px 12px;
 }
 
 @media (max-width: 520px) {
   .form-row-2 {
     grid-template-columns: 1fr;
+  }
+
+  .swatch-btn {
+    width: 32px;
+    height: 32px;
+  }
+}
+
+@media (pointer: coarse) {
+  .swatch-btn {
+    width: 32px;
+    height: 32px;
   }
 }
 </style>

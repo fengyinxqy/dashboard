@@ -26,7 +26,7 @@ import {
   NTooltip,
   useMessage,
 } from 'naive-ui';
-import { computed, nextTick, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { api } from '@/api/endpoints';
 import HabitModal from '@/components/HabitModal.vue';
@@ -35,6 +35,28 @@ import { formatLocalDate, formatShortDate, getRecentDates, getWeekdayLabel } fro
 
 const route = useRoute();
 const message = useMessage();
+
+const MOBILE_BREAKPOINT_QUERY = '(max-width: 767px)';
+const isMobileViewport = ref(
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia(MOBILE_BREAKPOINT_QUERY).matches
+    : false,
+);
+let mobileMediaQuery: MediaQueryList | null = null;
+
+function handleMobileMediaChange(ev?: MediaQueryListEvent): void {
+  isMobileViewport.value = ev ? ev.matches : Boolean(mobileMediaQuery?.matches);
+}
+
+function scrollToSection(sectionId: string): void {
+  const el = document.getElementById(sectionId);
+  if (!el) return;
+  const reducedMotion =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  el.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'start' });
+}
 
 // Tasks state
 const scope = ref<'today' | 'todo' | 'done' | 'all'>('todo');
@@ -271,10 +293,19 @@ watch(
 );
 
 onMounted(() => {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    mobileMediaQuery = window.matchMedia(MOBILE_BREAKPOINT_QUERY);
+    handleMobileMediaChange();
+    mobileMediaQuery.addEventListener('change', handleMobileMediaChange);
+  }
   if (searchQuery.value) {
     scope.value = 'all';
   }
   void Promise.all([loadTasks(), loadHabits()]);
+});
+
+onUnmounted(() => {
+  mobileMediaQuery?.removeEventListener('change', handleMobileMediaChange);
 });
 </script>
 
@@ -287,20 +318,33 @@ onMounted(() => {
       </div>
       <div class="header-btns">
         <NButton secondary @click="openCreateHabit">
-          <template #icon><Flame :size="15" /></template>
+          <template #icon><Flame :size="15" aria-hidden="true" /></template>
           新建习惯
         </NButton>
         <NButton type="primary" @click="openCreateTask">
-          <template #icon><Plus :size="15" /></template>
+          <template #icon><Plus :size="15" aria-hidden="true" /></template>
           新建任务
         </NButton>
       </div>
     </div>
 
+    <nav class="mobile-section-nav" aria-label="页面分区快速跳转">
+      <button type="button" class="section-jump-btn" @click="scrollToSection('tasks-section')">
+        <CheckCircle2 :size="14" aria-hidden="true" />
+        <span>待办任务</span>
+        <span class="jump-count tabular-nums">{{ tasks.length }}</span>
+      </button>
+      <button type="button" class="section-jump-btn" @click="scrollToSection('habits-section')">
+        <Flame :size="14" aria-hidden="true" />
+        <span>习惯打卡</span>
+        <span class="jump-count tabular-nums">{{ habits.length }}</span>
+      </button>
+    </nav>
+
     <!-- Tasks Panel -->
-    <section class="surface-card panel-card">
+    <section id="tasks-section" class="surface-card panel-card section-anchor">
       <div class="toolbar">
-        <div class="segmented-control" role="tablist" aria-label="任务范围筛选">
+        <div class="segmented-control scope-switcher" role="tablist" aria-label="任务范围筛选">
           <button
             v-for="tab in scopeTabs"
             :key="tab.key"
@@ -321,11 +365,11 @@ onMounted(() => {
             size="small"
             clearable
             placeholder="搜索任务…"
-            style="width: 190px"
+            class="filter-search"
             @keyup.enter="loadTasks"
             @clear="loadTasks"
           >
-            <template #prefix><Search :size="13" /></template>
+            <template #prefix><Search :size="13" aria-hidden="true" /></template>
           </NInput>
 
           <NSelect
@@ -334,7 +378,7 @@ onMounted(() => {
             size="small"
             clearable
             placeholder="优先级"
-            style="width: 112px"
+            class="filter-priority"
           />
 
           <label class="focus-filter">
@@ -376,10 +420,12 @@ onMounted(() => {
             type="button"
             class="check-btn"
             :class="{ done: task.status === 'done' }"
+            :aria-label="task.status === 'done' ? `标记「${task.title}」为未完成` : `标记「${task.title}」为已完成`"
+            :aria-pressed="task.status === 'done'"
             @click="toggleTaskStatus(task)"
           >
-            <CheckCircle2 v-if="task.status === 'done'" :size="17" />
-            <Circle v-else :size="17" />
+            <CheckCircle2 v-if="task.status === 'done'" :size="17" aria-hidden="true" />
+            <Circle v-else :size="17" aria-hidden="true" />
           </button>
 
           <div class="task-content" @click="openEditTask(task)">
@@ -410,22 +456,30 @@ onMounted(() => {
                   type="button"
                   class="icon-btn"
                   :class="{ starred: task.is_today_focus }"
+                  :aria-label="task.is_today_focus ? '取消今日焦点' : '设为今日焦点'"
+                  :aria-pressed="task.is_today_focus"
                   @click="toggleFocus(task)"
                 >
-                  <Star :size="15" :fill="task.is_today_focus ? 'currentColor' : 'none'" />
+                  <Star :size="15" :fill="task.is_today_focus ? 'currentColor' : 'none'" aria-hidden="true" />
                 </button>
               </template>
               {{ task.is_today_focus ? '取消今日焦点' : '设为今日焦点' }}
             </NTooltip>
 
-            <button type="button" class="icon-btn" title="编辑" @click="openEditTask(task)">
-              <Pencil :size="14" />
+            <button
+              type="button"
+              class="icon-btn"
+              title="编辑"
+              aria-label="编辑任务"
+              @click="openEditTask(task)"
+            >
+              <Pencil :size="14" aria-hidden="true" />
             </button>
 
             <NPopconfirm @positive-click="deleteTask(task.id)">
               <template #trigger>
-                <button type="button" class="icon-btn danger" title="删除">
-                  <Trash2 :size="14" />
+                <button type="button" class="icon-btn danger" title="删除" aria-label="删除任务">
+                  <Trash2 :size="14" aria-hidden="true" />
                 </button>
               </template>
               确认删除这条任务吗？
@@ -444,10 +498,10 @@ onMounted(() => {
     </section>
 
     <!-- Habits 14-day Matrix -->
-    <section class="surface-card panel-card" style="margin-top: 16px">
-      <div class="section-header">
+    <section id="habits-section" class="surface-card panel-card section-anchor" style="margin-top: 16px">
+      <div class="section-header habits-header">
         <h2 class="section-title">
-          <ListTodo :size="15" />
+          <ListTodo :size="15" aria-hidden="true" />
           习惯打卡追踪（近 14 天）
         </h2>
         <label class="focus-filter">
@@ -458,7 +512,119 @@ onMounted(() => {
 
       <NSkeleton v-if="habitsLoading && habits.length === 0" text :repeat="4" />
 
-      <div v-else-if="habits.length > 0" class="matrix-scroll">
+      <div v-else-if="habits.length > 0 && isMobileViewport" class="habit-mobile-list">
+        <article
+          v-for="habit in habits"
+          :key="habit.id"
+          class="habit-mobile-card"
+          :class="{ archived: habit.archived }"
+          :style="{ '--habit-color': habit.color || '#0F766E' }"
+        >
+          <div class="habit-mobile-head">
+            <div class="habit-mobile-title-wrap">
+              <span class="habit-dot" :style="{ background: habit.color || '#0F766E' }" />
+              <div class="habit-mobile-title-text">
+                <div class="habit-name-row">
+                  <span class="habit-name-text">{{ habit.name }}</span>
+                  <NTag v-if="habit.archived" size="tiny" :bordered="false">已归档</NTag>
+                </div>
+                <span class="habit-target">每周目标 {{ habit.target_days_per_week }} 天</span>
+              </div>
+            </div>
+
+            <div class="ops-inline">
+              <button
+                type="button"
+                class="icon-btn"
+                title="编辑"
+                aria-label="编辑习惯"
+                @click="openEditHabit(habit)"
+              >
+                <Pencil :size="14" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                class="icon-btn"
+                :title="habit.archived ? '恢复' : '归档'"
+                :aria-label="habit.archived ? '恢复习惯' : '归档习惯'"
+                @click="toggleArchiveHabit(habit)"
+              >
+                <Archive :size="14" aria-hidden="true" />
+              </button>
+              <NPopconfirm @positive-click="deleteHabit(habit.id)">
+                <template #trigger>
+                  <button type="button" class="icon-btn danger" title="删除" aria-label="删除习惯">
+                    <Trash2 :size="14" aria-hidden="true" />
+                  </button>
+                </template>
+                删除习惯会同时清空其打卡记录，确认删除吗？
+              </NPopconfirm>
+            </div>
+          </div>
+
+          <div class="habit-mobile-summary">
+            <button
+              type="button"
+              class="habit-today-btn"
+              :class="{ checked: habit.checkins.includes(todayStr) }"
+              :aria-pressed="habit.checkins.includes(todayStr)"
+              @click="toggleHabitDay(habit, todayStr)"
+            >
+              <CheckCircle2 v-if="habit.checkins.includes(todayStr)" :size="16" aria-hidden="true" />
+              <Circle v-else :size="16" aria-hidden="true" />
+              <span>{{ habit.checkins.includes(todayStr) ? '今日已打卡' : '今日打卡' }}</span>
+            </button>
+
+            <div class="habit-mobile-metrics tabular-nums">
+              <div class="mobile-rate-wrap">
+                <span class="mobile-metric-label">14天 {{ habitRate14(habit) }}%</span>
+                <div class="rate-track mobile-rate-track" aria-hidden="true">
+                  <div
+                    class="rate-fill"
+                    :style="{
+                      width: `${habitRate14(habit)}%`,
+                      background: habit.color || 'var(--accent)',
+                    }"
+                  />
+                </div>
+              </div>
+              <span class="streak-badge" :class="{ active: habit.streak > 0 }">
+                连续 {{ habit.streak }} 天
+              </span>
+            </div>
+          </div>
+
+          <div class="mobile-days-grid" role="group" :aria-label="`${habit.name} 近 14 天打卡记录`">
+            <button
+              v-for="day in recent14Days"
+              :key="day"
+              type="button"
+              class="mobile-day-btn tabular-nums"
+              :class="{
+                checked: habit.checkins.includes(day),
+                today: day === todayStr,
+              }"
+              :aria-pressed="habit.checkins.includes(day)"
+              :aria-label="`${habit.name} ${day} ${habit.checkins.includes(day) ? '已打卡' : '未打卡'}`"
+              @click="toggleHabitDay(habit, day)"
+            >
+              <span class="mobile-day-wk">{{ day === todayStr ? '今' : getWeekdayLabel(day).replace('周', '') }}</span>
+              <span class="mobile-day-num">{{ formatShortDate(day) }}</span>
+              <span class="mobile-day-mark" aria-hidden="true">
+                <Check v-if="habit.checkins.includes(day)" :size="11" />
+              </span>
+            </button>
+          </div>
+        </article>
+      </div>
+
+      <div
+        v-else-if="habits.length > 0"
+        tabindex="0"
+        role="region"
+        aria-label="习惯近 14 天打卡矩阵"
+        class="matrix-scroll"
+      >
         <table class="habit-matrix">
           <thead>
             <tr>
@@ -480,7 +646,7 @@ onMounted(() => {
           </thead>
           <tbody>
             <tr v-for="habit in habits" :key="habit.id" :class="{ archived: habit.archived }">
-              <td class="col-name">
+              <th scope="row" class="col-name">
                 <div class="habit-title-cell">
                   <span
                     class="habit-dot"
@@ -489,7 +655,7 @@ onMounted(() => {
                   <span class="habit-name-text">{{ habit.name }}</span>
                   <span class="habit-target">每周 {{ habit.target_days_per_week }} 天</span>
                 </div>
-              </td>
+              </th>
               <td class="col-rate tabular-nums">
                 <div class="rate-cell">
                   <span class="rate-val">{{ habitRate14(habit) }}%</span>
@@ -533,21 +699,28 @@ onMounted(() => {
               </td>
               <td class="col-ops">
                 <div class="ops-inline">
-                  <button type="button" class="icon-btn" title="编辑" @click="openEditHabit(habit)">
-                    <Pencil :size="14" />
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    title="编辑"
+                    aria-label="编辑习惯"
+                    @click="openEditHabit(habit)"
+                  >
+                    <Pencil :size="14" aria-hidden="true" />
                   </button>
                   <button
                     type="button"
                     class="icon-btn"
                     :title="habit.archived ? '恢复' : '归档'"
+                    :aria-label="habit.archived ? '恢复习惯' : '归档习惯'"
                     @click="toggleArchiveHabit(habit)"
                   >
-                    <Archive :size="14" />
+                    <Archive :size="14" aria-hidden="true" />
                   </button>
                   <NPopconfirm @positive-click="deleteHabit(habit.id)">
                     <template #trigger>
-                      <button type="button" class="icon-btn danger" title="删除">
-                        <Trash2 :size="14" />
+                      <button type="button" class="icon-btn danger" title="删除" aria-label="删除习惯">
+                        <Trash2 :size="14" aria-hidden="true" />
                       </button>
                     </template>
                     删除习惯会同时清空其打卡记录，确认删除吗？
@@ -579,6 +752,14 @@ onMounted(() => {
   gap: 8px;
 }
 
+.mobile-section-nav {
+  display: none;
+}
+
+.section-anchor {
+  scroll-margin-top: calc(var(--topbar-height) + 12px);
+}
+
 .panel-card {
   padding: var(--card-pad-y) var(--card-pad-x);
 }
@@ -597,6 +778,14 @@ onMounted(() => {
   align-items: center;
   flex-wrap: wrap;
   gap: 10px;
+}
+
+.filter-search {
+  width: 190px;
+}
+
+.filter-priority {
+  width: 112px;
 }
 
 .focus-filter {
@@ -756,11 +945,13 @@ onMounted(() => {
 /* Matrix */
 .matrix-scroll {
   overflow-x: auto;
+  overscroll-behavior-x: contain;
 }
 
 .habit-matrix {
   width: 100%;
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   min-width: 720px;
 }
 
@@ -771,7 +962,7 @@ onMounted(() => {
   text-align: center;
 }
 
-.habit-matrix th {
+.habit-matrix thead th {
   font-size: 11.5px;
   font-weight: 500;
   color: var(--text-muted);
@@ -780,6 +971,15 @@ onMounted(() => {
 .habit-matrix .col-name {
   text-align: left;
   min-width: 176px;
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 2;
+  background: var(--bg-surface);
+  font-weight: 500;
+}
+
+.habit-matrix thead .col-name {
+  z-index: 3;
 }
 
 .habit-matrix .col-rate {
@@ -909,5 +1109,318 @@ tr.archived {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+}
+
+/* Mobile Habit Cards */
+.habit-mobile-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.habit-mobile-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+
+.habit-mobile-card.archived {
+  opacity: 0.62;
+}
+
+.habit-mobile-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.habit-mobile-title-wrap {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.habit-mobile-title-wrap .habit-dot {
+  margin-top: 6px;
+}
+
+.habit-mobile-title-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.habit-name-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.habit-mobile-card .habit-name-text {
+  overflow-wrap: break-word;
+}
+
+.habit-mobile-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.habit-today-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 40px;
+  padding: 6px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease;
+}
+
+.habit-today-btn.checked {
+  background: var(--habit-color);
+  border-color: var(--habit-color);
+  color: #ffffff;
+}
+
+.habit-mobile-metrics {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.mobile-rate-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+}
+
+.mobile-metric-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.mobile-rate-track {
+  width: 64px;
+}
+
+.mobile-days-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.mobile-day-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  min-height: 48px;
+  padding: 4px 2px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease;
+}
+
+.mobile-day-btn.today {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.mobile-day-btn.checked {
+  background: var(--habit-color);
+  border-color: var(--habit-color);
+  color: #ffffff;
+}
+
+.mobile-day-wk {
+  font-size: 10px;
+  line-height: 1.2;
+  opacity: 0.8;
+}
+
+.mobile-day-num {
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.mobile-day-mark {
+  height: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+@media (max-width: 767px) {
+  .header-btns {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+  }
+
+  .mobile-section-nav {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+
+  .section-jump-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 40px;
+    padding: 6px 10px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    box-shadow: var(--shadow-xs);
+  }
+
+  .jump-count {
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+  }
+
+  .panel-card {
+    padding: 12px;
+  }
+
+  .toolbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .scope-switcher {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    width: 100%;
+  }
+
+  .scope-switcher .segmented-btn {
+    min-height: 36px;
+    padding: 6px 4px;
+  }
+
+  .filters {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+    width: 100%;
+  }
+
+  .filter-search {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+
+  .filter-priority {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .focus-filter {
+    min-height: 34px;
+    white-space: nowrap;
+  }
+
+  .habits-header {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .task-item {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: start;
+    gap: 8px 10px;
+    padding: 10px;
+  }
+
+  .check-btn {
+    margin-top: 0;
+    width: 36px;
+    height: 36px;
+    align-items: center;
+    justify-content: center;
+    border-radius: 8px;
+  }
+
+  .task-actions {
+    grid-column: 1 / -1;
+    justify-content: flex-end;
+    gap: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .icon-btn {
+    width: 36px;
+    height: 36px;
+  }
+}
+
+@media (max-width: 360px) {
+  .mobile-days-grid {
+    gap: 3px;
+  }
+
+  .mobile-day-num {
+    font-size: 9.5px;
+  }
+}
+
+@media (pointer: coarse) {
+  .habit-today-btn {
+    min-height: 44px;
+  }
+
+  .icon-btn,
+  .check-btn {
+    min-width: 40px;
+    min-height: 40px;
+  }
 }
 </style>

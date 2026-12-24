@@ -38,7 +38,16 @@ const START_HOUR = 7;
 const END_HOUR = 22;
 const HOUR_HEIGHT = 48;
 
-const viewMode = ref<'week' | 'day'>('week');
+const MOBILE_BREAKPOINT_QUERY = '(max-width: 767px)';
+const isMobileViewport = ref(
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia(MOBILE_BREAKPOINT_QUERY).matches
+    : false,
+);
+let mobileMediaQuery: MediaQueryList | null = null;
+const hasManualViewChoice = ref(false);
+
+const viewMode = ref<'week' | 'day'>(isMobileViewport.value ? 'day' : 'week');
 const anchorDate = ref<string>(
   typeof route.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(route.query.date)
     ? route.query.date
@@ -91,9 +100,45 @@ const hours = computed(() =>
   Array.from({ length: END_HOUR - START_HOUR + 1 }, (_, i) => START_HOUR + i),
 );
 
+const weekDates = computed(() => getWeekDates(anchorDate.value));
+
 const visibleDates = computed(() =>
-  viewMode.value === 'week' ? getWeekDates(anchorDate.value) : [anchorDate.value],
+  viewMode.value === 'week' ? weekDates.value : [anchorDate.value],
 );
+
+const showMobileWeekStrip = computed(
+  () => isMobileViewport.value && viewMode.value === 'day',
+);
+
+const fetchDates = computed(() =>
+  viewMode.value === 'week' || showMobileWeekStrip.value ? weekDates.value : [anchorDate.value],
+);
+
+const fetchRangeKey = computed(() => {
+  const dates = fetchDates.value;
+  return `${dates[0] ?? ''}_${dates[dates.length - 1] ?? ''}`;
+});
+
+function setViewMode(mode: 'week' | 'day'): void {
+  hasManualViewChoice.value = true;
+  viewMode.value = mode;
+}
+
+function selectDate(date: string): void {
+  anchorDate.value = date;
+}
+
+function hasEventsOn(date: string): boolean {
+  return events.value.some((e) => e.date === date);
+}
+
+function handleMobileMediaChange(ev?: MediaQueryListEvent): void {
+  const matches = ev ? ev.matches : Boolean(mobileMediaQuery?.matches);
+  isMobileViewport.value = matches;
+  if (!hasManualViewChoice.value) {
+    viewMode.value = matches ? 'day' : 'week';
+  }
+}
 
 const rangeLabel = computed(() => {
   const dates = visibleDates.value;
@@ -148,7 +193,7 @@ function countdownText(days: number): string {
 async function loadEvents(): Promise<void> {
   eventsLoading.value = true;
   try {
-    const dates = visibleDates.value;
+    const dates = fetchDates.value;
     events.value = await api.listEvents({
       from: dates[0],
       to: dates[dates.length - 1],
@@ -248,6 +293,9 @@ async function deleteCountdown(id: string): Promise<void> {
 
 watch([anchorDate, viewMode], () => {
   cancelDrag();
+});
+
+watch(fetchRangeKey, () => {
   void loadEvents();
 });
 
@@ -261,6 +309,11 @@ watch(
 );
 
 onMounted(() => {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    mobileMediaQuery = window.matchMedia(MOBILE_BREAKPOINT_QUERY);
+    handleMobileMediaChange();
+    mobileMediaQuery.addEventListener('change', handleMobileMediaChange);
+  }
   void Promise.all([loadEvents(), loadCountdowns()]);
   clockTimer = window.setInterval(() => {
     nowTick.value = Date.now();
@@ -268,6 +321,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  mobileMediaQuery?.removeEventListener('change', handleMobileMediaChange);
   if (clockTimer !== null) window.clearInterval(clockTimer);
 });
 </script>
@@ -296,24 +350,34 @@ onUnmounted(() => {
       <section class="surface-card schedule-card">
         <div class="schedule-toolbar">
           <div class="nav-group">
-            <NButton size="small" quaternary @click="shiftRange(-1)">
-              <template #icon><ChevronLeft :size="16" /></template>
+            <NButton
+              size="small"
+              quaternary
+              :aria-label="viewMode === 'week' ? '上一周' : '上一天'"
+              @click="shiftRange(-1)"
+            >
+              <template #icon><ChevronLeft :size="16" aria-hidden="true" /></template>
             </NButton>
             <NButton size="small" secondary @click="jumpToday">今天</NButton>
-            <NButton size="small" quaternary @click="shiftRange(1)">
-              <template #icon><ChevronRight :size="16" /></template>
+            <NButton
+              size="small"
+              quaternary
+              :aria-label="viewMode === 'week' ? '下一周' : '下一天'"
+              @click="shiftRange(1)"
+            >
+              <template #icon><ChevronRight :size="16" aria-hidden="true" /></template>
             </NButton>
             <span class="range-title tabular-nums">{{ rangeLabel }}</span>
           </div>
 
-          <div class="segmented-control" role="tablist" aria-label="日程视图切换">
+          <div class="segmented-control view-switcher" role="tablist" aria-label="日程视图切换">
             <button
               type="button"
               role="tab"
               :aria-selected="viewMode === 'day'"
               class="segmented-btn"
               :class="{ active: viewMode === 'day' }"
-              @click="viewMode = 'day'"
+              @click="setViewMode('day')"
             >
               日视图
             </button>
@@ -323,11 +387,37 @@ onUnmounted(() => {
               :aria-selected="viewMode === 'week'"
               class="segmented-btn"
               :class="{ active: viewMode === 'week' }"
-              @click="viewMode = 'week'"
+              @click="setViewMode('week')"
             >
               周视图
             </button>
           </div>
+        </div>
+
+        <div
+          v-if="showMobileWeekStrip"
+          class="mobile-week-strip"
+          role="tablist"
+          aria-label="选择本周日期"
+        >
+          <button
+            v-for="date in weekDates"
+            :key="`strip-${date}`"
+            type="button"
+            role="tab"
+            :aria-selected="date === anchorDate"
+            class="week-strip-btn"
+            :class="{
+              active: date === anchorDate,
+              today: date === todayStr,
+              'is-past': isPastDate(date, todayStr),
+            }"
+            @click="selectDate(date)"
+          >
+            <span class="strip-wk">{{ getWeekdayLabel(date).replace('周', '') }}</span>
+            <span class="strip-day tabular-nums">{{ Number(date.slice(8, 10)) }}</span>
+            <span class="strip-dot" :class="{ visible: hasEventsOn(date) }" aria-hidden="true" />
+          </button>
         </div>
 
         <NSkeleton v-if="eventsLoading && events.length === 0" text :repeat="8" />
@@ -335,12 +425,15 @@ onUnmounted(() => {
         <div
           v-else
           ref="gridScrollRef"
+          tabindex="0"
+          role="region"
+          aria-label="日程时间线网格"
           class="grid-scroll"
           :class="{ 'is-dragging': isDragging }"
         >
           <div class="grid-inner" :class="{ 'is-day': viewMode === 'day' }">
             <!-- Day Header Row -->
-            <div class="grid-header">
+            <div v-if="!showMobileWeekStrip" class="grid-header">
               <div class="time-gutter-head" />
               <div
                 v-for="date in visibleDates"
@@ -475,9 +568,11 @@ onUnmounted(() => {
                     type="button"
                     class="icon-btn"
                     :class="{ pinned: cd.pinned }"
+                    :aria-label="cd.pinned ? '取消置顶到首页' : '置顶到今日工作台'"
+                    :aria-pressed="cd.pinned"
                     @click="toggleCountdownPin(cd)"
                   >
-                    <Pin :size="13" />
+                    <Pin :size="13" aria-hidden="true" />
                   </button>
                 </template>
                 {{ cd.pinned ? '取消置顶到首页' : '置顶到今日工作台' }}
@@ -486,14 +581,15 @@ onUnmounted(() => {
                 type="button"
                 class="icon-btn"
                 title="编辑"
+                aria-label="编辑倒计时"
                 @click="openEditCountdown(cd)"
               >
-                <Pencil :size="13" />
+                <Pencil :size="13" aria-hidden="true" />
               </button>
               <NPopconfirm @positive-click="deleteCountdown(cd.id)">
                 <template #trigger>
-                  <button type="button" class="icon-btn danger" title="删除">
-                    <Trash2 :size="13" />
+                  <button type="button" class="icon-btn danger" title="删除" aria-label="删除倒计时">
+                    <Trash2 :size="13" aria-hidden="true" />
                   </button>
                 </template>
                 确认删除这个倒计时吗？
@@ -546,6 +642,7 @@ onUnmounted(() => {
 .schedule-card,
 .countdown-panel {
   padding: var(--card-pad-y) var(--card-pad-x);
+  min-width: 0;
 }
 
 .schedule-toolbar {
@@ -560,19 +657,96 @@ onUnmounted(() => {
 .nav-group {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
 }
 
 .range-title {
   margin-left: 6px;
   font-size: 13.5px;
   font-weight: 600;
+  overflow-wrap: break-word;
+}
+
+.mobile-week-strip {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
+  margin-bottom: 10px;
+  padding: 6px 4px;
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+}
+
+.week-strip-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-height: 48px;
+  padding: 5px 2px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  cursor: pointer;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease;
+}
+
+.week-strip-btn.is-past {
+  color: var(--text-muted);
+}
+
+.week-strip-btn.today {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.week-strip-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-contrast);
+}
+
+.strip-wk {
+  font-size: 10.5px;
+  line-height: 1.2;
+  opacity: 0.78;
+}
+
+.strip-day {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.strip-dot {
+  width: 4px;
+  height: 4px;
+  border-radius: 999px;
+  background: transparent;
+}
+
+.strip-dot.visible {
+  background: var(--accent);
+}
+
+.week-strip-btn.active .strip-dot.visible {
+  background: var(--accent-contrast);
 }
 
 .grid-scroll {
   overflow-x: auto;
-  max-height: calc(100vh - 220px);
+  max-height: calc(100dvh - 220px);
   overflow-y: auto;
+  overscroll-behavior-x: contain;
 }
 
 .grid-inner {
@@ -580,7 +754,8 @@ onUnmounted(() => {
 }
 
 .grid-inner.is-day {
-  min-width: 320px;
+  min-width: 0;
+  width: 100%;
 }
 
 .grid-header {
@@ -597,6 +772,23 @@ onUnmounted(() => {
 .time-gutter {
   width: 52px;
   flex-shrink: 0;
+  position: sticky;
+  inset-inline-start: 0;
+}
+
+.time-gutter-head {
+  z-index: 6;
+  background: var(--bg-surface);
+}
+
+.time-gutter-allday {
+  z-index: 4;
+  background: var(--bg-canvas);
+}
+
+.time-gutter {
+  z-index: 3;
+  background: var(--bg-surface);
 }
 
 .day-head {
@@ -684,6 +876,10 @@ onUnmounted(() => {
   transform: translateY(-7px);
 }
 
+.gutter-label:first-child {
+  transform: translateY(1px);
+}
+
 .day-column {
   flex: 1;
   min-width: 0;
@@ -691,6 +887,7 @@ onUnmounted(() => {
   border-left: 1px solid var(--border-subtle);
   -webkit-user-select: none;
   user-select: none;
+  -webkit-touch-callout: none;
 }
 
 .day-column.today {
@@ -913,7 +1110,120 @@ onUnmounted(() => {
 
 @media (max-width: 1080px) {
   .calendar-layout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 767px) {
+  .header-btns {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+  }
+
+  .schedule-card,
+  .countdown-panel {
+    padding: 12px;
+  }
+
+  .schedule-toolbar {
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .nav-group {
+    width: 100%;
+    gap: 4px;
+  }
+
+  .range-title {
+    flex-basis: 100%;
+    margin-left: 0;
+    margin-top: 2px;
+    font-size: 13.5px;
+    color: var(--text-primary);
+  }
+
+  .view-switcher {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+  }
+
+  .view-switcher .segmented-btn {
+    min-height: 36px;
+  }
+
+  .grid-scroll {
+    max-height: min(62dvh, 560px);
+    min-height: 320px;
+  }
+
+  .grid-inner {
+    min-width: 560px;
+  }
+
+  .grid-inner.is-day {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .time-gutter-head,
+  .time-gutter-allday,
+  .time-gutter {
+    width: 44px;
+  }
+
+  .gutter-label {
+    font-size: 10.5px;
+    padding-right: 6px;
+  }
+
+  .allday-pill {
+    min-height: 32px;
+    padding: 4px 8px;
+    display: flex;
+    align-items: center;
+    font-size: 12px;
+  }
+
+  .ev-block {
+    min-height: 30px;
+    padding: 4px 7px;
+  }
+
+  .cd-card {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .cd-title {
+    white-space: normal;
+    overflow-wrap: break-word;
+  }
+
+  .cd-ops {
+    justify-content: flex-end;
+    gap: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .icon-btn {
+    width: 36px;
+    height: 36px;
+  }
+}
+
+@media (pointer: coarse) {
+  .icon-btn {
+    min-width: 40px;
+    min-height: 40px;
+  }
+
+  .allday-pill {
+    min-height: 36px;
   }
 }
 </style>

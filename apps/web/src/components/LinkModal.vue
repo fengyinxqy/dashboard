@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import type { Link, LinkGroup } from '@dashboard/shared';
+import type { SelectOption } from 'naive-ui';
 import { NButton, NForm, NFormItem, NInput, NModal, NSelect, NSpace, useMessage } from 'naive-ui';
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, h, reactive, ref, watch } from 'vue';
 import { api } from '@/api/endpoints';
+import { getLinkIconComponent, LINK_ICON_OPTIONS } from '@/utils/linkIcon';
 
 const props = defineProps<{
   show: boolean;
@@ -23,11 +25,13 @@ const form = reactive<{
   title: string;
   url: string;
   group_id: string | null;
+  icon: string;
   description: string;
 }>({
   title: '',
   url: '',
   group_id: null,
+  icon: '',
   description: '',
 });
 
@@ -45,6 +49,34 @@ const selectedGroupModel = computed({
   },
 });
 
+const iconOptions = computed<SelectOption[]>(() => {
+  const options: SelectOption[] = LINK_ICON_OPTIONS.map((item) => ({
+    label: item.label,
+    value: item.value,
+  }));
+  const currentIcon = form.icon.trim();
+  if (currentIcon && !options.some((item) => item.value === currentIcon)) {
+    options.unshift({ label: `自定义 (${currentIcon})`, value: currentIcon });
+  }
+  return options;
+});
+
+const selectedIconModel = computed<string | null>({
+  get: () => (form.icon.trim() ? form.icon : null),
+  set: (val: string | null) => {
+    form.icon = val ?? '';
+  },
+});
+
+function renderIconOptionLabel(option: SelectOption) {
+  const iconComp = typeof option.value === 'string' ? getLinkIconComponent(option.value) : null;
+  if (!iconComp) return String(option.label ?? '');
+  return h('span', { style: 'display: inline-flex; align-items: center; gap: 7px;' }, [
+    h(iconComp, { size: 14, 'aria-hidden': 'true' }),
+    h('span', null, String(option.label ?? '')),
+  ]);
+}
+
 watch(
   () => [props.show, props.link, props.defaultGroupId] as const,
   ([visible, link, defaultGroupId]) => {
@@ -53,11 +85,13 @@ watch(
       form.title = link.title;
       form.url = link.url;
       form.group_id = link.group_id;
+      form.icon = link.icon;
       form.description = link.description;
     } else {
       form.title = '';
       form.url = '';
       form.group_id = defaultGroupId ?? null;
+      form.icon = '';
       form.description = '';
     }
   },
@@ -88,6 +122,7 @@ async function handleSubmit(): Promise<void> {
       title,
       url,
       group_id: form.group_id,
+      icon: form.icon.trim(),
       description: form.description.trim(),
     };
     const saved = props.link
@@ -132,9 +167,21 @@ async function handleSubmit(): Promise<void> {
           />
         </NFormItem>
 
-        <NFormItem label="所属分组">
-          <NSelect v-model:value="selectedGroupModel" :options="groupOptions" />
-        </NFormItem>
+        <div class="form-row">
+          <NFormItem label="所属分组">
+            <NSelect v-model:value="selectedGroupModel" :options="groupOptions" />
+          </NFormItem>
+
+          <NFormItem label="图标">
+            <NSelect
+              v-model:value="selectedIconModel"
+              :options="iconOptions"
+              :render-label="renderIconOptionLabel"
+              clearable
+              placeholder="默认首字徽章"
+            />
+          </NFormItem>
+        </div>
 
         <NFormItem label="简短说明">
           <NInput
@@ -162,5 +209,17 @@ async function handleSubmit(): Promise<void> {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.form-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 520px) {
+  .form-row {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

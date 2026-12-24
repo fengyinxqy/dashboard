@@ -22,8 +22,8 @@ import {
 } from 'naive-ui';
 import { onMounted, ref } from 'vue';
 import { api } from '@/api/endpoints';
+import LinkBadge from '@/components/LinkBadge.vue';
 import LinkModal from '@/components/LinkModal.vue';
-import { getMonogramChar, getMonogramStyle } from '@/utils/monogram';
 
 const message = useMessage();
 
@@ -258,13 +258,7 @@ onMounted(() => {
               rel="noopener noreferrer"
               class="bookmark-main"
             >
-              <span
-                class="monogram"
-                :style="getMonogramStyle(link.title || link.url)"
-                aria-hidden="true"
-              >
-                {{ getMonogramChar(link.title) }}
-              </span>
+              <LinkBadge :title="link.title" :url="link.url" :icon="link.icon" size="md" />
               <span class="bm-text">
                 <span class="bm-title">
                   <span class="bm-title-text">{{ link.title }}</span>
@@ -332,13 +326,7 @@ onMounted(() => {
               rel="noopener noreferrer"
               class="bookmark-main"
             >
-              <span
-                class="monogram"
-                :style="getMonogramStyle(link.title || link.url)"
-                aria-hidden="true"
-              >
-                {{ getMonogramChar(link.title) }}
-              </span>
+              <LinkBadge :title="link.title" :url="link.url" :icon="link.icon" size="md" />
               <span class="bm-text">
                 <span class="bm-title">
                   <span class="bm-title-text">{{ link.title }}</span>
@@ -510,18 +498,6 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 10px;
-}
-
-.monogram {
-  width: 30px;
-  height: 30px;
-  border-radius: 7px;
-  font-size: 13px;
-  font-weight: 700;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
 }
 
 .bm-text {

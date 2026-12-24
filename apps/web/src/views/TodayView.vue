@@ -42,6 +42,7 @@ import DayTimelineCard from '@/components/DayTimelineCard.vue';
 import EventModal from '@/components/EventModal.vue';
 import FocusTimerCard from '@/components/FocusTimerCard.vue';
 import HabitModal from '@/components/HabitModal.vue';
+import LinkBadge from '@/components/LinkBadge.vue';
 import LinkModal from '@/components/LinkModal.vue';
 import TaskModal from '@/components/TaskModal.vue';
 import TodayWidgetFrame from '@/components/TodayWidgetFrame.vue';
@@ -58,7 +59,6 @@ import {
   isPastDate,
 } from '@/utils/date';
 import { extractNotePreview } from '@/utils/markdown';
-import { getMonogramChar, getMonogramStyle } from '@/utils/monogram';
 import {
   TODAY_GRID_COLS,
   TODAY_GRID_MARGIN,
@@ -942,13 +942,12 @@ onUnmounted(() => {
                     rel="noopener noreferrer"
                     class="link-anchor"
                   >
-                    <span
-                      class="link-monogram"
-                      :style="getMonogramStyle(link.title || link.url)"
-                      aria-hidden="true"
-                    >
-                      {{ getMonogramChar(link.title) }}
-                    </span>
+                    <LinkBadge
+                      :title="link.title"
+                      :url="link.url"
+                      :icon="link.icon"
+                      size="sm"
+                    />
                     <span class="link-info">
                       <span class="link-name">{{ link.title }}</span>
                       <span class="link-host">{{ link.description || hostnameOf(link.url) }}</span>
@@ -1922,18 +1921,6 @@ onUnmounted(() => {
   gap: 9px;
   padding: 7px 9px;
   min-width: 0;
-}
-
-.link-monogram {
-  width: 26px;
-  height: 26px;
-  border-radius: 6px;
-  font-size: 12px;
-  font-weight: 700;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
 }
 
 .link-info {

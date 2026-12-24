@@ -1,11 +1,11 @@
 import { existsSync, readFileSync } from 'node:fs';
-import type { Db } from './index';
-import { withTransaction } from './index';
+import { nowIso } from '../dates';
 import { seedDefaultQuickLinks } from './default-links';
+import { withTransaction, type Db } from './types';
 
 type Migration =
   | { version: number; file: string }
-  | { version: number; run: (db: Db) => void };
+  | { version: number; run: (db: Db) => Promise<void> };
 
 const MIGRATIONS: Migration[] = [
   { version: 1, file: '001_init.sql' },
@@ -28,21 +28,69 @@ function readMigrationSql(file: string): string {
   throw new Error(`找不到迁移脚本：${file}`);
 }
 
-export function runMigrations(db: Db, targetVersion?: number): void {
-  const row = db.prepare('PRAGMA user_version').get() as { user_version: number } | undefined;
+/** 将 SQLite 迁移 DDL 调整为 PostgreSQL 可执行形式（其余语法两者通用） */
+function toPostgresDdl(sql: string): string {
+  return sql
+    .replace(/\)\s*WITHOUT\s+ROWID\s*;/gi, ');')
+    .replace(
+      /\bALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+(?!IF\s+NOT\s+EXISTS\b)/gi,
+      'ALTER TABLE $1 ADD COLUMN IF NOT EXISTS ',
+    );
+}
+
+async function applySqliteMigrations(db: Db, targetVersion?: number): Promise<void> {
+  const row = await db.prepare<{ user_version: number }>('PRAGMA user_version').get();
   let current = row?.user_version ?? 0;
 
   for (const migration of MIGRATIONS) {
     if (targetVersion !== undefined && migration.version > targetVersion) break;
     if (migration.version <= current) continue;
-    withTransaction(db, () => {
+    await withTransaction(db, async (tx) => {
       if ('file' in migration) {
-        db.exec(readMigrationSql(migration.file));
+        await tx.exec(readMigrationSql(migration.file));
       } else {
-        migration.run(db);
+        await migration.run(tx);
       }
-      db.exec(`PRAGMA user_version = ${migration.version}`);
+      await tx.exec(`PRAGMA user_version = ${migration.version}`);
     });
     current = migration.version;
   }
+}
+
+async function applyPostgresMigrations(db: Db, targetVersion?: number): Promise<void> {
+  await db.transaction(async (tx) => {
+    // 多实例冷启动可能并发迁移，用事务级咨询锁串行化
+    await tx.exec("SELECT pg_advisory_xact_lock(hashtext('dashboard_schema_migrations'))");
+    await tx.exec(
+      `CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        applied_at TEXT NOT NULL
+      )`,
+    );
+    const appliedRows = await tx
+      .prepare<{ version: number }>('SELECT version FROM schema_migrations')
+      .all();
+    const applied = new Set(appliedRows.map((item) => item.version));
+
+    for (const migration of MIGRATIONS) {
+      if (targetVersion !== undefined && migration.version > targetVersion) break;
+      if (applied.has(migration.version)) continue;
+      if ('file' in migration) {
+        await tx.exec(toPostgresDdl(readMigrationSql(migration.file)));
+      } else {
+        await migration.run(tx);
+      }
+      await tx
+        .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)')
+        .run(migration.version, nowIso());
+    }
+  });
+}
+
+export async function runMigrations(db: Db, targetVersion?: number): Promise<void> {
+  if (db.dialect === 'postgres') {
+    await applyPostgresMigrations(db, targetVersion);
+    return;
+  }
+  await applySqliteMigrations(db, targetVersion);
 }

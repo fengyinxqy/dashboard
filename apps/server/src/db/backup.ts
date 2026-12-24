@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
-import type { Db } from './index';
+import type { Db } from './types';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_SNAPSHOTS = 7;
@@ -36,17 +36,20 @@ function pruneSnapshots(backupDir: string): void {
   }
 }
 
-export function createSnapshot(db: Db, dataDir: string, label?: string): string {
+/** 仅 SQLite 支持本地快照（VACUUM INTO）；Postgres 由 Neon 自身负责备份，返回 null */
+export async function createSnapshot(db: Db, dataDir: string, label?: string): Promise<string | null> {
+  if (!db.supportsSnapshots) return null;
   const backupDir = path.join(dataDir, 'backups');
   mkdirSync(backupDir, { recursive: true });
   const name = `dashboard-${label ? `${label}-` : ''}${snapshotStamp(new Date())}.db`;
   const target = path.join(backupDir, name);
-  db.exec(`VACUUM INTO ${sqlString(target)}`);
+  await db.exec(`VACUUM INTO ${sqlString(target)}`);
   pruneSnapshots(backupDir);
   return target;
 }
 
-export function ensureDailyBackup(db: Db, dataDir: string): string | null {
+export async function ensureDailyBackup(db: Db, dataDir: string): Promise<string | null> {
+  if (!db.supportsSnapshots) return null;
   const backupDir = path.join(dataDir, 'backups');
   const snapshots = listSnapshots(backupDir);
   const latest = snapshots[0];

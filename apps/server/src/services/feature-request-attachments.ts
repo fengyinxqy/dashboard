@@ -87,12 +87,12 @@ export function featureRequestAttachmentPath(
   return path.join(featureRequestAttachmentDir(dataDir, requestId), `${attachmentId}.${ext}`);
 }
 
-export function saveFeatureRequestAttachments(
+export async function saveFeatureRequestAttachments(
   db: Db,
   dataDir: string,
   requestId: string,
   attachments: DecodedAttachment[],
-): void {
+): Promise<void> {
   if (attachments.length === 0) return;
   const dir = featureRequestAttachmentDir(dataDir, requestId);
   const now = nowIso();
@@ -102,9 +102,10 @@ export function saveFeatureRequestAttachments(
   );
   try {
     mkdirSync(dir, { recursive: true });
-    attachments.forEach((attachment, index) => {
+    for (let index = 0; index < attachments.length; index += 1) {
+      const attachment = attachments[index]!;
       writeFileSync(featureRequestAttachmentPath(dataDir, requestId, attachment.id, attachment.mimeType), attachment.bytes);
-      insert.run({
+      await insert.run({
         id: attachment.id,
         request_id: requestId,
         filename: attachment.filename,
@@ -113,21 +114,29 @@ export function saveFeatureRequestAttachments(
         sort_order: index,
         created_at: now,
       });
-    });
+    }
   } catch (error) {
     rmSync(dir, { recursive: true, force: true });
     throw error;
   }
 }
 
-export function listFeatureRequestAttachmentRows(db: Db, requestId: string): FeatureRequestAttachmentRow[] {
+export async function listFeatureRequestAttachmentRows(
+  db: Db,
+  requestId: string,
+): Promise<FeatureRequestAttachmentRow[]> {
   return db
-    .prepare('SELECT * FROM feature_request_attachments WHERE request_id = ? ORDER BY sort_order ASC, id ASC')
-    .all(requestId) as unknown as FeatureRequestAttachmentRow[];
+    .prepare<FeatureRequestAttachmentRow>(
+      'SELECT * FROM feature_request_attachments WHERE request_id = ? ORDER BY sort_order ASC, id ASC',
+    )
+    .all(requestId);
 }
 
-export function listFeatureRequestAttachments(db: Db, requestId: string): FeatureRequestAttachment[] {
-  return listFeatureRequestAttachmentRows(db, requestId).map(mapFeatureRequestAttachment);
+export async function listFeatureRequestAttachments(
+  db: Db,
+  requestId: string,
+): Promise<FeatureRequestAttachment[]> {
+  return (await listFeatureRequestAttachmentRows(db, requestId)).map(mapFeatureRequestAttachment);
 }
 
 export interface FeatureRequestAttachmentFile {
@@ -136,15 +145,17 @@ export interface FeatureRequestAttachmentFile {
   mimeType: string;
 }
 
-export function resolveFeatureRequestAttachmentFile(
+export async function resolveFeatureRequestAttachmentFile(
   db: Db,
   dataDir: string,
   requestId: string,
   attachmentId: string,
-): FeatureRequestAttachmentFile | null {
-  const row = db
-    .prepare('SELECT * FROM feature_request_attachments WHERE id = ? AND request_id = ?')
-    .get(attachmentId, requestId) as unknown as FeatureRequestAttachmentRow | undefined;
+): Promise<FeatureRequestAttachmentFile | null> {
+  const row = await db
+    .prepare<FeatureRequestAttachmentRow>(
+      'SELECT * FROM feature_request_attachments WHERE id = ? AND request_id = ?',
+    )
+    .get(attachmentId, requestId);
   if (!row) return null;
   const filePath = featureRequestAttachmentPath(dataDir, row.request_id, row.id, row.mime_type);
   if (!existsSync(filePath)) return null;

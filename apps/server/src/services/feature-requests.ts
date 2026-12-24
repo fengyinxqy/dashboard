@@ -21,20 +21,23 @@ export class FeatureRequestService {
     private readonly dataDir: string,
   ) {}
 
-  get(id: string): FeatureRequest {
-    return this.entity(this.requireRow(id));
+  async get(id: string): Promise<FeatureRequest> {
+    return this.entity(await this.requireRow(id));
   }
 
-  entity(row: FeatureRequestRow): FeatureRequest {
-    return { ...mapFeatureRequest(row), attachments: listFeatureRequestAttachments(this.db, row.id) };
+  async entity(row: FeatureRequestRow): Promise<FeatureRequest> {
+    return {
+      ...mapFeatureRequest(row),
+      attachments: await listFeatureRequestAttachments(this.db, row.id),
+    };
   }
 
   /** 尝试自动领取：创建 Multica issue 并把结果落库。失败时保留记录并标记 failed，便于重试。 */
   async dispatch(id: string): Promise<FeatureRequest> {
-    const row = this.requireRow(id);
+    const row = await this.requireRow(id);
     if (row.status === 'claimed') return this.entity(row);
 
-    this.db
+    await this.db
       .prepare('UPDATE feature_requests SET status = ?, attempts = attempts + 1, error = NULL, updated_at = ? WHERE id = ?')
       .run('pending', nowIso(), id);
 
@@ -42,7 +45,7 @@ export class FeatureRequestService {
       if (!this.dispatcher) {
         throw new Error('未配置自动领取：缺少 Multica CLI 或项目配置');
       }
-      const attachmentPaths = listFeatureRequestAttachmentRows(this.db, row.id)
+      const attachmentPaths = (await listFeatureRequestAttachmentRows(this.db, row.id))
         .map((attachment) =>
           featureRequestAttachmentPath(this.dataDir, attachment.request_id, attachment.id, attachment.mime_type),
         )
@@ -54,7 +57,7 @@ export class FeatureRequestService {
         ...(attachmentPaths.length > 0 ? { attachments: attachmentPaths } : {}),
       });
       const claimedAt = nowIso();
-      this.db
+      await this.db
         .prepare(
           `UPDATE feature_requests
            SET status = 'claimed', issue_id = ?, issue_identifier = ?, error = NULL, claimed_at = ?, updated_at = ?
@@ -64,24 +67,24 @@ export class FeatureRequestService {
     } catch (error) {
       const raw = error instanceof Error ? error.message : String(error);
       const message = raw.length > MAX_ERROR_LENGTH ? `${raw.slice(0, MAX_ERROR_LENGTH)}…` : raw;
-      this.db
+      await this.db
         .prepare("UPDATE feature_requests SET status = 'failed', error = ?, updated_at = ? WHERE id = ?")
         .run(message, nowIso(), id);
     }
 
-    return this.entity(this.requireRow(id));
+    return this.entity(await this.requireRow(id));
   }
 
-  remove(id: string): void {
-    const result = this.db.prepare('DELETE FROM feature_requests WHERE id = ?').run(id);
+  async remove(id: string): Promise<void> {
+    const result = await this.db.prepare('DELETE FROM feature_requests WHERE id = ?').run(id);
     if (result.changes === 0) throw AppError.notFound('需求');
     deleteFeatureRequestAttachmentFiles(this.dataDir, id);
   }
 
-  private requireRow(id: string): FeatureRequestRow {
-    const row = this.db.prepare('SELECT * FROM feature_requests WHERE id = ?').get(id) as unknown as
-      | FeatureRequestRow
-      | undefined;
+  private async requireRow(id: string): Promise<FeatureRequestRow> {
+    const row = await this.db
+      .prepare<FeatureRequestRow>('SELECT * FROM feature_requests WHERE id = ?')
+      .get(id);
     if (!row) throw AppError.notFound('需求');
     return row;
   }

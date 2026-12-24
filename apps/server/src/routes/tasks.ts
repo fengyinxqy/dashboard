@@ -55,14 +55,16 @@ export function registerTaskRoutes(app: FastifyInstance, ctx: AppContext): void 
       sort_order: `sort_order ${dir}`,
     };
     const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : '';
-    const countStmt = db.prepare(`SELECT COUNT(*) AS total FROM tasks${whereSql}`);
-    const total = (Object.keys(params).length ? countStmt.get(params) : countStmt.get()) as { total: number };
+    const countStmt = db.prepare<{ total: number }>(`SELECT COUNT(*) AS total FROM tasks${whereSql}`);
+    const total = Object.keys(params).length ? await countStmt.get(params) : await countStmt.get();
 
-    const rows = db
-      .prepare(`SELECT * FROM tasks${whereSql} ORDER BY ${orderBy[query.sort]}, id ASC LIMIT @limit OFFSET @offset`)
-      .all({ ...params, limit: query.limit, offset: query.offset }) as unknown as TaskRow[];
+    const rows = await db
+      .prepare<TaskRow>(
+        `SELECT * FROM tasks${whereSql} ORDER BY ${orderBy[query.sort]}, id ASC LIMIT @limit OFFSET @offset`,
+      )
+      .all({ ...params, limit: query.limit, offset: query.offset });
 
-    return { data: rows.map(mapTask), meta: { total: total.total } };
+    return { data: rows.map(mapTask), meta: { total: total?.total ?? 0 } };
   });
 
   app.post('/api/tasks', async (request, reply) => {
@@ -70,30 +72,32 @@ export function registerTaskRoutes(app: FastifyInstance, ctx: AppContext): void 
     const id = randomUUID();
     const now = nowIso();
     const status = body.status ?? 'todo';
-    db.prepare(
-      `INSERT INTO tasks (id, title, description, status, priority, is_today_focus, due_date, sort_order, completed_at, source_note_id, source_event_id, created_at, updated_at)
-       VALUES (@id, @title, @description, @status, @priority, @is_today_focus, @due_date, @sort_order, @completed_at, NULL, NULL, @created_at, @updated_at)`,
-    ).run({
-      id,
-      title: body.title,
-      description: body.description ?? '',
-      status,
-      priority: body.priority ?? 'medium',
-      is_today_focus: body.is_today_focus ? 1 : 0,
-      due_date: body.due_date ?? null,
-      sort_order: body.sort_order ?? 0,
-      completed_at: status === 'done' ? now : null,
-      created_at: now,
-      updated_at: now,
-    });
-    const row = db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as unknown as TaskRow;
-    return reply.code(201).send({ data: mapTask(row) });
+    await db
+      .prepare(
+        `INSERT INTO tasks (id, title, description, status, priority, is_today_focus, due_date, sort_order, completed_at, source_note_id, source_event_id, created_at, updated_at)
+         VALUES (@id, @title, @description, @status, @priority, @is_today_focus, @due_date, @sort_order, @completed_at, NULL, NULL, @created_at, @updated_at)`,
+      )
+      .run({
+        id,
+        title: body.title,
+        description: body.description ?? '',
+        status,
+        priority: body.priority ?? 'medium',
+        is_today_focus: body.is_today_focus ? 1 : 0,
+        due_date: body.due_date ?? null,
+        sort_order: body.sort_order ?? 0,
+        completed_at: status === 'done' ? now : null,
+        created_at: now,
+        updated_at: now,
+      });
+    const row = await db.prepare<TaskRow>('SELECT * FROM tasks WHERE id = ?').get(id);
+    return reply.code(201).send({ data: mapTask(row!) });
   });
 
   app.patch('/api/tasks/:id', async (request) => {
     const { id } = parseOrThrow(idParamSchema, request.params);
     const body = parseOrThrow(taskUpdateSchema, request.body ?? {});
-    const existing = db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as unknown as TaskRow | undefined;
+    const existing = await db.prepare<TaskRow>('SELECT * FROM tasks WHERE id = ?').get(id);
     if (!existing) throw AppError.notFound('任务');
 
     const now = nowIso();
@@ -140,14 +144,14 @@ export function registerTaskRoutes(app: FastifyInstance, ctx: AppContext): void 
     }
     sets.push('updated_at = @updated_at');
     params.updated_at = now;
-    db.prepare(`UPDATE tasks SET ${sets.join(', ')} WHERE id = @id`).run(params);
-    const row = db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as unknown as TaskRow;
-    return { data: mapTask(row) };
+    await db.prepare(`UPDATE tasks SET ${sets.join(', ')} WHERE id = @id`).run(params);
+    const row = await db.prepare<TaskRow>('SELECT * FROM tasks WHERE id = ?').get(id);
+    return { data: mapTask(row!) };
   });
 
   app.delete('/api/tasks/:id', async (request, reply) => {
     const { id } = parseOrThrow(idParamSchema, request.params);
-    const result = db.prepare('DELETE FROM tasks WHERE id = ?').run(id);
+    const result = await db.prepare('DELETE FROM tasks WHERE id = ?').run(id);
     if (result.changes === 0) throw AppError.notFound('任务');
     return reply.code(204).send();
   });

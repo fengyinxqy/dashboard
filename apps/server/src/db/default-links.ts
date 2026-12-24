@@ -1,4 +1,4 @@
-import type { Db } from './index';
+import type { Db } from './types';
 import { nowIso } from '../dates';
 
 export interface DefaultLinkSeed {
@@ -131,13 +131,15 @@ interface ExistingLinkRow {
  * - 已有数据的老库升级时，按标准化 URL 去重，仅补齐缺失项，不修改、不覆盖用户既有分组与书签；
  * - 若用户已存在同名分组则复用该分组并顺延 sort_order；若某预置分组下所有入口均已存在则不创建空分组。
  */
-export function seedDefaultQuickLinks(db: Db): void {
-  const existingGroups = db
-    .prepare('SELECT id, name, sort_order FROM link_groups ORDER BY sort_order ASC, created_at ASC')
-    .all() as unknown as ExistingGroupRow[];
-  const existingLinks = db
-    .prepare('SELECT id, group_id, url, sort_order FROM links')
-    .all() as unknown as ExistingLinkRow[];
+export async function seedDefaultQuickLinks(db: Db): Promise<void> {
+  const existingGroups = await db
+    .prepare<ExistingGroupRow>(
+      'SELECT id, name, sort_order FROM link_groups ORDER BY sort_order ASC, created_at ASC',
+    )
+    .all();
+  const existingLinks = await db
+    .prepare<ExistingLinkRow>('SELECT id, group_id, url, sort_order FROM links')
+    .all();
 
   const groupById = new Map<string, ExistingGroupRow>();
   const groupByName = new Map<string, ExistingGroupRow>();
@@ -196,7 +198,7 @@ export function seedDefaultQuickLinks(db: Db): void {
       targetGroupId = matchedGroup.id;
     } else {
       targetGroupId = presetGroup.id;
-      insertGroup.run({
+      await insertGroup.run({
         id: targetGroupId,
         name: presetGroup.name,
         sort_order: nextGroupSortOrder,
@@ -216,7 +218,7 @@ export function seedDefaultQuickLinks(db: Db): void {
     let nextSortOrder = nextLinkSortByGroup.get(targetGroupId) ?? 0;
 
     for (const item of pendingLinks) {
-      insertLink.run({
+      await insertLink.run({
         id: item.id,
         group_id: targetGroupId,
         title: item.title,

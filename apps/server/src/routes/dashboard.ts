@@ -27,47 +27,47 @@ export function registerDashboardRoutes(app: FastifyInstance, ctx: AppContext): 
     const date = query.date ?? todayLocal();
     const { start, end } = dayRangeUtc(date);
 
-    const focusTasks = db
-      .prepare(
+    const focusTasks = await db
+      .prepare<TaskRow>(
         `SELECT * FROM tasks WHERE status = 'todo' AND is_today_focus = 1
          ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, created_at ASC`,
       )
-      .all() as unknown as TaskRow[];
+      .all();
 
-    const todayTasks = db
-      .prepare(
+    const todayTasks = await db
+      .prepare<TaskRow>(
         `SELECT * FROM tasks WHERE status = 'todo' AND (due_date <= ? OR is_today_focus = 1)
          ORDER BY is_today_focus DESC, due_date IS NULL ASC, due_date ASC, created_at DESC`,
       )
-      .all(date) as unknown as TaskRow[];
+      .all(date);
 
-    const todayCompleted = db
-      .prepare(
+    const todayCompleted = await db
+      .prepare<TaskRow>(
         `SELECT * FROM tasks WHERE status = 'done' AND completed_at >= ? AND completed_at < ?
          ORDER BY completed_at DESC`,
       )
-      .all(start, end) as unknown as TaskRow[];
+      .all(start, end);
 
-    const habits = listHabitsWithStats(db, { from: date, to: date, includeArchived: false, today: date });
+    const habits = await listHabitsWithStats(db, { from: date, to: date, includeArchived: false, today: date });
 
-    const events = db
-      .prepare('SELECT * FROM events WHERE date = ? ORDER BY all_day DESC, start_time ASC, created_at ASC')
-      .all(date) as unknown as EventRow[];
+    const events = await db
+      .prepare<EventRow>('SELECT * FROM events WHERE date = ? ORDER BY all_day DESC, start_time ASC, created_at ASC')
+      .all(date);
 
-    const countdownRows = db
-      .prepare('SELECT * FROM countdowns WHERE pinned = 1 ORDER BY target_date ASC, created_at ASC')
-      .all() as unknown as CountdownRow[];
+    const countdownRows = await db
+      .prepare<CountdownRow>('SELECT * FROM countdowns WHERE pinned = 1 ORDER BY target_date ASC, created_at ASC')
+      .all();
 
-    const recentNoteRows = db
-      .prepare('SELECT * FROM notes WHERE archived = 0 ORDER BY pinned DESC, updated_at DESC LIMIT 4')
-      .all() as unknown as NoteRow[];
+    const recentNoteRows = await db
+      .prepare<NoteRow>('SELECT * FROM notes WHERE archived = 0 ORDER BY pinned DESC, updated_at DESC LIMIT 4')
+      .all();
 
-    const groupRows = db
-      .prepare('SELECT * FROM link_groups ORDER BY sort_order ASC, created_at ASC')
-      .all() as unknown as LinkGroupRow[];
-    const linkRows = db
-      .prepare('SELECT * FROM links ORDER BY sort_order ASC, created_at ASC')
-      .all() as unknown as LinkRow[];
+    const groupRows = await db
+      .prepare<LinkGroupRow>('SELECT * FROM link_groups ORDER BY sort_order ASC, created_at ASC')
+      .all();
+    const linkRows = await db
+      .prepare<LinkRow>('SELECT * FROM links ORDER BY sort_order ASC, created_at ASC')
+      .all();
     const linksByGroup = new Map<string, ReturnType<typeof mapLink>[]>();
     const ungroupedLinks: ReturnType<typeof mapLink>[] = [];
     for (const row of linkRows) {
@@ -84,12 +84,12 @@ export function registerDashboardRoutes(app: FastifyInstance, ctx: AppContext): 
       links: linksByGroup.get(group.id) ?? [],
     }));
 
-    const focusSummary = db
-      .prepare(
+    const focusSummary = await db
+      .prepare<{ completed_sessions: number; focus_minutes: number }>(
         `SELECT COUNT(*) AS completed_sessions, COALESCE(SUM(COALESCE(actual_minutes, planned_minutes)), 0) AS focus_minutes
          FROM focus_sessions WHERE status = 'completed' AND mode = 'focus' AND started_at >= ? AND started_at < ?`,
       )
-      .get(start, end) as { completed_sessions: number; focus_minutes: number };
+      .get(start, end);
 
     const data: DashboardToday = {
       date,
@@ -101,10 +101,10 @@ export function registerDashboardRoutes(app: FastifyInstance, ctx: AppContext): 
       habits,
       events: events.map(mapEvent),
       countdowns: countdownRows.map((row) => mapCountdownWithDays(row, daysBetween(date, row.target_date))),
-      recent_notes: attachTags(db, recentNoteRows),
+      recent_notes: await attachTags(db, recentNoteRows),
       link_groups: linkGroups,
       ungrouped_links: ungroupedLinks,
-      focus_summary: focusSummary,
+      focus_summary: focusSummary ?? { completed_sessions: 0, focus_minutes: 0 },
     };
     return { data };
   });

@@ -4,14 +4,14 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from './app';
-import { openDb } from './db';
+import { openConfiguredDb } from './db';
 
 // Vercel 函数默认 UTC；业务日期按本地日期计算，未显式配置时默认使用东八区
 if (!process.env.TZ) {
   process.env.TZ = 'Asia/Shanghai';
 }
 
-/** Vercel 只有 /tmp 可写；服务实例回收后写入的数据会丢失 */
+/** Vercel 只有 /tmp 可写；配置 DATABASE_URL 后数据持久化在 Postgres，/tmp 仅存附件等临时文件 */
 const DEFAULT_DATA_DIR = '/tmp/dashboard';
 
 let appPromise: Promise<FastifyInstance> | null = null;
@@ -26,10 +26,25 @@ function getApp(): Promise<FastifyInstance> {
   return appPromise;
 }
 
+/** Neon / Vercel Postgres 集成写入的环境变量名称不一，按常见顺序取第一个可用值 */
+function resolveDatabaseUrl(): string | undefined {
+  const candidates = [
+    process.env.DATABASE_URL,
+    process.env.POSTGRES_URL,
+    process.env.DATABASE_URL_UNPOOLED,
+    process.env.POSTGRES_URL_NON_POOLING,
+  ];
+  for (const candidate of candidates) {
+    const trimmed = candidate?.trim();
+    if (trimmed) return trimmed;
+  }
+  return undefined;
+}
+
 async function createApp(): Promise<FastifyInstance> {
   const dataDir = process.env.DATA_DIR?.trim() || DEFAULT_DATA_DIR;
   mkdirSync(dataDir, { recursive: true });
-  const db = openDb(path.join(dataDir, 'dashboard.db'));
+  const db = await openConfiguredDb(path.join(dataDir, 'dashboard.db'), resolveDatabaseUrl());
   // 无服务器运行时不具备本机 Multica CLI，关闭页面提需求的自动领取
   const app = buildApp({
     db,

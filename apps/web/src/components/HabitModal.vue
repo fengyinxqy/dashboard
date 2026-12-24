@@ -23,7 +23,14 @@ const emit = defineEmits<{
   saved: [habit: Habit];
 }>();
 
-const SWATCHES = ['#2563EB', '#059669', '#D97706', '#E11D48', '#7C3AED', '#0891B2'];
+const SWATCHES = [
+  { label: '靛蓝', value: '#2563EB' },
+  { label: '翠绿', value: '#059669' },
+  { label: '琥珀', value: '#D97706' },
+  { label: '玫瑰', value: '#E11D48' },
+  { label: '紫罗兰', value: '#7C3AED' },
+  { label: '青蓝', value: '#0891B2' },
+];
 
 const message = useMessage();
 const submitting = ref(false);
@@ -88,7 +95,7 @@ async function handleSubmit(): Promise<void> {
     :show="show"
     preset="card"
     :title="isEdit ? '编辑习惯' : '新建每日习惯'"
-    style="width: 420px; max-width: calc(100vw - 24px)"
+    style="width: 420px; max-width: calc(100dvw - 24px)"
     :bordered="true"
     @update:show="emit('update:show', $event)"
   >
@@ -117,12 +124,15 @@ async function handleSubmit(): Promise<void> {
           <div class="swatch-list">
             <button
               v-for="swatch in SWATCHES"
-              :key="swatch"
+              :key="swatch.value"
               type="button"
               class="swatch-btn"
-              :class="{ active: form.color === swatch }"
-              :style="{ '--swatch': swatch }"
-              @click="form.color = swatch"
+              :class="{ active: form.color === swatch.value }"
+              :style="{ '--swatch': swatch.value }"
+              :title="swatch.label"
+              :aria-label="`选择标识色：${swatch.label}`"
+              :aria-pressed="form.color === swatch.value"
+              @click="form.color = swatch.value"
             />
           </div>
         </NFormItem>
@@ -149,6 +159,7 @@ async function handleSubmit(): Promise<void> {
 
 .swatch-list {
   display: flex;
+  flex-wrap: wrap;
   gap: 10px;
 }
 
@@ -163,5 +174,12 @@ async function handleSubmit(): Promise<void> {
 
 .swatch-btn.active {
   box-shadow: 0 0 0 2px var(--bg-surface), 0 0 0 4px var(--swatch);
+}
+
+@media (max-width: 520px), (pointer: coarse) {
+  .swatch-btn {
+    width: 32px;
+    height: 32px;
+  }
 }
 </style>

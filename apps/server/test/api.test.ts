@@ -268,6 +268,54 @@ describe('日程与倒计时', () => {
     expect(patched.body.data.end_time).toBeNull();
   });
 
+  it('sync_to_task 原子创建日程与同步任务并映射字段', async () => {
+    const today = todayLocal();
+    const synced = await call('POST', '/api/events', {
+      title: '  产品评审  ',
+      date: today,
+      start_time: '10:00',
+      end_time: '11:00',
+      note: '准备评审材料',
+      sync_to_task: true,
+    });
+    expect(synced.status).toBe(201);
+    expect(synced.body.data).toMatchObject({ title: '产品评审', date: today });
+    expect(synced.body.meta.synced_task).toMatchObject({
+      title: '产品评审',
+      description: '准备评审材料',
+      status: 'todo',
+      priority: 'medium',
+      is_today_focus: false,
+      due_date: today,
+      completed_at: null,
+      source_note_id: null,
+      source_event_id: synced.body.data.id,
+    });
+    const taskId = synced.body.meta.synced_task.id as string;
+
+    const todayRes = await call('GET', `/api/tasks?scope=today&date=${today}`);
+    expect(todayRes.body.data.map((t: { id: string }) => t.id)).toContain(taskId);
+
+    const dashboard = await call('GET', '/api/dashboard/today');
+    expect(dashboard.body.data.today_tasks.map((t: { id: string }) => t.id)).toContain(taskId);
+    expect(dashboard.body.data.focus_tasks.map((t: { id: string }) => t.id)).not.toContain(taskId);
+
+    // 未传或传 false 时不创建任务
+    const plain = await call('POST', '/api/events', { title: '午休', date: today, all_day: true });
+    expect(plain.status).toBe(201);
+    expect(plain.body.meta).toBeUndefined();
+    const off = await call('POST', '/api/events', { title: '站会', date: today, all_day: true, sync_to_task: false });
+    expect(off.status).toBe(201);
+    expect((await call('GET', '/api/tasks')).body.meta.total).toBe(1);
+
+    // 删除日程后任务保留且 source_event_id 置空
+    const del = await call('DELETE', `/api/events/${synced.body.data.id}`);
+    expect(del.status).toBe(204);
+    const tasks = await call('GET', '/api/tasks');
+    expect(tasks.body.meta.total).toBe(1);
+    expect(tasks.body.data[0]).toMatchObject({ id: taskId, source_event_id: null });
+  });
+
   it('倒计时返回 days_remaining 并按置顶排序', async () => {
     const today = todayLocal();
     const future = addDays(today, 10);
@@ -438,6 +486,37 @@ describe('导出与导入', () => {
     expect(tasks.body.meta.total).toBe(2);
     expect(tasks.body.data.find((t: { id: string }) => t.id === other.body.data.id)).toBeTruthy();
     expect(tasks.body.data.find((t: { id: string }) => t.id === seeded.task.id).title).toBe('更新后的标题');
+  });
+
+  it('导出/导入保留 source_event_id，兼容缺少该字段的旧版备份', async () => {
+    const synced = await call('POST', '/api/events', {
+      title: '交付评审',
+      date: '2026-12-24',
+      start_time: '09:00',
+      end_time: '10:00',
+      sync_to_task: true,
+    });
+    const eventId = synced.body.data.id as string;
+    const taskId = synced.body.meta.synced_task.id as string;
+
+    const exported = await call('GET', '/api/export');
+    expect(exported.body.data.tasks[0].source_event_id).toBe(eventId);
+
+    // 先删除日程（任务关联被置空），replace 导入应恢复日程与关联
+    await call('DELETE', `/api/events/${eventId}`);
+    const imported = await call('POST', '/api/import?mode=replace', exported.body);
+    expect(imported.status).toBe(200);
+    const restoredTask = (await call('GET', '/api/tasks')).body.data[0];
+    expect(restoredTask).toMatchObject({ id: taskId, source_event_id: eventId });
+    expect((await call('GET', '/api/events')).body.data.map((e: { id: string }) => e.id)).toEqual([eventId]);
+
+    // 旧版备份缺少 source_event_id 字段时按 null 导入
+    const legacy = structuredClone(exported.body);
+    for (const task of legacy.data.tasks) delete task.source_event_id;
+    const legacyImported = await call('POST', '/api/import?mode=replace', legacy);
+    expect(legacyImported.status).toBe(200);
+    const legacyTask = (await call('GET', '/api/tasks')).body.data[0];
+    expect(legacyTask.source_event_id).toBeNull();
   });
 
   it('非法导入返回 400 且不产生部分写入', async () => {

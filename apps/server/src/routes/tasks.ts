@@ -71,8 +71,8 @@ export function registerTaskRoutes(app: FastifyInstance, ctx: AppContext): void 
     const now = nowIso();
     const status = body.status ?? 'todo';
     db.prepare(
-      `INSERT INTO tasks (id, title, description, status, priority, is_today_focus, due_date, sort_order, completed_at, source_note_id, created_at, updated_at)
-       VALUES (@id, @title, @description, @status, @priority, @is_today_focus, @due_date, @sort_order, @completed_at, NULL, @created_at, @updated_at)`,
+      `INSERT INTO tasks (id, title, description, status, priority, is_today_focus, due_date, sort_order, completed_at, source_note_id, source_event_id, created_at, updated_at)
+       VALUES (@id, @title, @description, @status, @priority, @is_today_focus, @due_date, @sort_order, @completed_at, NULL, NULL, @created_at, @updated_at)`,
     ).run({
       id,
       title: body.title,

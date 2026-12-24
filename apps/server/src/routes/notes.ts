@@ -144,8 +144,8 @@ export function registerNoteRoutes(app: FastifyInstance, ctx: AppContext): void 
     const now = nowIso();
     withTransaction(db, () => {
       db.prepare(
-        `INSERT INTO tasks (id, title, description, status, priority, is_today_focus, due_date, sort_order, completed_at, source_note_id, created_at, updated_at)
-         VALUES (@id, @title, @description, 'todo', @priority, 0, @due_date, 0, NULL, @source_note_id, @created_at, @updated_at)`,
+        `INSERT INTO tasks (id, title, description, status, priority, is_today_focus, due_date, sort_order, completed_at, source_note_id, source_event_id, created_at, updated_at)
+         VALUES (@id, @title, @description, 'todo', @priority, 0, @due_date, 0, NULL, @source_note_id, NULL, @created_at, @updated_at)`,
       ).run({
         id: taskId,
         title: body.title ?? deriveTaskTitle(noteRow.title, noteRow.content),

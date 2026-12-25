@@ -61,6 +61,7 @@ export const useInsightsStore = defineStore('insights', () => {
   const habitFilter = ref<'all' | 'active'>('all');
   const habitCalendarMode = ref<'14d' | '28d' | 'period'>('14d');
   const selectedHabitId = ref<string | null>(null);
+  const weeklyReportWeekStart = ref<string | null>(null);
   const lastScrollY = ref<number>(0);
   const hasVisited = ref(false);
 
@@ -302,6 +303,11 @@ export const useInsightsStore = defineStore('insights', () => {
     } else if (query.details === '0') {
       detailsExpanded.value = false;
     }
+
+    const rawWeek = typeof query.week === 'string' ? query.week : null;
+    if (rawWeek && /^\d{4}-\d{2}-\d{2}$/.test(rawWeek)) {
+      weeklyReportWeekStart.value = rawWeek;
+    }
   }
 
   async function selectHeatmapYear(year: number, preferredDate?: string): Promise<void> {
@@ -386,6 +392,7 @@ export const useInsightsStore = defineStore('insights', () => {
     habitFilter,
     habitCalendarMode,
     selectedHabitId,
+    weeklyReportWeekStart,
     lastScrollY,
     hasVisited,
 

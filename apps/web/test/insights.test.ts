@@ -584,6 +584,7 @@ describe('ARIE-48 cross-module integration: return state, URL hydration & habit 
       year: '2024',
       tab: 'habits',
       details: '1',
+      week: '2026-12-14',
     });
 
     expect(store.periodKey).toBe('custom');
@@ -592,6 +593,7 @@ describe('ARIE-48 cross-module integration: return state, URL hydration & habit 
     expect(store.heatmapYear).toBe(2024);
     expect(store.activeDetailTab).toBe('habits');
     expect(store.detailsExpanded).toBe(true);
+    expect(store.weeklyReportWeekStart).toBe('2026-12-14');
 
     // Invalid query params should not corrupt valid state
     store.hydrateFromRouteQuery({

@@ -22,7 +22,7 @@ import {
   TrendingUp,
 } from 'lucide-vue-next';
 import { NAlert, NButton, NSkeleton, NTag } from 'naive-ui';
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { InsightsModuleContext } from '@/modules/insights/registry';
 import { describeComparisonReasons } from '@/utils/insights';
 import {
@@ -47,18 +47,22 @@ const props = withDefaults(
     initialData?: WeeklyReportResponse | null;
     /** 为 false 时不在挂载时自动拉取 GET 接口 */
     autoFetch?: boolean;
+    /** 可选外部保持的自然周周一（用于跨页面返回时还原所看周次） */
+    weekStart?: string | null;
   }>(),
   {
     reportExpanded: true,
     aiExpanded: false,
     initialData: null,
     autoFetch: true,
+    weekStart: null,
   },
 );
 
 const emit = defineEmits<{
   'toggle-report': [];
   'toggle-ai': [];
+  'update:weekStart': [weekStart: string | null];
 }>();
 
 const controller = createWeeklyReportController({
@@ -208,9 +212,18 @@ function handleJumpCoverageWeek(): void {
   void controller.goToDateWeek(report.value.coverage_end);
 }
 
+watch(
+  () => controller.activeWeekStart.value,
+  (nextWeek) => {
+    if (nextWeek && nextWeek !== props.weekStart) {
+      emit('update:weekStart', nextWeek);
+    }
+  },
+);
+
 onMounted(() => {
   if (props.autoFetch && !props.initialData) {
-    void controller.loadWeek();
+    void controller.loadWeek(props.weekStart ?? undefined);
   }
 });
 

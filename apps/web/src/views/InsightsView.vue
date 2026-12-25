@@ -223,6 +223,9 @@ function buildSyncedQuery(): Record<string, string> {
     q.details = '1';
     q.tab = store.activeDetailTab;
   }
+  if (store.weeklyReportWeekStart) {
+    q.week = store.weeklyReportWeekStart;
+  }
   return q;
 }
 
@@ -251,6 +254,7 @@ watch(
     store.heatmapYear,
     store.detailsExpanded,
     store.activeDetailTab,
+    store.weeklyReportWeekStart,
   ],
   () => {
     if (store.hasVisited) {
@@ -509,8 +513,10 @@ onMounted(async () => {
         :context="moduleContext"
         :report-expanded="store.reportExpanded"
         :ai-expanded="store.aiExpanded"
+        :week-start="store.weeklyReportWeekStart"
         @toggle-report="store.toggleReportExpanded()"
         @toggle-ai="store.toggleAiExpanded()"
+        @update:week-start="(w: string | null) => (store.weeklyReportWeekStart = w)"
       />
     </InsightsModuleBoundary>
 

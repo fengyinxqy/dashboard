@@ -256,7 +256,7 @@ describe('日程与倒计时', () => {
     expect(ok.status).toBe(201);
     expect(ok.body.data.all_day).toBe(false);
 
-    const allDay = await call('POST', '/api/events', { title: '假期', date: '2026-12-25', all_day: true, start_time: '09:00' });
+    const allDay = await call('POST', '/api/events', { title: '假期', date: todayLocal(), all_day: true, start_time: '09:00' });
     expect(allDay.status).toBe(201);
     expect(allDay.body.data.start_time).toBeNull();
 
@@ -268,6 +268,105 @@ describe('日程与倒计时', () => {
     expect(patched.status).toBe(200);
     expect(patched.body.data.start_time).toBeNull();
     expect(patched.body.data.end_time).toBeNull();
+  });
+
+  it('今天之前的日程仅允许编辑备注和颜色，今天与明天仍可完整编辑', async () => {
+    const today = todayLocal();
+    const yesterday = addDays(today, -1);
+    const tomorrow = addDays(today, 1);
+
+    const past = await call('POST', '/api/events', {
+      title: '昨日复盘',
+      date: yesterday,
+      start_time: '18:00',
+      end_time: '19:00',
+      color: '#2563EB',
+      note: '原备注',
+    });
+    expect(past.status).toBe(201);
+    const pastId = past.body.data.id as string;
+
+    const noteColor = await call('PATCH', `/api/events/${pastId}`, { note: '补充复盘', color: '#059669' });
+    expect(noteColor.status).toBe(200);
+    expect(noteColor.body.data).toMatchObject({
+      title: '昨日复盘',
+      date: yesterday,
+      start_time: '18:00',
+      end_time: '19:00',
+      note: '补充复盘',
+      color: '#059669',
+    });
+
+    for (const payload of [
+      { title: '篡改标题' },
+      { date: today },
+      { all_day: true },
+      { start_time: '20:00', end_time: '21:00' },
+      { end_time: '20:00' },
+    ]) {
+      const res = await call('PATCH', `/api/events/${pastId}`, payload);
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe('BAD_REQUEST');
+    }
+
+    // 携带与当前值一致的锁定字段不视为修改
+    const unchanged = await call('PATCH', `/api/events/${pastId}`, {
+      title: '昨日复盘',
+      date: yesterday,
+      all_day: false,
+      start_time: '18:00',
+      end_time: '19:00',
+      note: '再次补充',
+    });
+    expect(unchanged.status).toBe(200);
+    expect(unchanged.body.data).toMatchObject({ title: '昨日复盘', date: yesterday, note: '再次补充' });
+
+    const pastAllDay = await call('POST', '/api/events', { title: '昨日全天', date: yesterday, all_day: true });
+    const pastAllDayPatched = await call('PATCH', `/api/events/${pastAllDay.body.data.id}`, { start_time: '08:00', end_time: '09:00' });
+    expect(pastAllDayPatched.status).toBe(400);
+
+    // 今天（含已结束时段）与明天日程仍可完整编辑
+    const todayEvent = await call('POST', '/api/events', {
+      title: '今早会议',
+      date: today,
+      start_time: '08:00',
+      end_time: '09:00',
+    });
+    const todayPatched = await call('PATCH', `/api/events/${todayEvent.body.data.id}`, {
+      title: '今早会议（已调整）',
+      date: today,
+      all_day: false,
+      start_time: '10:00',
+      end_time: '11:00',
+      color: '#D97706',
+      note: '调整时间',
+    });
+    expect(todayPatched.status).toBe(200);
+    expect(todayPatched.body.data).toMatchObject({
+      title: '今早会议（已调整）',
+      date: today,
+      start_time: '10:00',
+      end_time: '11:00',
+      color: '#D97706',
+      note: '调整时间',
+    });
+
+    const tomorrowEvent = await call('POST', '/api/events', { title: '明日安排', date: tomorrow, all_day: true });
+    const tomorrowPatched = await call('PATCH', `/api/events/${tomorrowEvent.body.data.id}`, {
+      title: '明日安排（调整）',
+      date: tomorrow,
+      all_day: false,
+      start_time: '09:00',
+      end_time: '10:00',
+    });
+    expect(tomorrowPatched.status).toBe(200);
+    expect(tomorrowPatched.body.data).toMatchObject({
+      title: '明日安排（调整）',
+      date: tomorrow,
+      all_day: false,
+      start_time: '09:00',
+      end_time: '10:00',
+    });
   });
 
   it('sync_to_task 原子创建日程与同步任务并映射字段', async () => {

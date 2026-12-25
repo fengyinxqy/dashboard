@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { eventCreateSchema, eventListQuerySchema, eventUpdateSchema, idParamSchema } from '@dashboard/shared';
 import type { AppContext } from '../context';
 import { AppError } from '../errors';
-import { nowIso } from '../dates';
+import { nowIso, todayLocal } from '../dates';
 import { withTransaction, type Db } from '../db';
 import { mapEvent, mapTask, type EventRow, type TaskRow } from '../db/mappers';
 import { parseOrThrow } from '../validate';
@@ -105,6 +105,18 @@ export function registerEventRoutes(app: FastifyInstance, ctx: AppContext): void
     const body = parseOrThrow(eventUpdateSchema, request.body ?? {});
     const existing = await db.prepare<EventRow>('SELECT * FROM events WHERE id = ?').get(id);
     if (!existing) throw AppError.notFound('日程');
+
+    if (existing.date < todayLocal()) {
+      const changedLockedField =
+        (body.title !== undefined && body.title !== existing.title) ||
+        (body.date !== undefined && body.date !== existing.date) ||
+        (body.all_day !== undefined && body.all_day !== (existing.all_day === 1)) ||
+        (body.start_time !== undefined && body.start_time !== existing.start_time) ||
+        (body.end_time !== undefined && body.end_time !== existing.end_time);
+      if (changedLockedField) {
+        throw AppError.badRequest('今天之前的日程仅允许编辑备注和颜色');
+      }
+    }
 
     const allDay = body.all_day ?? existing.all_day === 1;
     const rawStart = body.start_time !== undefined ? body.start_time : existing.start_time;

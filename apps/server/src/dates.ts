@@ -20,19 +20,50 @@ function parseDateParts(dateStr: string): [number, number, number] {
   return [y ?? 0, m ?? 0, d ?? 0];
 }
 
+/**
+ * 构造 UTC 零点日期。`Date.UTC` 会把 0~99 年映射到 1900~1999，
+ * 这里统一用 setUTCFullYear，保证四位年份（含 0098、0099 等上期回推边界）计算正确。
+ */
+function utcDate(year: number, month: number, day: number): Date {
+  const dt = new Date(0);
+  dt.setUTCFullYear(year, month - 1, day);
+  dt.setUTCHours(0, 0, 0, 0);
+  return dt;
+}
+
+function formatUtcDate(dt: Date): string {
+  const y = String(dt.getUTCFullYear()).padStart(4, '0');
+  const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(dt.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 export function addDays(dateStr: string, days: number): string {
   const [y, m, d] = parseDateParts(dateStr);
-  const dt = new Date(Date.UTC(y, m - 1, d + days));
-  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+  return formatUtcDate(utcDate(y, m, d + days));
+}
+
+/** 日期对应的 UTC 日序号（以 1970-01-01 为 0，可为负），用于不做字符串比较的有界日期运算 */
+export function dateToUtcDay(dateStr: string): number {
+  const [y, m, d] = parseDateParts(dateStr);
+  return Math.round(utcDate(y, m, d).getTime() / DAY_MS);
+}
+
+export function utcDayToDate(dayNumber: number): string {
+  return formatUtcDate(new Date(dayNumber * DAY_MS));
+}
+
+/** 比较两个 YYYY-MM-DD 日期（按真实日序，避免五位年份按字符串比较出错） */
+export function compareDates(a: string, b: string): number {
+  const diff = dateToUtcDay(a) - dateToUtcDay(b);
+  return diff === 0 ? 0 : diff < 0 ? -1 : 1;
 }
 
 /** 返回 to - from 的天数差 */
 export function daysBetween(from: string, to: string): number {
   const [fy, fm, fd] = parseDateParts(from);
   const [ty, tm, td] = parseDateParts(to);
-  const a = Date.UTC(fy, fm - 1, fd);
-  const b = Date.UTC(ty, tm - 1, td);
-  return Math.round((b - a) / DAY_MS);
+  return Math.round((utcDate(ty, tm, td).getTime() - utcDate(fy, fm, fd).getTime()) / DAY_MS);
 }
 
 /** 本地日期当日 [00:00, 次日 00:00) 对应的 UTC ISO 字符串区间 */

@@ -23,6 +23,8 @@ import type {
   Habit,
   HabitCheckinResult,
   HabitWithStats,
+  InsightsPeriodQuery,
+  InsightsPeriodResponse,
   Link,
   LinkGroup,
   LinkGroupWithLinks,
@@ -222,6 +224,19 @@ export const api = {
   // Dashboard
   getDashboardToday(date?: string): Promise<DashboardToday> {
     return request<DashboardToday>(`/api/dashboard/today${buildQuery({ date })}`);
+  },
+
+  // Insights
+  getInsightsPeriod(
+    params?: Partial<InsightsPeriodQuery>,
+    signal?: AbortSignal,
+  ): Promise<InsightsPeriodResponse> {
+    return request<InsightsPeriodResponse>(
+      `/api/insights/period${buildQuery(
+        params as Record<string, string | number | boolean | undefined>,
+      )}`,
+      signal ? { signal } : undefined,
+    );
   },
 
   // Tasks

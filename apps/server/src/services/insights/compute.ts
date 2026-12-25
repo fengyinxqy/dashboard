@@ -42,10 +42,11 @@ import {
   type HabitRow,
   type TaskRow,
 } from '../../db/mappers';
-import { addDays, daysBetween, timeToMinutes } from '../../dates';
+import { addDays, compareDates, daysBetween, timeToMinutes } from '../../dates';
 import { AppError } from '../../errors';
 import { loadInsightsSource, type InsightsSource, type TaskSnapshotRow } from './source';
 import {
+  MAX_ENUM_DAYS,
   dayStartMs,
   enumerateDates,
   isWithinLocalDay,
@@ -488,7 +489,9 @@ export class InsightsEngine {
     );
 
     this.collectRecordedDates();
-    const recordedDaysUpToToday = [...this.recordedSet].filter((date) => date <= this.today).sort();
+    const recordedDaysUpToToday = [...this.recordedSet]
+      .filter((date) => compareDates(date, this.today) <= 0)
+      .sort(compareDates);
     this.coverageStart = recordedDaysUpToToday[0] ?? null;
     this.coverageEnd = recordedDaysUpToToday[recordedDaysUpToToday.length - 1] ?? null;
   }
@@ -508,7 +511,7 @@ export class InsightsEngine {
     if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return;
     const startDate = localDateFromMs(startMs, this.offsetMinutes);
     const endDate = localDateFromMs(endMs - 1, this.offsetMinutes);
-    for (const date of enumerateDates(startDate, endDate)) this.recordedSet.add(date);
+    for (const date of enumerateDates(startDate, endDate, MAX_ENUM_DAYS)) this.recordedSet.add(date);
   }
 
   private collectRecordedDates(): void {
@@ -558,8 +561,8 @@ export class InsightsEngine {
   }
 
   dayState(date: string): InsightsDayState {
-    if (date > this.today) return 'future';
-    if (!this.coverageStart || date < this.coverageStart) return 'before_coverage';
+    if (compareDates(date, this.today) > 0) return 'future';
+    if (!this.coverageStart || compareDates(date, this.coverageStart) < 0) return 'before_coverage';
     return this.recordedSet.has(date) ? 'recorded' : 'unrecorded';
   }
 
@@ -718,10 +721,10 @@ export class InsightsEngine {
 
   private weeksIntersecting(start: string, end: string): string[] {
     const weeks: string[] = [];
-    if (start > end) return weeks;
+    if (compareDates(start, end) > 0) return weeks;
     const endMonday = mondayOf(end);
     let cursor = mondayOf(start);
-    while (cursor <= endMonday) {
+    while (compareDates(cursor, endMonday) <= 0) {
       weeks.push(cursor);
       cursor = addDays(cursor, 7);
     }
@@ -736,20 +739,20 @@ export class InsightsEngine {
       const weekEnd = addDays(weekStart, 6);
       const segStart = maxDate(weekStart, start) as string;
       const segEnd = minDate(weekEnd, end) as string;
-      const activeDates = enumerateDates(segStart, segEnd).filter(
-        (date) => date <= this.today && this.recordedSet.has(date),
+      const activeDates = enumerateDates(segStart, segEnd, 7).filter(
+        (date) => compareDates(date, this.today) <= 0 && this.recordedSet.has(date),
       );
       const habitRows: InsightsHabitQuotaWeekHabit[] = [];
       for (const habit of this.activeHabits) {
         const createdDate = localDate(habit.created_at, this.offsetMinutes) ?? segStart;
-        const activeDays = activeDates.filter((date) => date >= createdDate).length;
+        const activeDays = activeDates.filter((date) => compareDates(date, createdDate) >= 0).length;
         const expected = Math.min(Number(habit.target_days_per_week), activeDays);
         if (expected <= 0) continue;
         const allDates = this.habitCheckinDatesByHabit.get(habit.id) ?? new Set<string>();
         let rawDone = 0;
         for (const date of allDates) {
-          if (date < segStart || date > segEnd) continue;
-          if (date < createdDate || date > this.today) continue;
+          if (compareDates(date, segStart) < 0 || compareDates(date, segEnd) > 0) continue;
+          if (compareDates(date, createdDate) < 0 || compareDates(date, this.today) > 0) continue;
           rawDone += 1;
         }
         const counted = Math.min(rawDone, expected);
@@ -1134,7 +1137,7 @@ export class InsightsEngine {
       prevEnd = addDays(start, -1);
       prevStart = addDays(prevEnd, -(length - 1));
     }
-    const prevDates = enumerateDates(prevStart, prevEnd);
+    const prevDates = enumerateDates(prevStart, prevEnd, currentDates.length);
     const reasons: InsightsComparisonReason[] = [];
     this.pushReason(reasons, 'current_before_coverage', currentDates.filter((d) => this.dayState(d) === 'before_coverage'));
     this.pushReason(reasons, 'current_unrecorded', currentDates.filter((d) => this.dayState(d) === 'unrecorded'));
@@ -1177,9 +1180,9 @@ export class InsightsEngine {
   }): InsightsPeriod {
     const { key, label, start, calendarEnd, sameWeekdaysPrevious } = input;
     const effectiveEnd = minDate(calendarEnd, this.today) as string;
-    const calendarDates = enumerateDates(start, calendarEnd);
-    const effectiveDates = calendarDates.filter((date) => date <= this.today);
-    const futureDates = calendarDates.filter((date) => date > this.today);
+    const calendarDates = enumerateDates(start, calendarEnd, INSIGHTS_CUSTOM_MAX_DAYS);
+    const effectiveDates = calendarDates.filter((date) => compareDates(date, this.today) <= 0);
+    const futureDates = calendarDates.filter((date) => compareDates(date, this.today) > 0);
     const coverage = this.summarizeCoverage(effectiveDates, futureDates);
     const window = this.buildWindow(effectiveDates);
     const comparison = this.buildComparison({
@@ -1210,7 +1213,7 @@ export class InsightsEngine {
           key: 'this_week',
           label: '本周（自然周，周一至周日）',
           start: mondayOf(this.today),
-          calendarEnd: sundayOf(this.today),
+          calendarEnd: minDate(sundayOf(this.today), '9999-12-31') as string,
           sameWeekdaysPrevious: true,
         });
       case 'last_7d':
@@ -1233,7 +1236,7 @@ export class InsightsEngine {
         if (!query.start || !query.end) {
           throw AppError.badRequest('自定义区间需要 start 和 end');
         }
-        if (query.start > query.end) {
+        if (compareDates(query.start, query.end) > 0) {
           throw AppError.badRequest('start 不能晚于 end');
         }
         if (daysBetween(query.start, query.end) + 1 > INSIGHTS_CUSTOM_MAX_DAYS) {

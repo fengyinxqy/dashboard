@@ -18,7 +18,9 @@ import {
 } from '@dashboard/shared';
 import { buildApp } from '../src/app';
 import { openDb, type Db } from '../src/db';
+import { addDays, compareDates } from '../src/dates';
 import { getInsightsPeriod } from '../src/services/insights/compute';
+import { enumerateDates } from '../src/services/insights/time';
 
 interface ScenarioFixture {
   today: string;
@@ -1819,6 +1821,169 @@ describe('GET /api/insights/period', () => {
     const tooLong = await call('/api/insights/period?period=custom&start=2024-01-01&end=2025-01-01');
     expect(tooLong.status).toBe(400);
   });
+
+  it('自定义区间首尾年份与单日终点：返回准确天数，非法年份 400，不产生五位年份', async () => {
+    const firstYear = await call('/api/insights/period?period=custom&start=0999-01-01&end=0999-01-02');
+    expect(firstYear.status).toBe(200);
+    expect(firstYear.body.data.period.days.map((day: InsightsDayFact) => day.date)).toEqual([
+      '0999-01-01',
+      '0999-01-02',
+    ]);
+    expect(firstYear.body.data.period.coverage.total_days).toBe(2);
+    expect(firstYear.body.data.period.comparison.previous).toMatchObject({
+      start: '0998-12-30',
+      end: '0998-12-31',
+    });
+    expect(firstYear.body.data.period.comparison.previous.days).toHaveLength(2);
+
+    const lastYear = await call('/api/insights/period?period=custom&start=9999-12-30&end=9999-12-31');
+    expect(lastYear.status).toBe(200);
+    expect(lastYear.body.data.period.calendar_end).toBe('9999-12-31');
+    expect(lastYear.body.data.period.days).toEqual([]);
+    expect(lastYear.body.data.period.coverage.future_days).toEqual(['9999-12-30', '9999-12-31']);
+    expect(JSON.stringify(lastYear.body)).not.toContain('10000-');
+
+    for (const url of [
+      '/api/insights/period?period=custom&start=0099-12-31&end=0100-01-01',
+      '/api/insights/period?period=custom&start=0100-01-01&end=9999-12-31',
+      '/api/insights/period?period=custom&start=10000-01-01&end=10000-01-02',
+    ]) {
+      const res = await call(url);
+      expect(res.status, url).toBe(400);
+      expect(res.body.error.code, url).toBe('VALIDATION_ERROR');
+    }
+  });
+});
+
+describe('洞察日期边界与枚举有界性', () => {
+  let env: ServiceEnv;
+
+  beforeEach(async () => {
+    env = await setupService('cross_year');
+  });
+
+  afterEach(async () => {
+    await env.cleanup();
+  });
+
+  function query(input: InsightsPeriodQuery, today = env.today) {
+    return getInsightsPeriod(env.db, input, { today });
+  }
+
+  it('enumerateDates 按 UTC 日序返回准确天数，跨位年份与超限区间均有界', () => {
+    expect(enumerateDates('0999-01-01', '0999-01-02')).toEqual(['0999-01-01', '0999-01-02']);
+    expect(enumerateDates('0999-12-31', '1000-01-01')).toEqual(['0999-12-31', '1000-01-01']);
+    expect(enumerateDates('0999-12-31', '0999-12-31')).toEqual(['0999-12-31']);
+    expect(enumerateDates('9999-12-30', '9999-12-31')).toEqual(['9999-12-30', '9999-12-31']);
+    expect(enumerateDates('2024-01-01', '2024-12-31')).toHaveLength(366);
+    expect(enumerateDates('0100-01-01', '0101-01-01')).toHaveLength(366);
+    expect(enumerateDates('1000-01-01', '9999-12-31')).toEqual([]);
+    expect(enumerateDates('2024-01-02', '2024-01-01')).toEqual([]);
+    expect(addDays('0999-01-01', 1)).toBe('0999-01-02');
+    expect(addDays('0100-01-01', -1)).toBe('0099-12-31');
+    expect(compareDates('0999-12-31', '1000-01-01')).toBe(-1);
+  });
+
+  it('0999-01-01 ~ 0999-01-02 返回准确 2 天（复审复现用例）', async () => {
+    const res = await query({ period: 'custom', start: '0999-01-01', end: '0999-01-02' });
+    expect(res.period.calendar_end).toBe('0999-01-02');
+    expect(res.period.coverage.total_days).toBe(2);
+    expect(res.period.days.map((day) => day.date)).toEqual(['0999-01-01', '0999-01-02']);
+    expect(res.period.days.every((day) => day.state === 'before_coverage')).toBe(true);
+    expect(res.period.comparison.previous).toMatchObject({ start: '0998-12-30', end: '0998-12-31' });
+    expect(res.period.comparison.previous?.days.map((day) => day.date)).toEqual(['0998-12-30', '0998-12-31']);
+    expect(res.period.comparison.reasons.map((reason) => reason.code)).toEqual([
+      'current_before_coverage',
+      'previous_before_coverage',
+      'current_no_recorded_days',
+      'previous_no_recorded_days',
+    ]);
+  });
+
+  it('首年边界 0100-01-01 单日：上期回推到 0099-12-31 保留四位格式', async () => {
+    const res = await query({ period: 'custom', start: '0100-01-01', end: '0100-01-01' });
+    expect(res.period.days.map((day) => day.date)).toEqual(['0100-01-01']);
+    expect(res.period.comparison.previous).toMatchObject({ start: '0099-12-31', end: '0099-12-31' });
+    expect(res.period.comparison.previous?.days.map((day) => day.date)).toEqual(['0099-12-31']);
+    expect(res.period.comparison.previous?.coverage.day_states['0099-12-31']).toBe('before_coverage');
+  });
+
+  it('上期跨年份位数：1000-01-01 ~ 1000-01-02 回推 0999-12-30 ~ 0999-12-31', async () => {
+    const res = await query({ period: 'custom', start: '1000-01-01', end: '1000-01-02' });
+    expect(res.period.days.map((day) => day.date)).toEqual(['1000-01-01', '1000-01-02']);
+    expect(res.period.comparison.previous).toMatchObject({ start: '0999-12-30', end: '0999-12-31' });
+    expect(res.period.comparison.previous?.days.map((day) => day.date)).toEqual(['0999-12-30', '0999-12-31']);
+  });
+
+  it('上期跨到三位数年份：0100 全年 366 天回推至 0098-12-31，首尾天数一致', async () => {
+    const res = await query({ period: 'custom', start: '0100-01-01', end: '0101-01-01' });
+    expect(res.period.coverage.total_days).toBe(366);
+    expect(res.period.days).toHaveLength(366);
+    expect(res.period.days[0]?.date).toBe('0100-01-01');
+    expect(res.period.days[365]?.date).toBe('0101-01-01');
+    expect(res.period.comparison.previous).toMatchObject({ start: '0098-12-31', end: '0099-12-31' });
+    expect(res.period.comparison.previous?.days).toHaveLength(366);
+    expect(res.period.comparison.previous?.days[0]?.date).toBe('0098-12-31');
+    expect(res.period.comparison.previous?.days[365]?.date).toBe('0099-12-31');
+  });
+
+  it('末年边界与单日终点 9999-12-31：枚举有界且不出现五位年份', async () => {
+    const range = await query({ period: 'custom', start: '9999-12-30', end: '9999-12-31' }, '9999-12-31');
+    expect(range.meta.today).toBe('9999-12-31');
+    expect(range.period.calendar_end).toBe('9999-12-31');
+    expect(range.period.coverage.total_days).toBe(2);
+    expect(range.period.coverage.future_days).toEqual([]);
+    expect(range.period.days.map((day) => day.date)).toEqual(['9999-12-30', '9999-12-31']);
+    expect(range.period.days.every((day) => day.state === 'unrecorded')).toBe(true);
+    expect(range.period.comparison.previous).toMatchObject({ start: '9999-12-28', end: '9999-12-29' });
+    expect(range.period.comparison.previous?.days.map((day) => day.date)).toEqual([
+      '9999-12-28',
+      '9999-12-29',
+    ]);
+    expect(JSON.stringify(range)).not.toContain('10000-');
+
+    const single = await query({ period: 'custom', start: '9999-12-31', end: '9999-12-31' }, '9999-12-31');
+    expect(single.period.coverage.total_days).toBe(1);
+    expect(single.period.days.map((day) => day.date)).toEqual(['9999-12-31']);
+    expect(single.period.comparison.previous).toMatchObject({ start: '9999-12-30', end: '9999-12-30' });
+    expect(single.period.comparison.previous?.days.map((day) => day.date)).toEqual(['9999-12-30']);
+    expect(JSON.stringify(single)).not.toContain('10000-');
+  });
+
+  it('this_week 位于四位年份上界时截断到 9999-12-31 且枚举有界', async () => {
+    const res = await query({ period: 'this_week' }, '9999-12-31');
+    expect(res.period.start).toBe('9999-12-27');
+    expect(res.period.calendar_end).toBe('9999-12-31');
+    expect(res.period.effective_end).toBe('9999-12-31');
+    expect(res.period.coverage.total_days).toBe(5);
+    expect(res.period.coverage.future_days).toEqual([]);
+    expect(res.period.days.map((day) => day.date)).toEqual([
+      '9999-12-27',
+      '9999-12-28',
+      '9999-12-29',
+      '9999-12-30',
+      '9999-12-31',
+    ]);
+    expect(JSON.stringify(res)).not.toContain('10000-');
+  });
+
+  it('this_week 位于首年边界时跨到 0099 年并保持四位格式', async () => {
+    const res = await query({ period: 'this_week' }, '0100-01-01');
+    expect(res.period.start).toBe('0099-12-28');
+    expect(res.period.calendar_end).toBe('0100-01-03');
+    expect(res.period.effective_end).toBe('0100-01-01');
+    expect(res.period.coverage.total_days).toBe(5);
+    expect(res.period.coverage.future_days).toEqual(['0100-01-02', '0100-01-03']);
+    expect(res.period.days.map((day) => day.date)).toEqual([
+      '0099-12-28',
+      '0099-12-29',
+      '0099-12-30',
+      '0099-12-31',
+      '0100-01-01',
+    ]);
+    expect(res.period.comparison.previous).toMatchObject({ start: '0099-12-21', end: '0099-12-25' });
+    expect(JSON.stringify(res)).not.toContain('10000-');
+  });
 });
 
 describe('洞察查询参数 zod 契约', () => {
@@ -1838,5 +2003,10 @@ describe('洞察查询参数 zod 契约', () => {
     expect(insightsPeriodQuerySchema.safeParse({ period: 'custom', start: '2024-01-01', end: '2024-12-31' }).success).toBe(true);
     expect(insightsPeriodQuerySchema.safeParse({ period: 'this_week', extra: '1' }).success).toBe(false);
     expect(insightsPeriodQuerySchema.safeParse({ period: 'custom', start: '2024/12/31', end: '2025-01-02' }).success).toBe(false);
+    expect(insightsPeriodQuerySchema.safeParse({ period: 'custom', start: '0999-01-01', end: '0999-01-02' }).success).toBe(true);
+    expect(insightsPeriodQuerySchema.safeParse({ period: 'custom', start: '0100-01-01', end: '0100-01-02' }).success).toBe(true);
+    expect(insightsPeriodQuerySchema.safeParse({ period: 'custom', start: '9999-12-30', end: '9999-12-31' }).success).toBe(true);
+    expect(insightsPeriodQuerySchema.safeParse({ period: 'custom', start: '0099-12-31', end: '0100-01-01' }).success).toBe(false);
+    expect(insightsPeriodQuerySchema.safeParse({ period: 'custom', start: '10000-01-01', end: '10000-01-02' }).success).toBe(false);
   });
 });

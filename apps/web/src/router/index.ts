@@ -10,6 +10,12 @@ const router = createRouter({
       meta: { title: '今日工作台' },
     },
     {
+      path: '/insights',
+      name: 'insights',
+      component: () => import('@/views/InsightsView.vue'),
+      meta: { title: '洞察' },
+    },
+    {
       path: '/tasks',
       name: 'tasks',
       component: () => import('@/views/TasksView.vue'),

@@ -38,6 +38,27 @@
   --warning-soft: rgba(180, 83, 9, 0.1);
   --danger: #dc2626;
   --danger-soft: rgba(220, 38, 38, 0.1);
+  --info: #0e7490;
+  --info-soft: rgba(14, 116, 144, 0.1);
+  --ai-hue: #4f46e5;
+  --ai-soft: rgba(79, 70, 229, 0.09);
+  --ai-border: rgba(79, 70, 229, 0.25);
+
+  /* Heatmap Ramp (Light) */
+  --hm-zero: #eef2f7;
+  --hm-zero-border: #dce2ec;
+  --hm-l1: #ccfbf1;
+  --hm-l2: #5eead4;
+  --hm-l3: #14b8a6;
+  --hm-l4: #0f766e;
+  --hm-missing-bg: repeating-linear-gradient(
+    -45deg,
+    #f1f5f9,
+    #f1f5f9 2.5px,
+    #dce2ec 2.5px,
+    #dce2ec 4px
+  );
+  --hm-future-border: #cbd5e1;
 
   /* Elevation & Depth */
   --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.045);
@@ -151,6 +172,27 @@
   --warning-soft: rgba(251, 191, 36, 0.14);
   --danger: #f87171;
   --danger-soft: rgba(248, 113, 113, 0.15);
+  --info: #38bdf8;
+  --info-soft: rgba(56, 189, 248, 0.14);
+  --ai-hue: #a5b4fc;
+  --ai-soft: rgba(129, 140, 248, 0.14);
+  --ai-border: rgba(129, 140, 248, 0.32);
+
+  /* Heatmap Ramp (Dark) */
+  --hm-zero: #1c2430;
+  --hm-zero-border: #273242;
+  --hm-l1: #113b3a;
+  --hm-l2: #115e59;
+  --hm-l3: #0d9488;
+  --hm-l4: #2dd4bf;
+  --hm-missing-bg: repeating-linear-gradient(
+    -45deg,
+    #151b23,
+    #151b23 2.5px,
+    #2b3646 2.5px,
+    #2b3646 4px
+  );
+  --hm-future-border: #334155;
 
   /* Elevation & Specular Edge */
   --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.24);

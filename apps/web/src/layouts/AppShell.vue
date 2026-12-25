@@ -7,6 +7,7 @@ import {
   DatabaseBackup,
   FileText,
   LayoutDashboard,
+  LineChart,
   Menu,
   MessageSquarePlus,
   Moon,
@@ -75,6 +76,7 @@ const aiAttentionCount = computed(() => {
 
 const navItems = [
   { to: '/', label: '今日工作台', icon: LayoutDashboard },
+  { to: '/insights', label: '洞察', icon: LineChart },
   { to: '/tasks', label: '任务与习惯', icon: CheckSquare },
   { to: '/ai-tasks', label: 'AI 任务中心', icon: Bot },
   { to: '/calendar', label: '日程时间线', icon: Calendar },

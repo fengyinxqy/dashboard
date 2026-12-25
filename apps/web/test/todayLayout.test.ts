@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useTodayLayoutStore } from '@/stores/todayLayout';
 import {
   clampWidgetItem,
+  computeTodayGridHeightPx,
+  computeWidgetFrameCss,
   DEFAULT_TODAY_LAYOUT,
   getDefaultTodayLayout,
   isDefaultTodayLayout,
@@ -12,6 +14,8 @@ import {
   sanitizeTodayLayout,
   serializeTodayLayout,
   TODAY_GRID_COLS,
+  TODAY_GRID_MARGIN,
+  TODAY_GRID_ROW_HEIGHT,
   TODAY_LAYOUT_STORAGE_KEY,
   TODAY_WIDGET_CONSTRAINTS,
   TODAY_WIDGET_IDS,
@@ -122,6 +126,38 @@ describe('todayLayout fine-grain 24-col model', () => {
     const tasks = cleaned.find((it) => it.i === 'tasks')!;
     expect(tasks.w).toBe(TODAY_WIDGET_CONSTRAINTS.tasks.minW);
     expect(tasks.h).toBe(TODAY_WIDGET_CONSTRAINTS.tasks.minH);
+  });
+
+  it('computes deterministic container height and initial CSS frame geometry matching grid-layout-plus', () => {
+    const def = getDefaultTodayLayout();
+    expect(computeTodayGridHeightPx(def)).toBe(
+      29 * (TODAY_GRID_ROW_HEIGHT + TODAY_GRID_MARGIN) + TODAY_GRID_MARGIN,
+    );
+
+    const byId = new Map(def.map((it) => [it.i, it]));
+    const tasksCss = computeWidgetFrameCss(byId.get('tasks')!);
+    expect(tasksCss).toEqual({
+      left: '14px',
+      top: '14px',
+      width: 'calc(((100% - 350px) / 24) * 14 + 182px)',
+      height: '598px',
+    });
+
+    const focusCss = computeWidgetFrameCss(byId.get('focus')!);
+    expect(focusCss).toEqual({
+      left: 'calc(((100% - 350px) / 24) * 14 + 210px)',
+      top: '14px',
+      width: 'calc(((100% - 350px) / 24) * 10 + 126px)',
+      height: '292px',
+    });
+
+    const timelineCss = computeWidgetFrameCss(byId.get('timeline')!);
+    expect(timelineCss.top).toBe('320px');
+    expect(timelineCss.height).toBe('360px');
+
+    const notesCss = computeWidgetFrameCss(byId.get('notes')!);
+    expect(notesCss.top).toBe('694px');
+    expect(notesCss.height).toBe('292px');
   });
 });
 

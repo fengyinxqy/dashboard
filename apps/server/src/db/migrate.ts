@@ -15,6 +15,7 @@ const MIGRATIONS: Migration[] = [
   { version: 5, run: seedDefaultQuickLinks },
   { version: 6, file: '005_feature_request_attachment_data.sql' },
   { version: 7, file: '007_v11_daily_planning_ai.sql' },
+  { version: 8, file: '008_v12_weekly_reports.sql' },
 ];
 
 /**

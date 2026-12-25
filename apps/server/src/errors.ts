@@ -1,4 +1,10 @@
-export type ErrorCode = 'VALIDATION_ERROR' | 'NOT_FOUND' | 'CONFLICT' | 'BAD_REQUEST' | 'INTERNAL_ERROR';
+export type ErrorCode =
+  | 'VALIDATION_ERROR'
+  | 'NOT_FOUND'
+  | 'CONFLICT'
+  | 'BAD_REQUEST'
+  | 'BRIDGE_UNAVAILABLE'
+  | 'INTERNAL_ERROR';
 
 export class AppError extends Error {
   readonly code: ErrorCode;
@@ -23,5 +29,9 @@ export class AppError extends Error {
 
   static conflict(message: string, details?: unknown): AppError {
     return new AppError('CONFLICT', 409, message, details);
+  }
+
+  static bridgeUnavailable(message: string, details?: unknown): AppError {
+    return new AppError('BRIDGE_UNAVAILABLE', 503, message, details);
   }
 }

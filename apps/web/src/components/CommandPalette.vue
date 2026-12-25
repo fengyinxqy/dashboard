@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { SearchResult } from '@dashboard/shared';
 import {
+  Bot,
   Calendar,
   CheckSquare,
   Compass,
@@ -33,6 +34,7 @@ const emit = defineEmits<{
   'quick-new-note': [];
   'quick-new-event': [];
   'quick-feature-request': [];
+  'quick-ai-delegate': [];
 }>();
 
 interface PaletteItem {
@@ -51,7 +53,8 @@ interface PaletteItem {
     | 'theme'
     | 'density'
     | 'timer'
-    | 'request';
+    | 'request'
+    | 'ai';
   external?: boolean;
   run: () => void;
 }
@@ -110,6 +113,17 @@ const quickItems = computed<PaletteItem[]>(() => [
     run: () => {
       close();
       emit('quick-new-event');
+    },
+  },
+  {
+    id: 'act-ai-delegate',
+    group: '快捷操作',
+    label: '交给 AI 执行',
+    sublabel: '自然语言描述任务，预览确认后派发给 AI',
+    icon: 'ai',
+    run: () => {
+      close();
+      emit('quick-ai-delegate');
     },
   },
   {
@@ -176,6 +190,17 @@ const quickItems = computed<PaletteItem[]>(() => [
     run: () => {
       close();
       void router.push('/tasks');
+    },
+  },
+  {
+    id: 'nav-ai-tasks',
+    group: '页面导航',
+    label: 'AI 任务中心',
+    sublabel: '/ai-tasks',
+    icon: 'ai',
+    run: () => {
+      close();
+      void router.push('/ai-tasks');
     },
   },
   {
@@ -408,6 +433,7 @@ function handleKeydown(e: KeyboardEvent): void {
               <Compass v-else-if="item.icon === 'link' || item.icon === 'nav'" :size="15" />
               <Flame v-else-if="item.icon === 'habit'" :size="15" />
               <Timer v-else-if="item.icon === 'timer'" :size="15" />
+              <Bot v-else-if="item.icon === 'ai'" :size="15" />
               <MessageSquarePlus v-else-if="item.icon === 'request'" :size="15" />
               <component
                 :is="themeStore.isDark ? Sun : Moon"

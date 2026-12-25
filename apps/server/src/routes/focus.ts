@@ -15,7 +15,7 @@ export function registerFocusRoutes(app: FastifyInstance, ctx: AppContext): void
     const where: string[] = [];
     const params: Record<string, string | number | null> = {};
     if (query.from) {
-      where.push('started_at >= @range_start');
+      where.push('(started_at >= @range_start OR (ended_at IS NOT NULL AND ended_at >= @range_start))');
       params.range_start = dayRangeUtc(query.from).start;
     }
     if (query.to) {
@@ -51,13 +51,25 @@ export function registerFocusRoutes(app: FastifyInstance, ctx: AppContext): void
     if (Date.parse(endedAt) < Date.parse(body.started_at)) {
       throw AppError.badRequest('ended_at 不能早于 started_at');
     }
+    if (body.intervals) {
+      for (const interval of body.intervals) {
+        const start = Date.parse(interval.start_at);
+        const end = Date.parse(interval.end_at);
+        if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
+          throw AppError.badRequest('专注区间结束时间必须晚于开始时间');
+        }
+      }
+    }
+    const normalizedIntervals = body.intervals
+      ? [...body.intervals].sort((a, b) => Date.parse(a.start_at) - Date.parse(b.start_at))
+      : null;
 
     const id = randomUUID();
     const now = nowIso();
     await db
       .prepare(
-        `INSERT INTO focus_sessions (id, task_id, mode, planned_minutes, actual_minutes, status, started_at, ended_at, created_at)
-         VALUES (@id, @task_id, @mode, @planned_minutes, @actual_minutes, @status, @started_at, @ended_at, @created_at)`,
+        `INSERT INTO focus_sessions (id, task_id, mode, planned_minutes, actual_minutes, status, started_at, ended_at, intervals, created_at)
+         VALUES (@id, @task_id, @mode, @planned_minutes, @actual_minutes, @status, @started_at, @ended_at, @intervals, @created_at)`,
       )
       .run({
         id,
@@ -68,6 +80,7 @@ export function registerFocusRoutes(app: FastifyInstance, ctx: AppContext): void
         status: body.status,
         started_at: body.started_at,
         ended_at: endedAt,
+        intervals: normalizedIntervals ? JSON.stringify(normalizedIntervals) : null,
         created_at: now,
       });
     const row = await db.prepare<FocusSessionRow>('SELECT * FROM focus_sessions WHERE id = ?').get(id);

@@ -15,6 +15,9 @@ import {
   type NoteRow,
   type TaskRow,
 } from '../db/mappers';
+import { getAiDelegationSummary, listDashboardDelegations } from '../services/ai-delegations';
+import { getDailyPlanDashboardSummary, getEffectiveFocusTasks } from '../services/daily-plans';
+import { getFocusForDate } from '../services/focus';
 import { listHabitsWithStats } from '../services/habits';
 import { attachTags } from '../services/notes';
 import { parseOrThrow } from '../validate';
@@ -27,23 +30,18 @@ export function registerDashboardRoutes(app: FastifyInstance, ctx: AppContext): 
     const date = query.date ?? todayLocal();
     const { start, end } = dayRangeUtc(date);
 
-    const focusTasks = await db
-      .prepare<TaskRow>(
-        `SELECT * FROM tasks WHERE status = 'todo' AND is_today_focus = 1
-         ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, created_at ASC`,
-      )
-      .all();
+    const focusTasks = await getEffectiveFocusTasks(db, date);
 
     const todayTasks = await db
       .prepare<TaskRow>(
-        `SELECT * FROM tasks WHERE status = 'todo' AND (due_date <= ? OR is_today_focus = 1)
+        `SELECT * FROM tasks WHERE status = 'todo' AND cancelled_at IS NULL AND (due_date <= ? OR is_today_focus = 1)
          ORDER BY is_today_focus DESC, due_date IS NULL ASC, due_date ASC, created_at DESC`,
       )
       .all(date);
 
     const todayCompleted = await db
       .prepare<TaskRow>(
-        `SELECT * FROM tasks WHERE status = 'done' AND completed_at >= ? AND completed_at < ?
+        `SELECT * FROM tasks WHERE status = 'done' AND cancelled_at IS NULL AND completed_at >= ? AND completed_at < ?
          ORDER BY completed_at DESC`,
       )
       .all(start, end);
@@ -84,18 +82,16 @@ export function registerDashboardRoutes(app: FastifyInstance, ctx: AppContext): 
       links: linksByGroup.get(group.id) ?? [],
     }));
 
-    const focusSummary = await db
-      .prepare<{ completed_sessions: number; focus_minutes: number }>(
-        `SELECT COUNT(*) AS completed_sessions, COALESCE(SUM(COALESCE(actual_minutes, planned_minutes)), 0) AS focus_minutes
-         FROM focus_sessions WHERE status = 'completed' AND mode = 'focus' AND started_at >= ? AND started_at < ?`,
-      )
-      .get(start, end);
+    const focusAllocation = await getFocusForDate(db, date);
+    const dailyPlan = await getDailyPlanDashboardSummary(db, date);
+    const aiDelegations = await listDashboardDelegations(db);
+    const aiDelegationsSummary = await getAiDelegationSummary(db);
 
     const data: DashboardToday = {
       date,
       date_start: start,
       date_end: end,
-      focus_tasks: focusTasks.map(mapTask),
+      focus_tasks: focusTasks,
       today_tasks: todayTasks.map(mapTask),
       today_completed: todayCompleted.map(mapTask),
       habits,
@@ -104,7 +100,13 @@ export function registerDashboardRoutes(app: FastifyInstance, ctx: AppContext): 
       recent_notes: await attachTags(db, recentNoteRows),
       link_groups: linkGroups,
       ungrouped_links: ungroupedLinks,
-      focus_summary: focusSummary ?? { completed_sessions: 0, focus_minutes: 0 },
+      focus_summary: {
+        completed_sessions: focusAllocation.completed_sessions,
+        focus_minutes: focusAllocation.total_minutes,
+      },
+      daily_plan: dailyPlan,
+      ai_delegations: aiDelegations,
+      ai_delegations_summary: aiDelegationsSummary,
     };
     return { data };
   });

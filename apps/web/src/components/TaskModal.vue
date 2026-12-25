@@ -6,6 +6,7 @@ import {
   NForm,
   NFormItem,
   NInput,
+  NInputNumber,
   NModal,
   NSelect,
   NSpace,
@@ -35,12 +36,14 @@ const form = reactive<{
   description: string;
   priority: TaskPriority;
   due_date: string | null;
+  estimated_minutes: number | null;
   is_today_focus: boolean;
 }>({
   title: '',
   description: '',
   priority: 'medium',
   due_date: null,
+  estimated_minutes: null,
   is_today_focus: false,
 });
 
@@ -61,12 +64,14 @@ watch(
       form.description = task.description;
       form.priority = task.priority;
       form.due_date = task.due_date;
+      form.estimated_minutes = task.estimated_minutes ?? null;
       form.is_today_focus = task.is_today_focus;
     } else {
       form.title = '';
       form.description = '';
       form.priority = 'medium';
       form.due_date = props.defaultDueDate ?? null;
+      form.estimated_minutes = null;
       form.is_today_focus = props.defaultFocus ?? false;
     }
   },
@@ -86,6 +91,7 @@ async function handleSubmit(): Promise<void> {
       description: form.description,
       priority: form.priority,
       due_date: form.due_date || null,
+      estimated_minutes: form.estimated_minutes ?? null,
       is_today_focus: form.is_today_focus,
     };
     const saved = props.task
@@ -147,6 +153,18 @@ async function handleSubmit(): Promise<void> {
             />
           </NFormItem>
         </div>
+
+        <NFormItem label="预估时长（分钟，用于日程建议排期，默认 30 分钟）">
+          <NInputNumber
+            v-model:value="form.estimated_minutes"
+            :min="5"
+            :max="1440"
+            :step="15"
+            clearable
+            placeholder="默认 30 分钟"
+            style="width: 100%"
+          />
+        </NFormItem>
 
         <div class="switch-row">
           <div>

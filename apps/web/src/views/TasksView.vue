@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import type { HabitWithStats, Task, TaskPriority } from '@dashboard/shared';
+import type { AiDelegation, Event, HabitWithStats, Task, TaskPriority } from '@dashboard/shared';
 import {
   Archive,
+  Bot,
+  CalendarPlus,
   Check,
   CheckCircle2,
   Circle,
@@ -29,8 +31,12 @@ import {
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { api } from '@/api/endpoints';
+import AiDelegateModal from '@/components/AiDelegateModal.vue';
+import AiDelegationDetailDrawer from '@/components/AiDelegationDetailDrawer.vue';
+import EventModal from '@/components/EventModal.vue';
 import HabitModal from '@/components/HabitModal.vue';
 import TaskModal from '@/components/TaskModal.vue';
+import { getAiStatusMeta } from '@/stores/aiDelegations';
 import { formatLocalDate, formatShortDate, getRecentDates, getWeekdayLabel } from '@/utils/date';
 
 const route = useRoute();
@@ -72,6 +78,55 @@ const addingTask = ref(false);
 
 const taskModalOpen = ref(false);
 const editingTask = ref<Task | null>(null);
+
+// AI delegation & scheduling modals
+const activeDelegations = ref<AiDelegation[]>([]);
+const todayEvents = ref<Event[]>([]);
+const delegateModalOpen = ref(false);
+const delegatingTask = ref<Task | null>(null);
+const delegationDrawerOpen = ref(false);
+const activeDelegationId = ref<string | null>(null);
+const scheduleEventModalOpen = ref(false);
+const schedulingTask = ref<Task | null>(null);
+
+const delegationByTaskId = computed(() => {
+  const map = new Map<string, AiDelegation>();
+  for (const d of activeDelegations.value) {
+    if (d.source_task_id && !map.has(d.source_task_id)) {
+      map.set(d.source_task_id, d);
+    }
+  }
+  return map;
+});
+
+async function loadAuxiliary(): Promise<void> {
+  try {
+    const [delRes, evRes] = await Promise.all([
+      api.listAiDelegations({ limit: 200 }),
+      api.listEvents({ from: todayStr.value, to: todayStr.value }),
+    ]);
+    activeDelegations.value = delRes.data;
+    todayEvents.value = evRes;
+  } catch {
+    // non-blocking auxiliary data
+  }
+}
+
+function openDelegateTask(task: Task): void {
+  const existing = delegationByTaskId.value.get(task.id);
+  if (existing) {
+    activeDelegationId.value = existing.id;
+    delegationDrawerOpen.value = true;
+    return;
+  }
+  delegatingTask.value = task;
+  delegateModalOpen.value = true;
+}
+
+function openScheduleTask(task: Task): void {
+  schedulingTask.value = task;
+  scheduleEventModalOpen.value = true;
+}
 
 // Habits state
 const habits = ref<HabitWithStats[]>([]);
@@ -301,7 +356,7 @@ onMounted(() => {
   if (searchQuery.value) {
     scope.value = 'all';
   }
-  void Promise.all([loadTasks(), loadHabits()]);
+  void Promise.all([loadTasks(), loadHabits(), loadAuxiliary()]);
 });
 
 onUnmounted(() => {
@@ -439,17 +494,61 @@ onUnmounted(() => {
                 {{ priorityLabelMap[task.priority] }}
               </NTag>
               <span
+                v-if="task.estimated_minutes"
+                class="due-pill tabular-nums"
+              >
+                预计 {{ task.estimated_minutes }}m
+              </span>
+              <span
                 v-if="task.due_date"
                 class="due-pill tabular-nums"
                 :class="{ overdue: task.status !== 'done' && task.due_date < todayStr }"
               >
                 截止 {{ task.due_date }}
               </span>
+              <NTag
+                v-if="delegationByTaskId.get(task.id)"
+                size="tiny"
+                :type="getAiStatusMeta(delegationByTaskId.get(task.id)!.status).tagType"
+                :bordered="false"
+                style="cursor: pointer"
+                @click.stop="openDelegateTask(task)"
+              >
+                AI · {{ getAiStatusMeta(delegationByTaskId.get(task.id)!.status).label }}
+              </NTag>
             </div>
             <div v-if="task.description" class="task-desc">{{ task.description }}</div>
           </div>
 
           <div class="task-actions">
+            <NTooltip v-if="task.status === 'todo'" trigger="hover">
+              <template #trigger>
+                <button
+                  type="button"
+                  class="icon-btn"
+                  aria-label="安排时间"
+                  @click="openScheduleTask(task)"
+                >
+                  <CalendarPlus :size="14" aria-hidden="true" />
+                </button>
+              </template>
+              安排日程时间
+            </NTooltip>
+
+            <NTooltip v-if="task.status === 'todo'" trigger="hover">
+              <template #trigger>
+                <button
+                  type="button"
+                  class="icon-btn"
+                  :aria-label="delegationByTaskId.get(task.id) ? '查看 AI 委派进度' : '交给 AI 执行'"
+                  @click="openDelegateTask(task)"
+                >
+                  <Bot :size="14" aria-hidden="true" />
+                </button>
+              </template>
+              {{ delegationByTaskId.get(task.id) ? '查看 AI 委派进度' : '交给 AI 执行' }}
+            </NTooltip>
+
             <NTooltip trigger="hover">
               <template #trigger>
                 <button
@@ -743,6 +842,23 @@ onUnmounted(() => {
 
     <TaskModal v-model:show="taskModalOpen" :task="editingTask" @saved="loadTasks" />
     <HabitModal v-model:show="habitModalOpen" :habit="editingHabit" @saved="loadHabits" />
+    <EventModal
+      v-model:show="scheduleEventModalOpen"
+      :linked-task="schedulingTask"
+      :existing-events="todayEvents"
+      :default-date="todayStr"
+      @saved="loadAuxiliary"
+    />
+    <AiDelegateModal
+      v-model:show="delegateModalOpen"
+      :source-task="delegatingTask"
+      @created="loadAuxiliary"
+    />
+    <AiDelegationDetailDrawer
+      v-model:show="delegationDrawerOpen"
+      :delegation-id="activeDelegationId"
+      @updated="() => { loadTasks(); loadAuxiliary(); }"
+    />
   </div>
 </template>
 

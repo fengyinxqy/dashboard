@@ -786,6 +786,7 @@ onUnmounted(() => {
     <EventModal
       v-model:show="eventModalOpen"
       :event="editingEvent"
+      :existing-events="events"
       :default-date="defaultEventDate"
       :default-start-time="defaultEventStart"
       :default-end-time="defaultEventEnd"

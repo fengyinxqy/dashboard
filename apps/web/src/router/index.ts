@@ -16,6 +16,12 @@ const router = createRouter({
       meta: { title: '任务与习惯' },
     },
     {
+      path: '/ai-tasks',
+      name: 'ai-tasks',
+      component: () => import('@/views/AiTasksView.vue'),
+      meta: { title: 'AI 任务中心' },
+    },
+    {
       path: '/calendar',
       name: 'calendar',
       component: () => import('@/views/CalendarView.vue'),

@@ -1,0 +1,1169 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { FastifyInstance } from 'fastify';
+import type { AssigneeType } from '@dashboard/shared';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { buildApp } from '../src/app';
+import { openDb, type Db } from '../src/db';
+import { addDays, localDateTimeMs, todayLocal } from '../src/dates';
+import { computeFreeSlots } from '../src/services/daily-plans';
+import {
+  BridgeRequestError,
+  BridgeUnavailableError,
+  delegationMarker,
+  type BridgeAssignee,
+  type BridgeComment,
+  type BridgeCommentAttachment,
+  type BridgeCreateIssueInput,
+  type BridgeCreatedIssue,
+  type BridgeProject,
+  type BridgeRemoteIssue,
+  type MulticaBridge,
+} from '../src/services/multica-bridge';
+
+interface TestContext {
+  app: FastifyInstance;
+  db: Db;
+  dataDir: string;
+  bridge: FakeBridge;
+}
+
+class FakeBridge implements MulticaBridge {
+  readonly mode = 'cli' as const;
+  readonly defaultProjectId: string | null = 'proj-main';
+  readonly defaultAssigneeId: string | null = null;
+  readonly defaultAssigneeType: AssigneeType | null = null;
+  offline = false;
+  projects: BridgeProject[] = [{ id: 'proj-main', name: '个人工作台' }];
+  assignees: BridgeAssignee[] = [
+    { id: 'agent-fe', name: '资深前端工程师', type: 'agent', capability: '前端页面与交互开发' },
+    { id: 'agent-be', name: '资深 Node.js 后端工程师', type: 'agent', capability: '后端接口与数据库' },
+    { id: 'squad-dev', name: '开发小队', type: 'squad', capability: '前后端开发' },
+    { id: 'mika', name: 'Mika', type: 'agent', capability: '协调与项目统筹' },
+  ];
+  issues = new Map<string, BridgeRemoteIssue>();
+  comments = new Map<string, BridgeComment[]>();
+  createInputs: BridgeCreateIssueInput[] = [];
+  createCalls = 0;
+  addCommentCalls: Array<{ issueId: string; content: string; idempotencyKey?: string }> = [];
+  deniedIssueIds = new Set<string>();
+  markerSearchFailures = 0;
+  onCreated?: (issue: BridgeRemoteIssue) => void;
+  private seq = 0;
+  private commentSeq = 0;
+  private tick = 0;
+
+  nextIso(): string {
+    this.tick += 1;
+    return new Date(Date.UTC(2030, 0, 1, 0, 0, 0) + this.tick * 60_000).toISOString();
+  }
+
+  private guard(): void {
+    if (this.offline) throw new BridgeUnavailableError('Multica 桥接不可用（测试模拟）');
+  }
+
+  issueUrl(identifier: string): string {
+    return `https://multica.test/ws/issues/${identifier}`;
+  }
+
+  async createIssue(input: BridgeCreateIssueInput): Promise<BridgeCreatedIssue> {
+    this.guard();
+    this.createCalls += 1;
+    this.createInputs.push(input);
+    const id = `remote-${++this.seq}`;
+    const identifier = `ARI-${100 + this.seq}`;
+    const issue: BridgeRemoteIssue = {
+      id,
+      identifier,
+      title: input.title,
+      description: input.description,
+      status: 'todo',
+      statusCategory: 'todo',
+      updatedAt: this.nextIso(),
+      projectId: input.projectId,
+      assigneeId: input.assigneeId,
+      assigneeType: input.assigneeType,
+      url: this.issueUrl(identifier),
+    };
+    this.issues.set(id, issue);
+    this.comments.set(id, []);
+    this.onCreated?.(issue);
+    return { id, identifier, url: issue.url };
+  }
+
+  async findIssueByMarker(delegationId: string): Promise<BridgeRemoteIssue | null> {
+    this.guard();
+    if (this.markerSearchFailures > 0) {
+      this.markerSearchFailures -= 1;
+      throw new BridgeRequestError('检索超时', null, true);
+    }
+    const marker = delegationMarker(delegationId);
+    for (const issue of this.issues.values()) {
+      if (issue.description.includes(marker)) return { ...issue };
+    }
+    return null;
+  }
+
+  async getIssue(issueId: string): Promise<BridgeRemoteIssue> {
+    this.guard();
+    if (this.deniedIssueIds.has(issueId)) throw new BridgeRequestError('无权访问该 issue', 403);
+    const issue = this.issues.get(issueId);
+    if (!issue) throw new BridgeRequestError('issue 不存在', 404);
+    return { ...issue };
+  }
+
+  async listComments(issueId: string): Promise<BridgeComment[]> {
+    this.guard();
+    if (this.deniedIssueIds.has(issueId)) throw new BridgeRequestError('无权访问该 issue', 403);
+    return [...(this.comments.get(issueId) ?? [])];
+  }
+
+  async addComment(issueId: string, content: string, idempotencyKey?: string): Promise<{ id: string | null }> {
+    this.guard();
+    this.addCommentCalls.push({ issueId, content, idempotencyKey });
+    const comment = this.addRemoteComment(issueId, content, { authorId: 'self', authorType: 'member' });
+    return { id: comment.id };
+  }
+
+  addRemoteComment(
+    issueId: string,
+    content: string,
+    options: {
+      authorId?: string;
+      authorType?: string;
+      attachments?: BridgeCommentAttachment[];
+      createdAt?: string;
+    } = {},
+  ): BridgeComment {
+    const createdAt = options.createdAt ?? this.nextIso();
+    const comment: BridgeComment = {
+      id: `comment-${++this.commentSeq}`,
+      content,
+      createdAt,
+      updatedAt: createdAt,
+      authorId: options.authorId ?? 'agent-worker',
+      authorType: options.authorType ?? 'agent',
+      attachments: options.attachments ?? [],
+    };
+    const list = [...(this.comments.get(issueId) ?? []), comment];
+    list.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+    this.comments.set(issueId, list);
+    return comment;
+  }
+
+  updateRemote(issueId: string, patch: Partial<BridgeRemoteIssue>): BridgeRemoteIssue {
+    const existing = this.issues.get(issueId);
+    if (!existing) throw new Error(`远端 issue 不存在：${issueId}`);
+    const next: BridgeRemoteIssue = {
+      ...existing,
+      ...patch,
+      statusCategory: patch.statusCategory ?? patch.status ?? existing.statusCategory,
+      updatedAt: patch.updatedAt ?? this.nextIso(),
+    };
+    this.issues.set(issueId, next);
+    return next;
+  }
+
+  async listProjects(): Promise<BridgeProject[]> {
+    this.guard();
+    return [...this.projects];
+  }
+
+  async listAssignees(): Promise<BridgeAssignee[]> {
+    this.guard();
+    return [...this.assignees];
+  }
+}
+
+let ctx: TestContext;
+
+beforeEach(async () => {
+  const dataDir = mkdtempSync(path.join(os.tmpdir(), 'dashboard-v11-test-'));
+  const db = await openDb(path.join(dataDir, 'dashboard.db'));
+  const bridge = new FakeBridge();
+  const app = buildApp({ db, dataDir, dispatcher: null, bridge });
+  ctx = { app, db, dataDir, bridge };
+});
+
+afterEach(async () => {
+  await ctx.app.close();
+  await ctx.db.close();
+  rmSync(ctx.dataDir, { recursive: true, force: true });
+});
+
+async function call(method: string, url: string, payload?: unknown) {
+  const res = await ctx.app.inject({
+    method: method as 'GET',
+    url,
+    payload: payload as Record<string, unknown> | undefined,
+  });
+  const body = res.body ? JSON.parse(res.body) : undefined;
+  return { status: res.statusCode, body };
+}
+
+function localIso(date: string, time: string): string {
+  return new Date(localDateTimeMs(date, time)).toISOString();
+}
+
+async function createTask(title: string, extra: Record<string, unknown> = {}): Promise<string> {
+  const res = await call('POST', '/api/tasks', { title, ...extra });
+  expect(res.status).toBe(201);
+  return res.body.data.id as string;
+}
+
+async function createDelegation(payload: Record<string, unknown>) {
+  return call('POST', '/api/ai-delegations', {
+    title: 'AI 委派',
+    description: '请处理',
+    project_id: 'proj-main',
+    assignee_id: 'mika',
+    assignee_type: 'agent',
+    ...payload,
+  });
+}
+
+describe('每日计划空档计算', () => {
+  it('09:00-18:00、now=10:00 且两段重叠日程时剩余 390 分钟；全天日程和过去日期无空档', () => {
+    const now = new Date(2026, 4, 20, 10, 0, 0);
+    const events = [
+      { date: '2026-05-20', start_time: '10:30', end_time: '11:30', all_day: 0 },
+      { date: '2026-05-20', start_time: '11:00', end_time: '12:00', all_day: 0 },
+    ];
+    const result = computeFreeSlots({
+      date: '2026-05-20',
+      workStart: '09:00',
+      workEnd: '18:00',
+      now,
+      events,
+    });
+    expect(result.remaining_minutes).toBe(390);
+    expect(result.free_slots).toEqual([
+      { start_time: '10:00', end_time: '10:30', minutes: 30 },
+      { start_time: '12:00', end_time: '18:00', minutes: 360 },
+    ]);
+
+    const allDay = computeFreeSlots({
+      date: '2026-05-20',
+      workStart: '09:00',
+      workEnd: '18:00',
+      now,
+      events: [...events, { date: '2026-05-20', start_time: null, end_time: null, all_day: 1 }],
+    });
+    expect(allDay.remaining_minutes).toBe(0);
+    expect(allDay.free_slots).toEqual([]);
+
+    const past = computeFreeSlots({
+      date: '2026-05-19',
+      workStart: '09:00',
+      workEnd: '18:00',
+      now,
+      events: [],
+    });
+    expect(past.remaining_minutes).toBe(0);
+  });
+});
+
+describe('每日计划与结转', () => {
+  it('早间候选排除已完成/已取消/今天到期任务，处理、撤销与重复提交幂等', async () => {
+    const today = todayLocal();
+    const date = addDays(today, 1);
+    const moveId = await createTask('昨天没做完', { due_date: addDays(today, -1) });
+    const keepId = await createTask('今天到期但没做', { due_date: today });
+    const cancelId = await createTask('准备放弃', { is_today_focus: true });
+    const doneId = await createTask('已完成', { status: 'done', due_date: addDays(today, -1) });
+    const dueTomorrowId = await createTask('明天到期', { due_date: date });
+    const cancelledId = await createTask('已取消', { status: 'cancelled', due_date: addDays(today, -1) });
+
+    const plan = await call('GET', `/api/daily-plans/${date}`);
+    expect(plan.status).toBe(200);
+    expect(plan.body.data.plan).toMatchObject({
+      date,
+      work_start: '09:00',
+      work_end: '18:00',
+      saved: false,
+      focus_configured: false,
+    });
+    expect(plan.body.data.free_slots).toEqual([{ start_time: '09:00', end_time: '18:00', minutes: 540 }]);
+    const candidateIds = (plan.body.data.carryover_candidates as Array<{ task: { id: string } }>).map(
+      (item) => item.task.id,
+    );
+    expect(candidateIds).toEqual([moveId, keepId, cancelId]);
+    expect(candidateIds).not.toContain(doneId);
+    expect(candidateIds).not.toContain(dueTomorrowId);
+    expect(candidateIds).not.toContain(cancelledId);
+
+    const target = addDays(today, 2);
+    const applied = await call('POST', `/api/daily-plans/${date}/carryover`, {
+      items: [
+        { task_id: moveId, action: 'move', target_date: target },
+        { task_id: keepId, action: 'keep' },
+        { task_id: cancelId, action: 'cancel' },
+      ],
+    });
+    expect(applied.status).toBe(200);
+    expect(applied.body.data.carryover_decisions).toHaveLength(3);
+    expect(applied.body.data.carryover_candidates).toEqual([]);
+
+    const tasks = await call('GET', '/api/tasks?scope=all&limit=100');
+    const byId = new Map((tasks.body.data as Array<Record<string, unknown>>).map((task) => [task.id, task]));
+    expect(byId.get(moveId)).toMatchObject({ due_date: target, is_today_focus: false });
+    expect(byId.get(cancelId)).toMatchObject({ status: 'cancelled' });
+    expect(byId.get(cancelId)?.cancelled_at).toBeTruthy();
+
+    const repeat = await call('POST', `/api/daily-plans/${date}/carryover`, {
+      items: [{ task_id: keepId, action: 'keep' }],
+    });
+    expect(repeat.status).toBe(200);
+    expect(repeat.body.data.carryover_decisions).toHaveLength(3);
+
+    const undo = await call('DELETE', `/api/daily-plans/${date}/carryover/${moveId}`);
+    expect(undo.status).toBe(200);
+    expect(undo.body.data.carryover_decisions).toHaveLength(2);
+    expect(
+      (undo.body.data.carryover_candidates as Array<{ task: { id: string } }>).map((item) => item.task.id),
+    ).toContain(moveId);
+    const afterUndo = await call('GET', '/api/tasks?scope=all&limit=100');
+    const restored = (afterUndo.body.data as Array<Record<string, unknown>>).find((task) => task.id === moveId);
+    expect(restored?.due_date).toBe(addDays(today, -1));
+
+    const invalid = await call('POST', `/api/daily-plans/${date}/carryover`, {
+      items: [{ task_id: cancelledId, action: 'keep' }],
+    });
+    expect(invalid.status).toBe(400);
+    expect(invalid.body.error.code).toBe('BAD_REQUEST');
+  });
+
+  it('工作时段可调、专注任务最多 3 个且可跳过引导', async () => {
+    const date = addDays(todayLocal(), 1);
+    const ids = await Promise.all([createTask('A'), createTask('B'), createTask('C'), createTask('D')]);
+    const tooMany = await call('PUT', `/api/daily-plans/${date}`, { focus_task_ids: ids });
+    expect(tooMany.status).toBe(400);
+    expect(tooMany.body.error.code).toBe('VALIDATION_ERROR');
+
+    const updated = await call('PUT', `/api/daily-plans/${date}`, {
+      work_start: '10:00',
+      work_end: '17:00',
+      focus_task_ids: ids.slice(0, 3),
+      skipped: true,
+    });
+    expect(updated.status).toBe(200);
+    expect(updated.body.data.plan).toMatchObject({
+      work_start: '10:00',
+      work_end: '17:00',
+      focus_task_ids: ids.slice(0, 3),
+      focus_configured: true,
+      saved: true,
+    });
+    expect(updated.body.data.plan.skipped_at).toBeTruthy();
+    expect(updated.body.data.focus_tasks.map((task: { id: string }) => task.id)).toEqual(ids.slice(0, 3));
+    expect(updated.body.data.remaining_minutes).toBe(420);
+
+    const reopen = await call('PUT', `/api/daily-plans/${date}`, { skipped: false });
+    expect(reopen.body.data.plan.skipped_at).toBeNull();
+    expect(reopen.body.data.plan.work_start).toBe('10:00');
+  });
+});
+
+describe('日程排期建议', () => {
+  it('按专注顺序与预估时长排期，预览取消不写日程，确认一次且手调生效', async () => {
+    const date = addDays(todayLocal(), 1);
+    const f1 = await createTask('专注一', { estimated_minutes: 60 });
+    const f2 = await createTask('专注二');
+    const f3 = await createTask('已交给 AI 的任务', { estimated_minutes: 30 });
+
+    const eventA = await call('POST', '/api/events', {
+      title: '已有日程一',
+      date,
+      start_time: '10:30',
+      end_time: '11:30',
+    });
+    const eventB = await call('POST', '/api/events', {
+      title: '已有日程二',
+      date,
+      start_time: '11:00',
+      end_time: '12:00',
+    });
+    expect(eventA.status).toBe(201);
+    expect(eventB.status).toBe(201);
+
+    const delegation = await createDelegation({ source_task_id: f3, title: '已交给 AI 的任务' });
+    expect(delegation.status).toBe(201);
+    expect(delegation.body.data.remote_issue_id).toBeTruthy();
+
+    const preview = await call('POST', `/api/daily-plans/${date}/suggestions`, {
+      focus_task_ids: [f1, f2, f3],
+    });
+    expect(preview.status).toBe(201);
+    expect(preview.body.data.remaining_minutes).toBe(450);
+    expect(preview.body.data.free_slots).toEqual([
+      { start_time: '09:00', end_time: '10:30', minutes: 90 },
+      { start_time: '12:00', end_time: '18:00', minutes: 360 },
+    ]);
+    const items = preview.body.data.suggestion.items as Array<Record<string, unknown>>;
+    expect(items).toHaveLength(2);
+    expect(items[0]).toMatchObject({ task_id: f1, start_time: '09:00', end_time: '10:00', minutes: 60 });
+    expect(items[1]).toMatchObject({ task_id: f2, start_time: '10:00', end_time: '10:30', minutes: 30 });
+    expect(preview.body.data.suggestion.unscheduled).toEqual([
+      { task_id: f3, title: '已交给 AI 的任务', reason: '已交给 AI 执行，不自动排期' },
+    ]);
+
+    // 预览取消：不落库任何新日程
+    const eventsAfterPreview = await call('GET', `/api/events?from=${date}&to=${date}`);
+    expect(eventsAfterPreview.body.data).toHaveLength(2);
+
+    const suggestionId = preview.body.data.suggestion.id as string;
+    const adjusted = await call('POST', `/api/daily-plans/${date}/suggestions/${suggestionId}/confirm`, {
+      items: [{ task_id: f1, date, start_time: '12:00', end_time: '12:30' }],
+    });
+    expect(adjusted.status).toBe(200);
+    expect(adjusted.body.data.deduplicated).toBe(false);
+    expect(adjusted.body.data.created_events).toHaveLength(1);
+    expect(adjusted.body.data.created_events[0]).toMatchObject({
+      task_id: f1,
+      date,
+      start_time: '12:00',
+      end_time: '12:30',
+    });
+    const createdEventId = adjusted.body.data.created_events[0].id as string;
+
+    const repeated = await call('POST', `/api/daily-plans/${date}/suggestions/${suggestionId}/confirm`, {
+      items: [{ task_id: f1, date, start_time: '12:00', end_time: '12:30' }],
+    });
+    expect(repeated.status).toBe(200);
+    expect(repeated.body.data.deduplicated).toBe(true);
+    expect(repeated.body.data.created_events).toHaveLength(1);
+    expect(repeated.body.data.created_events[0].id).toBe(createdEventId);
+    const eventsAfterConfirm = await call('GET', `/api/events?from=${date}&to=${date}`);
+    expect(eventsAfterConfirm.body.data).toHaveLength(3);
+
+    const nextPreview = await call('POST', `/api/daily-plans/${date}/suggestions`, {
+      focus_task_ids: [f1, f2],
+    });
+    expect(nextPreview.status).toBe(201);
+    expect(nextPreview.body.data.suggestion.items).toEqual([
+      expect.objectContaining({ task_id: f2, start_time: '09:00', end_time: '09:30', minutes: 30 }),
+    ]);
+    expect(nextPreview.body.data.suggestion.unscheduled).toEqual([
+      { task_id: f1, title: '专注一', reason: '当日已有日程安排' },
+    ]);
+  });
+});
+
+describe('每日复盘', () => {
+  it('同任务两段日程与有效专注合并统计，未记录不推断，保存幂等且展示 AI 待验收', async () => {
+    const date = todayLocal();
+    const taskId = await createTask('核心开发', { estimated_minutes: 60, due_date: date });
+    const untimedId = await createTask('未记录任务', { due_date: date });
+    const sourceId = await createTask('AI 委派源任务');
+
+    const e1 = await call('POST', '/api/events', {
+      title: '核心开发一',
+      date,
+      start_time: '10:00',
+      end_time: '10:20',
+      task_id: taskId,
+    });
+    const e2 = await call('POST', '/api/events', {
+      title: '核心开发二',
+      date,
+      start_time: '11:00',
+      end_time: '11:40',
+      task_id: taskId,
+    });
+    expect(e1.status).toBe(201);
+    expect(e2.status).toBe(201);
+
+    const taskFocus = await call('POST', '/api/focus-sessions', {
+      task_id: taskId,
+      mode: 'focus',
+      planned_minutes: 40,
+      actual_minutes: 40,
+      status: 'completed',
+      started_at: localIso(date, '10:00'),
+      ended_at: localIso(date, '10:40'),
+    });
+    expect(taskFocus.status).toBe(201);
+    expect(taskFocus.body.data.task_id).toBe(taskId);
+
+    const standalone = await call('POST', '/api/focus-sessions', {
+      mode: 'focus',
+      planned_minutes: 20,
+      actual_minutes: 20,
+      status: 'completed',
+      started_at: localIso(date, '14:00'),
+      ended_at: localIso(date, '14:20'),
+    });
+    expect(standalone.status).toBe(201);
+
+    const done = await call('PATCH', `/api/tasks/${taskId}`, { status: 'done' });
+    expect(done.status).toBe(200);
+
+    const delegation = await createDelegation({ source_task_id: sourceId, title: 'AI 委派源任务' });
+    expect(delegation.status).toBe(201);
+    const delegationId = delegation.body.data.id as string;
+    const remoteId = delegation.body.data.remote_issue_id as string;
+    ctx.bridge.updateRemote(remoteId, { status: 'in_review' });
+    ctx.bridge.addRemoteComment(remoteId, '页面与接口已完成');
+    const synced = await call('POST', '/api/ai-delegations/sync', { ids: [delegationId] });
+    expect(synced.status).toBe(200);
+
+    const review = await call('GET', `/api/daily-reviews/${date}`);
+    expect(review.status).toBe(200);
+    expect(review.body.data.review).toBeNull();
+    const summary = review.body.data.summary;
+    const taskItems = (summary.task_comparisons as Array<Record<string, unknown>>).filter(
+      (item) => item.task_id === taskId,
+    );
+    expect(taskItems).toHaveLength(1);
+    expect(taskItems[0]).toMatchObject({
+      task_id: taskId,
+      planned_minutes: 60,
+      actual_minutes: 40,
+      planned_recorded: true,
+      actual_recorded: true,
+      completed: true,
+      is_ai_delegated: false,
+    });
+    const untimed = (summary.task_comparisons as Array<Record<string, unknown>>).filter(
+      (item) => item.task_id === untimedId,
+    );
+    expect(untimed).toHaveLength(1);
+    expect(untimed[0]).toMatchObject({
+      planned_minutes: null,
+      actual_minutes: null,
+      planned_recorded: false,
+      actual_recorded: false,
+    });
+    expect(summary.planned_minutes_total).toBe(60);
+    expect(summary.actual_focus_minutes_total).toBe(40);
+    expect(summary.standalone_focus_minutes).toBe(20);
+    expect(summary.focus_minutes_total).toBe(60);
+    expect(summary.tasks_without_time).toBe(1);
+    expect(summary.completed_tasks.map((task: { task_id: string }) => task.task_id)).toContain(taskId);
+    expect(summary.remaining_tasks.map((task: { task_id: string }) => task.task_id)).toContain(untimedId);
+    expect((summary.ai_pending_acceptance as Array<{ id: string }>).map((item) => item.id)).toEqual([
+      delegationId,
+    ]);
+
+    const saved = await call('PUT', `/api/daily-reviews/${date}`, {
+      reflection: '完成核心开发，推进 AI 委派',
+      status: 'final',
+    });
+    expect(saved.status).toBe(200);
+    expect(saved.body.data.review).toMatchObject({
+      date,
+      reflection: '完成核心开发，推进 AI 委派',
+      status: 'final',
+    });
+    expect(saved.body.data.summary.focus_minutes_total).toBe(60);
+    expect(
+      (saved.body.data.summary.task_comparisons as Array<{ task_id: string }>).filter((item) => item.task_id === taskId),
+    ).toHaveLength(1);
+
+    // 再次保存不重复统计
+    const savedAgain = await call('PUT', `/api/daily-reviews/${date}`, {
+      reflection: '完成核心开发，推进 AI 委派',
+      status: 'final',
+    });
+    expect(savedAgain.body.data.summary.planned_minutes_total).toBe(60);
+    expect(savedAgain.body.data.summary.focus_minutes_total).toBe(60);
+
+    const reread = await call('GET', `/api/daily-reviews/${date}`);
+    expect(reread.body.data.review.status).toBe('final');
+    expect(reread.body.data.summary.focus_minutes_total).toBe(60);
+    expect(
+      (reread.body.data.summary.task_comparisons as Array<{ task_id: string }>).filter((item) => item.task_id === taskId),
+    ).toHaveLength(1);
+  });
+
+  it('跨午夜专注按自然日各计 10 分钟', async () => {
+    const dayA = '2026-05-20';
+    const dayB = '2026-05-21';
+    const session = await call('POST', '/api/focus-sessions', {
+      mode: 'focus',
+      planned_minutes: 20,
+      actual_minutes: 20,
+      status: 'completed',
+      started_at: localIso(dayA, '23:50'),
+      ended_at: localIso(dayB, '00:10'),
+    });
+    expect(session.status).toBe(201);
+
+    const reviewA = await call('GET', `/api/daily-reviews/${dayA}`);
+    expect(reviewA.body.data.summary.standalone_focus_minutes).toBe(10);
+    expect(reviewA.body.data.summary.focus_minutes_total).toBe(10);
+    const reviewB = await call('GET', `/api/daily-reviews/${dayB}`);
+    expect(reviewB.body.data.summary.standalone_focus_minutes).toBe(10);
+    expect(reviewB.body.data.summary.focus_minutes_total).toBe(10);
+  });
+
+  it('晚上移走任务保留当日快照且不搬历史日程，次日只出现一次，昨日复盘仍可查看', async () => {
+    const today = todayLocal();
+    const yesterday = addDays(today, -1);
+    const taskId = await createTask('昨日未完成', { due_date: addDays(today, -2), is_today_focus: true });
+    const yesterdayEvent = await call('POST', '/api/events', {
+      title: '昨日安排',
+      date: yesterday,
+      start_time: '09:00',
+      end_time: '10:00',
+      task_id: taskId,
+    });
+    expect(yesterdayEvent.status).toBe(201);
+
+    const moved = await call('POST', `/api/daily-plans/${yesterday}/carryover`, {
+      items: [{ task_id: taskId, action: 'move', target_date: today }],
+    });
+    expect(moved.status).toBe(200);
+    expect(moved.body.data.carryover_decisions).toEqual([
+      expect.objectContaining({ task_id: taskId, action: 'move', target_date: today }),
+    ]);
+
+    const renamed = await call('PATCH', `/api/tasks/${taskId}`, { title: '改名后的任务' });
+    expect(renamed.status).toBe(200);
+
+    // 历史日程不随任务移动
+    const yesterdayEvents = await call('GET', `/api/events?from=${yesterday}&to=${yesterday}`);
+    expect(yesterdayEvents.body.data).toHaveLength(1);
+    expect(yesterdayEvents.body.data[0].task_id).toBe(taskId);
+    const todayEvents = await call('GET', `/api/events?from=${today}&to=${today}`);
+    expect(todayEvents.body.data).toHaveLength(0);
+
+    const dashboard = await call('GET', `/api/dashboard/today?date=${today}`);
+    expect(dashboard.status).toBe(200);
+    const appearCount = (dashboard.body.data.today_tasks as Array<{ id: string; title: string }>).filter(
+      (task) => task.id === taskId,
+    );
+    expect(appearCount).toHaveLength(1);
+    expect(appearCount[0]?.title).toBe('改名后的任务');
+
+    const review = await call('GET', `/api/daily-reviews/${yesterday}`);
+    const comparison = (review.body.data.summary.task_comparisons as Array<Record<string, unknown>>).filter(
+      (item) => item.task_id === taskId,
+    );
+    expect(comparison).toHaveLength(1);
+    // 已移走任务在昨日复盘里保留当日快照，不随后续改名漂移
+    expect(comparison[0]?.title).toBe('昨日未完成');
+    expect(review.body.data.summary.carryover_decisions).toHaveLength(1);
+
+    const finalized = await call('PUT', `/api/daily-reviews/${yesterday}`, {
+      reflection: '昨日未完成，移到今天',
+      status: 'final',
+    });
+    expect(finalized.status).toBe(200);
+    const reread = await call('GET', `/api/daily-reviews/${yesterday}`);
+    expect(reread.body.data.review.status).toBe('final');
+    expect(
+      (reread.body.data.summary.task_comparisons as Array<{ task_id: string }>).filter(
+        (item) => item.task_id === taskId,
+      ),
+    ).toHaveLength(1);
+  });
+});
+
+describe('AI 任务中心', () => {
+  it('预览生成标题/交付物与建议执行人，桥接不可用不返回假数据，校验源任务', async () => {
+    const general = await call('POST', '/api/ai-delegations/preview', {
+      text: '帮我整理一份竞品调研方案',
+    });
+    expect(general.status).toBe(200);
+    expect(general.body.data).toMatchObject({
+      title: '帮我整理一份竞品调研方案',
+      expected_deliverable: '一份调研/分析报告',
+      suggested_project_id: 'proj-main',
+      suggested_assignee_id: 'mika',
+      suggested_assignee_type: 'agent',
+      assignee_confidence: 'high',
+      requires_choice: false,
+    });
+    expect(general.body.data.bridge).toMatchObject({ mode: 'cli', available: true, error: null });
+    expect(general.body.data.project_options).toHaveLength(1);
+    expect(general.body.data.assignee_options).toHaveLength(4);
+
+    const frontend = await call('POST', '/api/ai-delegations/preview', {
+      title: '实现前端页面布局组件',
+    });
+    expect(frontend.status).toBe(200);
+    expect(frontend.body.data).toMatchObject({
+      suggested_assignee_id: 'agent-fe',
+      suggested_assignee_type: 'agent',
+      assignee_confidence: 'high',
+      expected_deliverable: '可运行的代码改动与验证说明',
+    });
+
+    const missing = await call('POST', '/api/ai-delegations/preview', { source_task_id: 'missing-task' });
+    expect(missing.status).toBe(404);
+
+    const cancelledId = await createTask('已取消任务', { status: 'cancelled' });
+    const cancelled = await call('POST', '/api/ai-delegations/preview', { source_task_id: cancelledId });
+    expect(cancelled.status).toBe(400);
+
+    ctx.bridge.offline = true;
+    const offline = await call('POST', '/api/ai-delegations/preview', { text: '整理一份调研报告' });
+    expect(offline.status).toBe(200);
+    expect(offline.body.data.bridge.available).toBe(false);
+    expect(offline.body.data.bridge.error).toBeTruthy();
+    expect(offline.body.data.project_options).toEqual([]);
+    expect(offline.body.data.assignee_options).toEqual([]);
+    expect(offline.body.data.suggested_project_id).toBeNull();
+    expect(offline.body.data.suggested_assignee_id).toBeNull();
+    expect(offline.body.data.requires_choice).toBe(true);
+    ctx.bridge.offline = false;
+  });
+
+  it('按 request_id 去重、独立创建不生成本地任务、源任务冲突拦截、委派任务不自动排期', async () => {
+    const independent = await createDelegation({
+      request_id: 'req-independent',
+      title: '整理竞品调研报告',
+      description: '输出竞品对比结论',
+      assignee_id: 'mika',
+      assignee_type: undefined,
+    });
+    expect(independent.status).toBe(201);
+    expect(independent.body.meta.created).toBe(true);
+    const delegationId = independent.body.data.id as string;
+    expect(independent.body.data).toMatchObject({
+      request_id: 'req-independent',
+      source_task_id: null,
+      status: 'awaiting_pickup',
+      project_id: 'proj-main',
+      assignee_id: 'mika',
+      assignee_type: 'agent',
+      accessible: true,
+    });
+    expect(independent.body.data.remote_issue_id).toBeTruthy();
+    expect(ctx.bridge.createCalls).toBe(1);
+    const createdInput = ctx.bridge.createInputs[0]!;
+    expect(createdInput.description).toContain(delegationMarker(delegationId));
+    expect(createdInput.description).toContain('请求 ID：req-independent');
+    expect(createdInput.description).toContain('期望交付物');
+    expect(createdInput.description).toContain('输出竞品对比结论');
+
+    const duplicate = await createDelegation({
+      request_id: 'req-independent',
+      title: '重复点击的标题',
+    });
+    expect(duplicate.status).toBe(200);
+    expect(duplicate.body.meta.created).toBe(false);
+    expect(duplicate.body.data.id).toBe(delegationId);
+    expect(ctx.bridge.createCalls).toBe(1);
+    expect(ctx.bridge.issues.size).toBe(1);
+
+    const tasksAfterIndependent = await call('GET', '/api/tasks?scope=all&limit=100');
+    expect(tasksAfterIndependent.body.meta.total).toBe(0);
+
+    const sourceId = await createTask('前端页面开发', { estimated_minutes: 30 });
+    const first = await createDelegation({ request_id: 'req-src-1', source_task_id: sourceId, title: '做页面' });
+    expect(first.status).toBe(201);
+    expect(ctx.bridge.createCalls).toBe(2);
+    const conflict = await createDelegation({ request_id: 'req-src-2', source_task_id: sourceId, title: '重复委派' });
+    expect(conflict.status).toBe(409);
+    expect(conflict.body.error.code).toBe('CONFLICT');
+
+    const date = addDays(todayLocal(), 1);
+    const suggestion = await call('POST', `/api/daily-plans/${date}/suggestions`, {
+      focus_task_ids: [sourceId],
+    });
+    expect(suggestion.status).toBe(201);
+    expect(suggestion.body.data.suggestion.items).toEqual([]);
+    expect(suggestion.body.data.suggestion.unscheduled).toEqual([
+      { task_id: sourceId, title: '前端页面开发', reason: '已交给 AI 执行，不自动排期' },
+    ]);
+  });
+
+  it('提交超时先按标记对账、对账失败后同步恢复；离线提交失败后重试只生成一个远端 issue', async () => {
+    ctx.bridge.onCreated = () => {
+      throw new BridgeRequestError('创建超时', null, true);
+    };
+    const timeoutWithReconcile = await createDelegation({ request_id: 'req-timeout-1', title: '超时即对账' });
+    expect(timeoutWithReconcile.status).toBe(201);
+    expect(timeoutWithReconcile.body.data.status).toBe('awaiting_pickup');
+    expect(timeoutWithReconcile.body.data.remote_issue_id).toBeTruthy();
+    expect(timeoutWithReconcile.body.data.attempts).toBe(1);
+    expect(ctx.bridge.createCalls).toBe(1);
+    expect(ctx.bridge.issues.size).toBe(1);
+    ctx.bridge.onCreated = undefined;
+
+    // 创建超时且对账也失败 → failed，稍后通过 sync 按标记找回，不重复创建
+    ctx.bridge.onCreated = () => {
+      throw new BridgeRequestError('创建超时', null, true);
+    };
+    ctx.bridge.markerSearchFailures = 1;
+    const timeoutFailed = await createDelegation({ request_id: 'req-timeout-2', title: '超时且对账失败' });
+    expect(timeoutFailed.status).toBe(201);
+    expect(timeoutFailed.body.data.status).toBe('failed');
+    expect(timeoutFailed.body.data.remote_issue_id).toBeNull();
+    expect(timeoutFailed.body.data.error).toBeTruthy();
+    expect(timeoutFailed.body.data.attempts).toBe(1);
+    expect(ctx.bridge.createCalls).toBe(2);
+    expect(ctx.bridge.issues.size).toBe(2);
+    ctx.bridge.onCreated = undefined;
+
+    const sync = await call('POST', '/api/ai-delegations/sync', {});
+    expect(sync.status).toBe(200);
+    expect(sync.body.data.changed).toBeGreaterThanOrEqual(1);
+    const recovered = await call('GET', `/api/ai-delegations/${timeoutFailed.body.data.id}`);
+    expect(recovered.status).toBe(200);
+    expect(recovered.body.data.status).toBe('awaiting_pickup');
+    expect(recovered.body.data.remote_issue_id).toBeTruthy();
+    expect(recovered.body.data.error).toBeNull();
+    expect(ctx.bridge.createCalls).toBe(2);
+    expect(ctx.bridge.issues.size).toBe(2);
+    const markerIssues = [...ctx.bridge.issues.values()].filter((issue) =>
+      issue.description.includes(delegationMarker(timeoutFailed.body.data.id)),
+    );
+    expect(markerIssues).toHaveLength(1);
+
+    const secondSync = await call('POST', '/api/ai-delegations/sync', {});
+    expect(secondSync.body.data.changed).toBe(0);
+
+    // 离线提交失败 → failed；恢复后 retry 只创建一次
+    ctx.bridge.offline = true;
+    const offlineFailed = await createDelegation({ request_id: 'req-offline-1', title: '离线提交失败' });
+    expect(offlineFailed.status).toBe(201);
+    expect(offlineFailed.body.data.status).toBe('failed');
+    expect(offlineFailed.body.data.remote_issue_id).toBeNull();
+    expect(offlineFailed.body.data.error).toContain('桥接不可用');
+    expect(ctx.bridge.createCalls).toBe(2);
+    ctx.bridge.offline = false;
+
+    const retried = await call('POST', `/api/ai-delegations/${offlineFailed.body.data.id}/retry`);
+    expect(retried.status).toBe(200);
+    expect(retried.body.data.status).toBe('awaiting_pickup');
+    expect(retried.body.data.remote_issue_id).toBeTruthy();
+    expect(retried.body.data.attempts).toBe(2);
+    expect(ctx.bridge.createCalls).toBe(3);
+    expect(ctx.bridge.issues.size).toBe(3);
+  });
+
+  it('远端状态映射、结果与附件回传、乱序保护、离线保留可信状态、权限失效隐藏', async () => {
+    const created = await createDelegation({ request_id: 'req-sync-1', title: '同步测试委派' });
+    expect(created.status).toBe(201);
+    const id = created.body.data.id as string;
+    const remoteId = created.body.data.remote_issue_id as string;
+    expect(created.body.data.status).toBe('awaiting_pickup');
+
+    ctx.bridge.updateRemote(remoteId, { status: 'in_progress', statusCategory: 'in_progress' });
+    ctx.bridge.addRemoteComment(remoteId, '开始处理');
+    const running = await call('POST', '/api/ai-delegations/sync', { ids: [id] });
+    expect(running.body.data).toMatchObject({ synced: 1, offline: false });
+    expect(running.body.data.changed).toBeGreaterThanOrEqual(1);
+    let detail = await call('GET', `/api/ai-delegations/${id}`);
+    expect(detail.body.data).toMatchObject({
+      status: 'running',
+      remote_status: 'in_progress',
+      latest_progress: '开始处理',
+      blocking_reason: null,
+      last_sync_error: null,
+    });
+    expect(detail.body.data.last_synced_at).toBeTruthy();
+
+    const unchanged = await call('POST', '/api/ai-delegations/sync', { ids: [id] });
+    expect(unchanged.body.data.changed).toBe(0);
+
+    ctx.bridge.updateRemote(remoteId, { status: 'blocked', statusCategory: 'blocked' });
+    ctx.bridge.addRemoteComment(remoteId, '需要确认导出字段');
+    await call('POST', '/api/ai-delegations/sync', { ids: [id] });
+    detail = await call('GET', `/api/ai-delegations/${id}`);
+    expect(detail.body.data).toMatchObject({
+      status: 'needs_user',
+      blocking_reason: '需要确认导出字段',
+      latest_progress: '需要确认导出字段',
+      result_summary: null,
+    });
+
+    ctx.bridge.updateRemote(remoteId, { status: 'in_review', statusCategory: 'in_review' });
+    ctx.bridge.addRemoteComment(remoteId, '已完成，请验收', {
+      attachments: [{ id: 'att-1', filename: 'report.pdf', url: 'https://files.test/report.pdf' }],
+    });
+    await call('POST', '/api/ai-delegations/sync', { ids: [id] });
+    detail = await call('GET', `/api/ai-delegations/${id}`);
+    expect(detail.body.data).toMatchObject({
+      status: 'pending_acceptance',
+      result_summary: '已完成，请验收',
+      blocking_reason: null,
+      has_result: true,
+    });
+    const refs = detail.body.data.result_refs as Array<{ type: string; url: string; title?: string }>;
+    expect(refs.some((ref) => ref.type === 'issue' && ref.title?.includes('ARI-'))).toBe(true);
+    expect(refs).toContainEqual(
+      expect.objectContaining({ type: 'attachment', url: 'https://files.test/report.pdf', title: 'report.pdf' }),
+    );
+    const trustedSyncedAt = detail.body.data.last_synced_at as string;
+
+    // 乱序旧状态不覆盖新状态
+    ctx.bridge.updateRemote(remoteId, {
+      status: 'in_progress',
+      statusCategory: 'in_progress',
+      updatedAt: '2020-01-01T00:00:00.000Z',
+    });
+    const stale = await call('POST', '/api/ai-delegations/sync', { ids: [id] });
+    expect(stale.body.data.skipped).toBe(1);
+    expect(stale.body.data.changed).toBe(0);
+    detail = await call('GET', `/api/ai-delegations/${id}`);
+    expect(detail.body.data).toMatchObject({
+      status: 'pending_acceptance',
+      result_summary: '已完成，请验收',
+    });
+
+    // 离线同步保留上次可信状态与时间，只记录延迟/同步错误
+    ctx.bridge.offline = true;
+    const offlineSync = await call('POST', '/api/ai-delegations/sync', { ids: [id] });
+    expect(offlineSync.status).toBe(200);
+    expect(offlineSync.body.data.offline).toBe(true);
+    expect(offlineSync.body.data.errors.length).toBeGreaterThanOrEqual(1);
+    detail = await call('GET', `/api/ai-delegations/${id}`);
+    expect(detail.body.data).toMatchObject({
+      status: 'pending_acceptance',
+      result_summary: '已完成，请验收',
+      last_synced_at: trustedSyncedAt,
+    });
+    expect(detail.body.data.last_sync_error).toBeTruthy();
+    ctx.bridge.offline = false;
+
+    // 第二笔：done → pending_acceptance，未知状态保留本地状态，权限失效后隐藏
+    const second = await createDelegation({ request_id: 'req-sync-2', title: '权限测试委派' });
+    const secondId = second.body.data.id as string;
+    const secondRemoteId = second.body.data.remote_issue_id as string;
+    ctx.bridge.updateRemote(secondRemoteId, { status: 'done', statusCategory: 'done' });
+    ctx.bridge.addRemoteComment(secondRemoteId, '已交付');
+    await call('POST', '/api/ai-delegations/sync', { ids: [secondId] });
+    let secondDetail = await call('GET', `/api/ai-delegations/${secondId}`);
+    expect(secondDetail.body.data.status).toBe('pending_acceptance');
+
+    ctx.bridge.updateRemote(secondRemoteId, { status: 'mystery', statusCategory: 'mystery' });
+    await call('POST', '/api/ai-delegations/sync', { ids: [secondId] });
+    secondDetail = await call('GET', `/api/ai-delegations/${secondId}`);
+    expect(secondDetail.body.data.status).toBe('pending_acceptance');
+
+    ctx.bridge.deniedIssueIds.add(secondRemoteId);
+    const deniedSync = await call('POST', '/api/ai-delegations/sync', { ids: [secondId] });
+    expect(deniedSync.body.data.changed).toBeGreaterThanOrEqual(1);
+    const deniedDetail = await call('GET', `/api/ai-delegations/${secondId}`);
+    expect(deniedDetail.status).toBe(404);
+    const list = await call('GET', '/api/ai-delegations');
+    const listIds = (list.body.data as Array<{ id: string }>).map((item) => item.id);
+    expect(listIds).toContain(id);
+    expect(listIds).not.toContain(secondId);
+    expect(list.body.meta.counts.pending_acceptance).toBe(1);
+  });
+
+  it('反馈幂等且自身反馈不计入最新进度，归档仅本地、可联动完成源任务，失败可收回', async () => {
+    const sourceId = await createTask('来源任务', {});
+    const created = await createDelegation({
+      request_id: 'req-archive-1',
+      source_task_id: sourceId,
+      title: '归档测试委派',
+    });
+    expect(created.status).toBe(201);
+    const id = created.body.data.id as string;
+    const remoteId = created.body.data.remote_issue_id as string;
+
+    const feedback = await call('POST', `/api/ai-delegations/${id}/feedback`, {
+      content: '请补充测试说明',
+      request_id: 'fb-1',
+    });
+    expect(feedback.status).toBe(201);
+    expect(feedback.body.meta.created).toBe(true);
+    expect(feedback.body.data).toMatchObject({ content: '请补充测试说明', delegation_id: id });
+    expect(feedback.body.data.remote_comment_id).toBeTruthy();
+    expect(ctx.bridge.addCommentCalls).toHaveLength(1);
+    const firstKey = ctx.bridge.addCommentCalls[0]!.idempotencyKey;
+    expect(firstKey).toMatch(/^delegation-feedback-[0-9a-f]{40}$/);
+
+    const duplicateFeedback = await call('POST', `/api/ai-delegations/${id}/feedback`, {
+      content: '请补充测试说明',
+      request_id: 'fb-1',
+    });
+    expect(duplicateFeedback.status).toBe(200);
+    expect(duplicateFeedback.body.meta.created).toBe(false);
+    expect(duplicateFeedback.body.data.id).toBe(feedback.body.data.id);
+    expect(ctx.bridge.addCommentCalls).toHaveLength(1);
+
+    const detail = await call('GET', `/api/ai-delegations/${id}`);
+    expect(detail.body.data.feedbacks).toHaveLength(1);
+
+    ctx.bridge.addRemoteComment(remoteId, '已补充测试');
+    await call('POST', '/api/ai-delegations/sync', { ids: [id] });
+    const afterSync = await call('GET', `/api/ai-delegations/${id}`);
+    expect(afterSync.body.data.latest_progress).toBe('已补充测试');
+
+    const archive = await call('POST', `/api/ai-delegations/${id}/archive`, {});
+    expect(archive.status).toBe(200);
+    expect(archive.body.data).toMatchObject({ status: 'archived' });
+    expect(archive.body.data.archived_at).toBeTruthy();
+    expect(ctx.bridge.issues.has(remoteId)).toBe(true);
+    expect(ctx.bridge.createCalls).toBe(1);
+    const sourceAfterArchive = (await call('GET', '/api/tasks?scope=all&limit=100')).body.data as Array<
+      Record<string, unknown>
+    >;
+    expect(sourceAfterArchive.find((task) => task.id === sourceId)).toMatchObject({
+      id: sourceId,
+      status: 'todo',
+    });
+
+    const defaultList = await call('GET', '/api/ai-delegations');
+    expect((defaultList.body.data as Array<{ id: string }>).map((item) => item.id)).not.toContain(id);
+    const archivedList = await call('GET', '/api/ai-delegations?status=archived');
+    expect((archivedList.body.data as Array<{ id: string }>).map((item) => item.id)).toContain(id);
+    const includeArchived = await call('GET', '/api/ai-delegations?include_archived=true');
+    expect((includeArchived.body.data as Array<{ id: string }>).map((item) => item.id)).toContain(id);
+    const summary = await call('GET', '/api/dashboard/today');
+    expect(summary.body.data.ai_delegations_summary.total).toBe(0);
+
+    // 归档时选择联动完成源任务
+    const source2 = await createTask('联动完成任务', {});
+    const second = await createDelegation({
+      request_id: 'req-archive-2',
+      source_task_id: source2,
+      title: '带完成源任务的委派',
+    });
+    expect(second.status).toBe(201);
+    const completeArchive = await call('POST', `/api/ai-delegations/${second.body.data.id}/archive`, {
+      complete_source_task: true,
+    });
+    expect(completeArchive.status).toBe(200);
+    const tasksAfterComplete = (await call('GET', '/api/tasks?scope=all&limit=100')).body.data as Array<
+      Record<string, unknown>
+    >;
+    expect(tasksAfterComplete.find((task) => task.id === source2)).toMatchObject({
+      status: 'done',
+    });
+    expect(tasksAfterComplete.find((task) => task.id === source2)?.completed_at).toBeTruthy();
+
+    // 失败可收回给本地，收回后同一源任务可以重新委派
+    const source3 = await createTask('失败后可收回', {});
+    ctx.bridge.offline = true;
+    const failed = await createDelegation({
+      request_id: 'req-return-1',
+      source_task_id: source3,
+      title: '离线失败的委派',
+    });
+    ctx.bridge.offline = false;
+    expect(failed.body.data.status).toBe('failed');
+    const returned = await call('POST', `/api/ai-delegations/${failed.body.data.id}/return`);
+    expect(returned.status).toBe(200);
+    expect(returned.body.data.returned_to_self_at).toBeTruthy();
+    const retryReturned = await call('POST', `/api/ai-delegations/${failed.body.data.id}/retry`);
+    expect(retryReturned.status).toBe(409);
+    const replacement = await createDelegation({
+      request_id: 'req-return-2',
+      source_task_id: source3,
+      title: '重新委派',
+    });
+    expect(replacement.status).toBe(201);
+    const activeReturn = await call('POST', `/api/ai-delegations/${replacement.body.data.id}/return`);
+    expect(activeReturn.status).toBe(409);
+  });
+
+  it('首页按需要我处理→待验收→执行中排序并汇总计数', async () => {
+    const needs = await createDelegation({ request_id: 'req-dash-1', title: '需要我处理' });
+    const pending = await createDelegation({ request_id: 'req-dash-2', title: '待验收' });
+    const running = await createDelegation({ request_id: 'req-dash-3', title: '执行中' });
+    const needsId = needs.body.data.id as string;
+    const pendingId = pending.body.data.id as string;
+    const runningId = running.body.data.id as string;
+    ctx.bridge.updateRemote(needs.body.data.remote_issue_id as string, { status: 'blocked' });
+    ctx.bridge.addRemoteComment(needs.body.data.remote_issue_id as string, '等待确认范围');
+    ctx.bridge.updateRemote(pending.body.data.remote_issue_id as string, { status: 'done' });
+    ctx.bridge.addRemoteComment(pending.body.data.remote_issue_id as string, '已交付结果');
+    ctx.bridge.updateRemote(running.body.data.remote_issue_id as string, { status: 'in_progress' });
+    const synced = await call('POST', '/api/ai-delegations/sync', {});
+    expect(synced.status).toBe(200);
+
+    const dashboard = await call('GET', '/api/dashboard/today');
+    expect(dashboard.status).toBe(200);
+    expect(dashboard.body.data.ai_delegations.map((item: { id: string }) => item.id)).toEqual([
+      needsId,
+      pendingId,
+      runningId,
+    ]);
+    expect(dashboard.body.data.ai_delegations_summary).toMatchObject({
+      needs_user: 1,
+      pending_acceptance: 1,
+      running: 1,
+      awaiting_pickup: 0,
+      failed: 0,
+      cancelled: 0,
+      total: 3,
+    });
+    expect(typeof dashboard.body.data.daily_plan.remaining_minutes).toBe('number');
+  });
+});
+
+describe('导出与导入保留 v1.1 字段', () => {
+  it('往返保留预估时长、取消标记、日程任务关联与专注区间，旧备份缺字段可导入', async () => {
+    const taskId = await createTask('带预估的任务', { estimated_minutes: 45 });
+    const cancelledId = await createTask('已取消任务', { status: 'cancelled' });
+    const event = await call('POST', '/api/events', {
+      title: '关联日程',
+      date: '2026-12-24',
+      start_time: '09:00',
+      end_time: '10:00',
+      task_id: taskId,
+    });
+    expect(event.status).toBe(201);
+    const focus = await call('POST', '/api/focus-sessions', {
+      task_id: taskId,
+      mode: 'focus',
+      planned_minutes: 25,
+      actual_minutes: 25,
+      status: 'completed',
+      started_at: localIso('2026-12-24', '09:00'),
+      ended_at: localIso('2026-12-24', '09:25'),
+      intervals: [{ start_at: localIso('2026-12-24', '09:00'), end_at: localIso('2026-12-24', '09:25') }],
+    });
+    expect(focus.status).toBe(201);
+
+    const exported = await call('GET', '/api/export');
+    expect(exported.status).toBe(200);
+    const exportedTasks = exported.body.data.tasks as Array<Record<string, unknown>>;
+    expect(exportedTasks.find((task) => task.id === taskId)?.estimated_minutes).toBe(45);
+    expect(exportedTasks.find((task) => task.id === cancelledId)?.cancelled_at).toBeTruthy();
+    expect((exported.body.data.events as Array<Record<string, unknown>>)[0]?.task_id).toBe(taskId);
+    expect((exported.body.data.focus_sessions as Array<Record<string, unknown>>)[0]?.intervals).toHaveLength(1);
+
+    const imported = await call('POST', '/api/import?mode=replace', exported.body);
+    expect(imported.status).toBe(200);
+    const tasks = (await call('GET', '/api/tasks?scope=all&limit=100')).body.data as Array<Record<string, unknown>>;
+    expect(tasks.find((task) => task.id === taskId)?.estimated_minutes).toBe(45);
+    expect(tasks.find((task) => task.id === cancelledId)).toMatchObject({ status: 'cancelled' });
+    expect(tasks.find((task) => task.id === cancelledId)?.cancelled_at).toBeTruthy();
+    const events = (await call('GET', '/api/events?from=2026-12-24&to=2026-12-24')).body.data as Array<
+      Record<string, unknown>
+    >;
+    expect(events[0]?.task_id).toBe(taskId);
+    const sessions = (
+      await call('GET', '/api/focus-sessions?from=2026-12-24&to=2026-12-24')
+    ).body.data as Array<Record<string, unknown>>;
+    expect(sessions[0]?.intervals).toHaveLength(1);
+
+    // 旧版备份缺少 v1.1 字段时按默认值导入
+    const legacy = structuredClone(exported.body);
+    for (const task of legacy.data.tasks as Array<Record<string, unknown>>) {
+      delete task.estimated_minutes;
+      delete task.cancelled_at;
+    }
+    for (const item of legacy.data.events as Array<Record<string, unknown>>) {
+      delete item.task_id;
+    }
+    for (const item of legacy.data.focus_sessions as Array<Record<string, unknown>>) {
+      delete item.intervals;
+    }
+    const legacyImported = await call('POST', '/api/import?mode=replace', legacy);
+    expect(legacyImported.status).toBe(200);
+    const legacyTasks = (await call('GET', '/api/tasks?scope=all&limit=100')).body.data as Array<
+      Record<string, unknown>
+    >;
+    expect(legacyTasks.find((task) => task.id === taskId)?.estimated_minutes).toBeNull();
+    expect(legacyTasks.find((task) => task.id === cancelledId)).toMatchObject({ status: 'cancelled' });
+    const legacyEvents = (await call('GET', '/api/events?from=2026-12-24&to=2026-12-24')).body.data as Array<
+      Record<string, unknown>
+    >;
+    expect(legacyEvents[0]?.task_id).toBeNull();
+    const legacySessions = (
+      await call('GET', '/api/focus-sessions?from=2026-12-24&to=2026-12-24')
+    ).body.data as Array<Record<string, unknown>>;
+    expect(legacySessions[0]?.intervals).toBeNull();
+  });
+});

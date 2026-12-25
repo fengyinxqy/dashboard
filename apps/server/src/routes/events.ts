@@ -48,13 +48,22 @@ export function registerEventRoutes(app: FastifyInstance, ctx: AppContext): void
     const id = randomUUID();
     const now = nowIso();
     const syncToTask = body.sync_to_task ?? false;
+    const linkedTaskId = body.task_id ?? null;
+    if (syncToTask && linkedTaskId) {
+      throw AppError.badRequest('sync_to_task 与 task_id 不能同时使用');
+    }
+    if (linkedTaskId) {
+      const task = await db.prepare<TaskRow>('SELECT * FROM tasks WHERE id = ?').get(linkedTaskId);
+      if (!task) throw AppError.badRequest('关联任务不存在');
+      if (task.cancelled_at) throw AppError.badRequest('无法关联已取消的任务');
+    }
     const taskId = syncToTask ? randomUUID() : null;
 
     const insertAll = async (executor: Db) => {
       await executor
         .prepare(
-          `INSERT INTO events (id, title, date, start_time, end_time, all_day, color, note, created_at, updated_at)
-           VALUES (@id, @title, @date, @start_time, @end_time, @all_day, @color, @note, @created_at, @updated_at)`,
+          `INSERT INTO events (id, title, date, start_time, end_time, all_day, color, note, task_id, created_at, updated_at)
+           VALUES (@id, @title, @date, @start_time, @end_time, @all_day, @color, @note, @task_id, @created_at, @updated_at)`,
         )
         .run({
           id,
@@ -65,14 +74,15 @@ export function registerEventRoutes(app: FastifyInstance, ctx: AppContext): void
           all_day: allDay ? 1 : 0,
           color: body.color ?? '',
           note: body.note ?? '',
+          task_id: linkedTaskId,
           created_at: now,
           updated_at: now,
         });
       if (taskId) {
         await executor
           .prepare(
-            `INSERT INTO tasks (id, title, description, status, priority, is_today_focus, due_date, sort_order, completed_at, source_note_id, source_event_id, created_at, updated_at)
-             VALUES (@id, @title, @description, 'todo', 'medium', 0, @due_date, 0, NULL, NULL, @source_event_id, @created_at, @updated_at)`,
+            `INSERT INTO tasks (id, title, description, status, priority, is_today_focus, due_date, sort_order, estimated_minutes, completed_at, cancelled_at, source_note_id, source_event_id, created_at, updated_at)
+             VALUES (@id, @title, @description, 'todo', 'medium', 0, @due_date, 0, NULL, NULL, NULL, NULL, @source_event_id, @created_at, @updated_at)`,
           )
           .run({
             id: taskId,
@@ -83,14 +93,11 @@ export function registerEventRoutes(app: FastifyInstance, ctx: AppContext): void
             created_at: now,
             updated_at: now,
           });
+        await executor.prepare('UPDATE events SET task_id = ? WHERE id = ?').run(taskId, id);
       }
     };
 
-    if (taskId) {
-      await withTransaction(db, (tx) => insertAll(tx));
-    } else {
-      await insertAll(db);
-    }
+    await withTransaction(db, (tx) => insertAll(tx));
 
     const row = await db.prepare<EventRow>('SELECT * FROM events WHERE id = ?').get(id);
     if (!taskId) {

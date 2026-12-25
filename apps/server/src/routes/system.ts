@@ -92,12 +92,14 @@ export function registerSystemRoutes(app: FastifyInstance, ctx: AppContext): voi
         const deleteNoteTags = tx.prepare('DELETE FROM note_tags WHERE note_id = ?');
         const insertNoteTag = tx.prepare('INSERT OR IGNORE INTO note_tags (note_id, tag) VALUES (?, ?)');
         const upsertTask = tx.prepare(
-          `INSERT INTO tasks (id, title, description, status, priority, is_today_focus, due_date, sort_order, completed_at, source_note_id, source_event_id, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO tasks (id, title, description, status, priority, is_today_focus, due_date, sort_order, estimated_minutes, completed_at, cancelled_at, source_note_id, source_event_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET title = excluded.title, description = excluded.description, status = excluded.status,
              priority = excluded.priority, is_today_focus = excluded.is_today_focus, due_date = excluded.due_date,
-             sort_order = excluded.sort_order, completed_at = excluded.completed_at, source_note_id = excluded.source_note_id,
-             source_event_id = excluded.source_event_id, created_at = excluded.created_at, updated_at = excluded.updated_at`,
+             sort_order = excluded.sort_order, estimated_minutes = excluded.estimated_minutes,
+             completed_at = excluded.completed_at, cancelled_at = excluded.cancelled_at,
+             source_note_id = excluded.source_note_id, source_event_id = excluded.source_event_id,
+             created_at = excluded.created_at, updated_at = excluded.updated_at`,
         );
         const upsertHabit = tx.prepare(
           `INSERT INTO habits (id, name, icon, color, target_days_per_week, archived, sort_order, created_at, updated_at)
@@ -111,11 +113,12 @@ export function registerSystemRoutes(app: FastifyInstance, ctx: AppContext): voi
            ON CONFLICT(habit_id, date) DO UPDATE SET created_at = excluded.created_at`,
         );
         const upsertFocus = tx.prepare(
-          `INSERT INTO focus_sessions (id, task_id, mode, planned_minutes, actual_minutes, status, started_at, ended_at, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO focus_sessions (id, task_id, mode, planned_minutes, actual_minutes, status, started_at, ended_at, intervals, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET task_id = excluded.task_id, mode = excluded.mode,
              planned_minutes = excluded.planned_minutes, actual_minutes = excluded.actual_minutes, status = excluded.status,
-             started_at = excluded.started_at, ended_at = excluded.ended_at, created_at = excluded.created_at`,
+             started_at = excluded.started_at, ended_at = excluded.ended_at, intervals = excluded.intervals,
+             created_at = excluded.created_at`,
         );
         const upsertEvent = tx.prepare(
           `INSERT INTO events (id, title, date, start_time, end_time, all_day, color, note, created_at, updated_at)
@@ -124,6 +127,7 @@ export function registerSystemRoutes(app: FastifyInstance, ctx: AppContext): voi
              end_time = excluded.end_time, all_day = excluded.all_day, color = excluded.color, note = excluded.note,
              created_at = excluded.created_at, updated_at = excluded.updated_at`,
         );
+        const updateEventTaskId = tx.prepare('UPDATE events SET task_id = ? WHERE id = ?');
         const upsertCountdown = tx.prepare(
           `INSERT INTO countdowns (id, title, target_date, pinned, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?)
@@ -146,6 +150,13 @@ export function registerSystemRoutes(app: FastifyInstance, ctx: AppContext): voi
 
         if (query.mode === 'replace') {
           for (const table of [
+            'ai_delegation_feedback',
+            'ai_delegations',
+            'schedule_suggestions',
+            'daily_reviews',
+            'daily_task_snapshots',
+            'daily_plan_carryovers',
+            'daily_plans',
             'links',
             'link_groups',
             'focus_sessions',
@@ -174,7 +185,8 @@ export function registerSystemRoutes(app: FastifyInstance, ctx: AppContext): voi
           await deleteNoteTags.run(note.id);
           for (const tag of new Set(note.tags)) await insertNoteTag.run(note.id, tag);
         }
-        // 外键约束要求先写入被引用方：notes/events 先于 tasks，tasks 先于 focus_sessions
+        // 外键约束要求先写入被引用方：notes/events 先于 tasks，tasks 先于 focus_sessions；
+        // events.task_id 与 tasks.source_event_id 互相引用，先写入 events（task_id 留空）再回填
         for (const event of data.events) {
           await upsertEvent.run(
             event.id,
@@ -190,21 +202,28 @@ export function registerSystemRoutes(app: FastifyInstance, ctx: AppContext): voi
           );
         }
         for (const task of data.tasks) {
+          const dbStatus = task.status === 'done' && !task.cancelled_at ? 'done' : 'todo';
+          const cancelledAt = task.cancelled_at ?? (task.status === 'cancelled' ? task.updated_at : null);
           await upsertTask.run(
             task.id,
             task.title,
             task.description,
-            task.status,
+            dbStatus,
             task.priority,
             flag(task.is_today_focus),
             task.due_date,
             task.sort_order,
+            task.estimated_minutes ?? null,
             task.completed_at,
+            cancelledAt,
             task.source_note_id,
             task.source_event_id,
             task.created_at,
             task.updated_at,
           );
+        }
+        for (const event of data.events) {
+          await updateEventTaskId.run(event.task_id ?? null, event.id);
         }
         for (const session of data.focus_sessions) {
           await upsertFocus.run(
@@ -216,6 +235,7 @@ export function registerSystemRoutes(app: FastifyInstance, ctx: AppContext): voi
             session.status,
             session.started_at,
             session.ended_at,
+            session.intervals ? JSON.stringify(session.intervals) : null,
             session.created_at,
           );
         }

@@ -17,6 +17,10 @@ import CountdownModal from '@/components/CountdownModal.vue';
 import EventModal from '@/components/EventModal.vue';
 import TimelineDragOverlay from '@/components/TimelineDragOverlay.vue';
 import { useTimelineDragSelect } from '@/composables/useTimelineDragSelect';
+import {
+  type TimelineEventDragResult,
+  useTimelineEventDrag,
+} from '@/composables/useTimelineEventDrag';
 import { useDashboardStore } from '@/stores/dashboard';
 import {
   addDays,
@@ -27,8 +31,11 @@ import {
   getWeekDates,
   isPastDate,
   pad2,
-  timeToMinutes,
 } from '@/utils/date';
+import {
+  computeTimelineOverlapLayout,
+  type PositionedTimelineEvent,
+} from '@/utils/timelineLayout';
 
 const route = useRoute();
 const message = useMessage();
@@ -37,6 +44,7 @@ const dashboardStore = useDashboardStore();
 const START_HOUR = 7;
 const END_HOUR = 22;
 const HOUR_HEIGHT = 48;
+const MIN_EVENT_HEIGHT = 22;
 
 const MOBILE_BREAKPOINT_QUERY = '(max-width: 767px)';
 const isMobileViewport = ref(
@@ -56,6 +64,8 @@ const anchorDate = ref<string>(
 
 const events = ref<Event[]>([]);
 const eventsLoading = ref(false);
+const savingEventIds = ref<Set<string>>(new Set());
+const dropAnnouncement = ref('');
 const countdowns = ref<CountdownWithDays[]>([]);
 const countdownsLoading = ref(false);
 
@@ -73,10 +83,10 @@ let clockTimer: number | null = null;
 
 const {
   selection: dragSelection,
-  isDragging,
+  isDragging: isSelectDragging,
   handleColumnPointerDown,
-  shouldIgnoreClick,
-  cancelDrag,
+  shouldIgnoreClick: shouldIgnoreSelectClick,
+  cancelDrag: cancelSelectDrag,
 } = useTimelineDragSelect({
   startHour: START_HOUR,
   endHour: END_HOUR,
@@ -89,11 +99,32 @@ const {
   },
 });
 
-const dragAnnouncement = computed(() =>
-  dragSelection.value
-    ? `已选择 ${dragSelection.value.startTime} 至 ${dragSelection.value.endTime}，时长 ${dragSelection.value.durationLabel}`
-    : '',
-);
+const {
+  activeDrag: activeEventDrag,
+  isDragging: isEventDragging,
+  handleEventPointerDown,
+  shouldIgnoreClick: shouldIgnoreEventClick,
+  cancelDrag: cancelEventDrag,
+} = useTimelineEventDrag({
+  startHour: START_HOUR,
+  endHour: END_HOUR,
+  hourHeight: HOUR_HEIGHT,
+  minHeightPx: MIN_EVENT_HEIGHT,
+  stepMinutes: 15,
+  scrollContainer: gridScrollRef,
+  isEventDisabled: (ev) => savingEventIds.value.has(ev.id),
+  onDrop: handleEventDrop,
+});
+
+const dragAnnouncement = computed(() => {
+  if (activeEventDrag.value) {
+    return `正在调整「${activeEventDrag.value.event.title}」至 ${activeEventDrag.value.startTime} 至 ${activeEventDrag.value.endTime}，时长 ${activeEventDrag.value.durationLabel}`;
+  }
+  if (dragSelection.value) {
+    return `已选择 ${dragSelection.value.startTime} 至 ${dragSelection.value.endTime}，时长 ${dragSelection.value.durationLabel}`;
+  }
+  return dropAnnouncement.value;
+});
 
 const todayStr = computed(() => formatLocalDate());
 const hours = computed(() =>
@@ -164,24 +195,120 @@ function allDayEventsFor(date: string): Event[] {
   return events.value.filter((e) => e.date === date && e.all_day);
 }
 
-function timedEventsFor(date: string): Event[] {
-  return events.value.filter((e) => e.date === date && !e.all_day && e.start_time && e.end_time);
+const positionedEventsByDate = computed(() => {
+  const map = new Map<string, PositionedTimelineEvent[]>();
+  for (const date of visibleDates.value) {
+    const dayTimed = events.value.filter(
+      (e) => e.date === date && !e.all_day && e.start_time && e.end_time,
+    );
+    map.set(
+      date,
+      computeTimelineOverlapLayout(dayTimed, {
+        startHour: START_HOUR,
+        endHour: END_HOUR,
+        hourHeight: HOUR_HEIGHT,
+        minHeightPx: MIN_EVENT_HEIGHT,
+        insetLeftPx: 3,
+        insetRightPx: 3,
+        columnGapPx: 3,
+      }),
+    );
+  }
+  return map;
+});
+
+function positionedEventsFor(date: string): PositionedTimelineEvent[] {
+  return positionedEventsByDate.value.get(date) ?? [];
 }
 
-function eventBlockStyle(ev: Event): Record<string, string> {
-  const startMin = timeToMinutes(ev.start_time ?? '09:00');
-  const endMin = timeToMinutes(ev.end_time ?? '10:00');
-  const minBase = START_HOUR * 60;
-  const maxBase = (END_HOUR + 1) * 60;
-  const clampedStart = Math.max(minBase, Math.min(maxBase - 15, startMin));
-  const clampedEnd = Math.max(clampedStart + 30, Math.min(maxBase, endMin));
-  const top = ((clampedStart - minBase) / 60) * HOUR_HEIGHT;
-  const height = Math.max(26, ((clampedEnd - clampedStart) / 60) * HOUR_HEIGHT - 2);
+function isEventBeingDragged(eventId: string): boolean {
+  return activeEventDrag.value?.event.id === eventId;
+}
+
+function displayEventTime(item: PositionedTimelineEvent): string {
+  if (isEventBeingDragged(item.event.id) && activeEventDrag.value) {
+    return `${activeEventDrag.value.startTime}–${activeEventDrag.value.endTime}`;
+  }
+  return `${item.event.start_time}–${item.event.end_time}`;
+}
+
+function effectiveEventHeight(item: PositionedTimelineEvent): number {
+  if (isEventBeingDragged(item.event.id) && activeEventDrag.value) {
+    return activeEventDrag.value.heightPx;
+  }
+  return item.heightPx;
+}
+
+function eventBlockStyle(item: PositionedTimelineEvent): Record<string, string> {
+  const draggingThis = isEventBeingDragged(item.event.id) ? activeEventDrag.value : null;
+  const top = draggingThis ? draggingThis.topPx : item.topPx;
+  const height = draggingThis ? draggingThis.heightPx : item.heightPx;
   return {
     top: `${top}px`,
     height: `${height}px`,
-    '--ev-color': ev.color || '#2563EB',
+    left: item.leftCss,
+    width: item.widthCss,
+    '--ev-color': item.event.color || '#2563EB',
   };
+}
+
+function dragGhostStyleFor(date: string): Record<string, string> | null {
+  const drag = activeEventDrag.value;
+  if (!drag || drag.event.date !== date) return null;
+  const item = positionedEventsFor(date).find((p) => p.event.id === drag.event.id);
+  return {
+    top: `${drag.originalTopPx}px`,
+    height: `${drag.originalHeightPx}px`,
+    left: item?.leftCss ?? '3px',
+    width: item?.widthCss ?? 'calc(100% - 6px)',
+    '--ev-color': drag.event.color || '#2563EB',
+  };
+}
+
+function replaceEventInList(updated: Event): void {
+  const idx = events.value.findIndex((item) => item.id === updated.id);
+  if (idx !== -1) {
+    events.value.splice(idx, 1, updated);
+  }
+}
+
+async function handleEventDrop(result: TimelineEventDragResult): Promise<void> {
+  if (!result.changed) return;
+
+  const targetId = result.event.id;
+  const prevSnapshot = events.value.find((item) => item.id === targetId);
+  if (!prevSnapshot) return;
+
+  const optimistic: Event = {
+    ...prevSnapshot,
+    start_time: result.startTime,
+    end_time: result.endTime,
+  };
+  replaceEventInList(optimistic);
+
+  const nextSaving = new Set(savingEventIds.value);
+  nextSaving.add(targetId);
+  savingEventIds.value = nextSaving;
+
+  try {
+    const saved = await api.updateEvent(targetId, {
+      start_time: result.startTime,
+      end_time: result.endTime,
+    });
+    replaceEventInList(saved);
+    dropAnnouncement.value = `已将「${saved.title}」调整至 ${saved.start_time} 至 ${saved.end_time}`;
+    message.success(`已调整至 ${saved.start_time}–${saved.end_time}`);
+    if (saved.date === todayStr.value) {
+      void dashboardStore.fetchToday({ silent: true });
+    }
+  } catch (err) {
+    replaceEventInList(prevSnapshot);
+    message.error(err instanceof Error ? err.message : '调整日程时间失败');
+  } finally {
+    const cleaned = new Set(savingEventIds.value);
+    cleaned.delete(targetId);
+    savingEventIds.value = cleaned;
+  }
 }
 
 function countdownText(days: number): string {
@@ -245,9 +372,14 @@ function handleCreateButtonClick(): void {
 }
 
 function handleSlotClick(date: string, hour: number): void {
-  if (shouldIgnoreClick()) return;
+  if (shouldIgnoreSelectClick() || shouldIgnoreEventClick()) return;
   if (isPastDate(date)) return;
   openCreateEvent(date, hour);
+}
+
+function handleEventClick(ev: Event): void {
+  if (shouldIgnoreEventClick()) return;
+  openEditEvent(ev);
 }
 
 function openEditEvent(ev: Event): void {
@@ -292,7 +424,8 @@ async function deleteCountdown(id: string): Promise<void> {
 }
 
 watch([anchorDate, viewMode], () => {
-  cancelDrag();
+  cancelSelectDrag();
+  cancelEventDrag();
 });
 
 watch(fetchRangeKey, () => {
@@ -331,7 +464,7 @@ onUnmounted(() => {
     <div class="page-header">
       <div>
         <h1 class="page-title">日程时间线</h1>
-        <p class="page-subtitle">按日 / 周点击或按住竖向拖选安排时间块，并管理重要节点倒计时。</p>
+        <p class="page-subtitle">按日 / 周点击或竖向拖选排期，上下拖动日程可快速调整时间，并管理重要节点倒计时。</p>
       </div>
       <div class="header-btns">
         <NButton secondary @click="openCreateCountdown">
@@ -429,7 +562,7 @@ onUnmounted(() => {
           role="region"
           aria-label="日程时间线网格"
           class="grid-scroll"
-          :class="{ 'is-dragging': isDragging }"
+          :class="{ 'is-dragging': isSelectDragging, 'is-event-dragging': isEventDragging }"
         >
           <div class="grid-inner" :class="{ 'is-day': viewMode === 'day' }">
             <!-- Day Header Row -->
@@ -483,6 +616,7 @@ onUnmounted(() => {
               <div
                 v-for="(date, colIdx) in visibleDates"
                 :key="`col-${date}`"
+                data-timeline-column
                 class="day-column"
                 :class="{ today: date === todayStr, 'is-past': isPastDate(date, todayStr) }"
                 :style="{ height: `${hours.length * HOUR_HEIGHT}px` }"
@@ -510,16 +644,46 @@ onUnmounted(() => {
                   :align-right="visibleDates.length > 1 && colIdx === visibleDates.length - 1"
                 />
 
+                <div
+                  v-if="dragGhostStyleFor(date)"
+                  class="ev-drag-ghost"
+                  :style="dragGhostStyleFor(date)!"
+                  aria-hidden="true"
+                />
+
                 <button
-                  v-for="ev in timedEventsFor(date)"
-                  :key="ev.id"
+                  v-for="item in positionedEventsFor(date)"
+                  :key="item.event.id"
                   type="button"
                   class="ev-block"
-                  :style="eventBlockStyle(ev)"
-                  @click.stop="openEditEvent(ev)"
+                  :data-event-id="item.event.id"
+                  :data-overlap-col="item.column"
+                  :data-overlap-total="item.totalColumns"
+                  :class="{
+                    'is-overlapped': item.isOverlapped,
+                    'is-dense': item.totalColumns >= 3,
+                    'is-compact': effectiveEventHeight(item) < 42,
+                    'is-dragging-source': isEventBeingDragged(item.event.id),
+                    'is-saving': savingEventIds.has(item.event.id),
+                  }"
+                  :style="eventBlockStyle(item)"
+                  :title="`${item.event.start_time}–${item.event.end_time} ${item.event.title}（上下拖动调整时间，点击编辑）`"
+                  @pointerdown.stop="handleEventPointerDown($event, item.event)"
+                  @click.stop="handleEventClick(item.event)"
                 >
-                  <div class="ev-time tabular-nums">{{ ev.start_time }}–{{ ev.end_time }}</div>
-                  <div class="ev-name">{{ ev.title }}</div>
+                  <span
+                    v-if="isEventBeingDragged(item.event.id) && activeEventDrag && activeEventDrag.heightPx < 40"
+                    class="ev-drag-pill tabular-nums"
+                    :class="{
+                      'is-below': activeEventDrag.topPx < 28,
+                      'is-right': visibleDates.length > 1 && colIdx === visibleDates.length - 1,
+                    }"
+                    aria-hidden="true"
+                  >
+                    {{ activeEventDrag.startTime }}–{{ activeEventDrag.endTime }}
+                  </span>
+                  <div class="ev-time tabular-nums">{{ displayEventTime(item) }}</div>
+                  <div class="ev-name">{{ item.event.title }}</div>
                 </button>
               </div>
             </div>
@@ -916,13 +1080,22 @@ onUnmounted(() => {
   background: var(--accent-soft);
 }
 
-.grid-scroll.is-dragging {
+.grid-scroll.is-dragging,
+.grid-scroll.is-event-dragging {
   -webkit-user-select: none;
   user-select: none;
+}
+
+.grid-scroll.is-dragging {
   cursor: ns-resize;
 }
 
-.grid-scroll.is-dragging .day-column {
+.grid-scroll.is-event-dragging {
+  cursor: grabbing;
+}
+
+.grid-scroll.is-dragging .day-column,
+.grid-scroll.is-event-dragging .day-column {
   touch-action: none;
 }
 
@@ -930,11 +1103,17 @@ onUnmounted(() => {
   cursor: ns-resize;
 }
 
-.grid-scroll.is-dragging .hour-slot:hover {
+.grid-scroll.is-event-dragging .hour-slot {
+  cursor: grabbing;
+}
+
+.grid-scroll.is-dragging .hour-slot:hover,
+.grid-scroll.is-event-dragging .hour-slot:hover {
   background: transparent;
 }
 
-.grid-scroll.is-dragging .ev-block {
+.grid-scroll.is-dragging .ev-block,
+.grid-scroll.is-event-dragging .ev-block:not(.is-dragging-source) {
   pointer-events: none;
 }
 
@@ -974,29 +1153,136 @@ onUnmounted(() => {
   line-height: 1.5;
 }
 
+.ev-drag-ghost {
+  position: absolute;
+  z-index: 1;
+  border-radius: var(--radius-sm);
+  border: 1px dashed color-mix(in srgb, var(--ev-color) 55%, var(--border-strong));
+  background: color-mix(in srgb, var(--ev-color) 6%, transparent);
+  pointer-events: none;
+}
+
 .ev-block {
   position: absolute;
-  left: 3px;
-  right: 3px;
   z-index: 2;
-  border: 1px solid color-mix(in srgb, var(--ev-color) 24%, var(--border-subtle));
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  align-items: stretch;
+  gap: 1px;
+  border: 1px solid color-mix(in srgb, var(--ev-color) 28%, var(--border-subtle));
   border-left: 3px solid var(--ev-color);
   background: color-mix(in srgb, var(--ev-color) 11%, var(--bg-surface));
   color: var(--text-primary);
   border-radius: var(--radius-sm);
-  padding: 3px 6px;
+  padding: 4px 6px;
   text-align: left;
-  cursor: pointer;
+  cursor: grab;
   overflow: hidden;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
   transition:
     border-color 0.14s ease,
-    background-color 0.14s ease;
+    background-color 0.14s ease,
+    box-shadow 0.14s ease;
 }
 
 .ev-block:hover {
   border-color: var(--ev-color);
   background: color-mix(in srgb, var(--ev-color) 18%, var(--bg-surface));
-  z-index: 3;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
+  z-index: 4;
+}
+
+.ev-block:focus-visible {
+  z-index: 5;
+}
+
+.ev-block.is-overlapped {
+  padding: 3px 4px;
+  border-color: color-mix(in srgb, var(--ev-color) 36%, var(--border-subtle));
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--bg-surface) 85%, transparent),
+    0 1px 3px rgba(15, 23, 42, 0.06);
+}
+
+.ev-block.is-overlapped .ev-time {
+  font-size: 9.5px;
+  letter-spacing: -0.02em;
+}
+
+.ev-block.is-overlapped .ev-name {
+  font-size: 11.5px;
+  line-height: 1.25;
+  white-space: normal;
+  word-break: break-word;
+  overflow: hidden;
+  flex: 1 1 auto;
+}
+
+.ev-block.is-overlapped.is-compact {
+  padding: 2px 4px;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+}
+
+.ev-block.is-overlapped.is-compact .ev-name {
+  white-space: nowrap;
+  flex: 1 1 auto;
+}
+
+.ev-block.is-dense {
+  padding: 2px 4px;
+}
+
+.ev-block.is-compact:not(.is-overlapped) {
+  padding: 2px 6px;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+
+.ev-block.is-dragging-source {
+  z-index: 12;
+  cursor: grabbing;
+  overflow: visible;
+  border-color: var(--ev-color);
+  background: color-mix(in srgb, var(--ev-color) 20%, var(--bg-surface));
+  box-shadow: var(--shadow-elevated);
+  transition: none;
+}
+
+.ev-block.is-saving {
+  opacity: 0.72;
+  cursor: progress;
+}
+
+.ev-drag-pill {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 4px);
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--ev-color);
+  color: #ffffff;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+  pointer-events: none;
+  z-index: 14;
+}
+
+.ev-drag-pill.is-below {
+  bottom: auto;
+  top: calc(100% + 4px);
+}
+
+.ev-drag-pill.is-right {
+  left: auto;
+  right: 0;
 }
 
 .ev-time {
@@ -1004,15 +1290,21 @@ onUnmounted(() => {
   font-size: 10px;
   font-weight: 600;
   color: var(--ev-color);
-  line-height: 1.2;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 0;
 }
 
 .ev-name {
   font-size: 12px;
   font-weight: 600;
+  line-height: 1.3;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
 }
 
 /* Countdowns */

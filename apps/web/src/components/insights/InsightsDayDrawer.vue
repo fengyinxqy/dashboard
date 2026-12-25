@@ -42,16 +42,45 @@ function handleMobileChange(ev?: MediaQueryListEvent): void {
   isMobileViewport.value = ev ? ev.matches : Boolean(mobileMql?.matches);
 }
 
+function handleDrawerKeydown(e: KeyboardEvent): void {
+  if (!props.show || !props.date) return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const target = e.target as HTMLElement | null;
+  if (
+    target &&
+    (target.tagName === 'INPUT' ||
+      target.tagName === 'TEXTAREA' ||
+      target.tagName === 'SELECT' ||
+      target.isContentEditable)
+  ) {
+    return;
+  }
+  if (e.key === 'ArrowLeft') {
+    e.preventDefault();
+    emit('step-day', -1);
+  } else if (e.key === 'ArrowRight') {
+    e.preventDefault();
+    emit('step-day', 1);
+  }
+}
+
 onMounted(() => {
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
     mobileMql = window.matchMedia('(max-width: 767px)');
     handleMobileChange();
     mobileMql.addEventListener('change', handleMobileChange);
   }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('keydown', handleDrawerKeydown);
+  }
 });
 
 onUnmounted(() => {
   mobileMql?.removeEventListener('change', handleMobileChange);
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', handleDrawerKeydown);
+  }
+  detailAbort?.abort();
 });
 
 const detailLoading = ref(false);
@@ -60,6 +89,7 @@ const reviewData = ref<DailyReviewResponse | null>(null);
 const habitsData = ref<HabitWithStats[]>([]);
 
 let detailSeq = 0;
+let detailAbort: AbortController | null = null;
 
 const isLeapDay = computed(() => Boolean(props.date?.endsWith('-02-29')));
 const isToday = computed(() => Boolean(props.date && props.date === props.serverToday));
@@ -88,6 +118,9 @@ const uncheckedActiveHabitsForDay = computed(() => {
 
 async function loadDayDetails(): Promise<void> {
   const targetDate = props.date;
+  detailAbort?.abort();
+  const controller = new AbortController();
+  detailAbort = controller;
   const seq = ++detailSeq;
   reviewData.value = null;
   habitsData.value = [];
@@ -101,14 +134,15 @@ async function loadDayDetails(): Promise<void> {
   detailLoading.value = true;
   try {
     const [reviewRes, habitsRes] = await Promise.all([
-      api.getDailyReview(targetDate),
-      api.listHabits({ from: targetDate, to: targetDate, include_archived: true }),
+      api.getDailyReview(targetDate, controller.signal),
+      api.listHabits({ from: targetDate, to: targetDate, include_archived: true }, controller.signal),
     ]);
-    if (seq !== detailSeq) return;
+    if (seq !== detailSeq || controller.signal.aborted) return;
     reviewData.value = reviewRes;
     habitsData.value = habitsRes;
   } catch (err) {
-    if (seq !== detailSeq) return;
+    if (seq !== detailSeq || controller.signal.aborted) return;
+    if (err instanceof DOMException && err.name === 'AbortError') return;
     detailError.value = err instanceof Error ? err.message : '加载当日明细失败';
   } finally {
     if (seq === detailSeq) {

@@ -1,4 +1,6 @@
-import InsightsDetailTabFallback from '@/components/insights/InsightsDetailTabFallback.vue';
+import InsightsAiDelegationTab from '@/components/insights/InsightsAiDelegationTab.vue';
+import InsightsHabitsTab from '@/components/insights/InsightsHabitsTab.vue';
+import InsightsTimeExecutionTab from '@/components/insights/InsightsTimeExecutionTab.vue';
 import { InsightsWeeklyReportPanel } from '@/modules/insights/weekly-report';
 import {
   getInsightsDetailTab,
@@ -10,7 +12,7 @@ import {
 let bootstrapped = false;
 
 /**
- * 为洞察页面注册内置基础槽位（不覆盖 ARIE-44/45/46/47 已注册的正式模块）。
+ * 为洞察页面注册正式趋势与明细模块（ARIE-44/45/46）及自然周自动周报与 AI 解读模块（ARIE-47）。
  */
 export function ensureInsightsModulesBootstrapped(): void {
   if (bootstrapped) return;
@@ -22,9 +24,9 @@ export function ensureInsightsModulesBootstrapped(): void {
       label: '时间与任务',
       order: 1,
       ownerIssue: 'ARIE-44',
-      description: '已展示当期逐日计划与专注事实（可点击任意行查看当日明细）；完整趋势图与任务下钻将由 ARIE-44 注册接入。',
-      component: InsightsDetailTabFallback,
-      isPlaceholder: true,
+      description: '计划时长与个人有效专注对照、专注时段分布及去重关联任务明细。',
+      component: InsightsTimeExecutionTab,
+      isPlaceholder: false,
     });
   }
 
@@ -34,9 +36,9 @@ export function ensureInsightsModulesBootstrapped(): void {
       label: '习惯与打卡',
       order: 2,
       ownerIssue: 'ARIE-45',
-      description: '已展示当期按自然周聚合的习惯应打卡配额与原始打卡汇总；单习惯连续纪录与日历回看将由 ARIE-45 注册接入。',
-      component: InsightsDetailTabFallback,
-      isPlaceholder: true,
+      description: '单习惯应打卡完成率、当前与历史最长连续纪录、阶段进步及逐日打卡回看。',
+      component: InsightsHabitsTab,
+      isPlaceholder: false,
     });
   }
 
@@ -46,9 +48,9 @@ export function ensureInsightsModulesBootstrapped(): void {
       label: 'AI 委派效率',
       order: 3,
       ownerIssue: 'ARIE-46',
-      description: '已展示当期归档交付、周期中位数与收回统计（与个人专注隔离）；完整交付明细表将由 ARIE-46 注册接入。',
-      component: InsightsDetailTabFallback,
-      isPlaceholder: true,
+      description: 'AI 委派窗口事件、交付周期中位数、当前状态快照与可访问委派明细（与个人专注分账）。',
+      component: InsightsAiDelegationTab,
+      isPlaceholder: false,
     });
   }
 

@@ -17,6 +17,7 @@ export interface WeeklyReportApiClient {
 export interface CreateWeeklyReportControllerOptions {
   client?: WeeklyReportApiClient;
   initialData?: WeeklyReportResponse | null;
+  initialWeekStart?: string | null;
 }
 
 /**
@@ -30,7 +31,10 @@ export interface CreateWeeklyReportControllerOptions {
 export function createWeeklyReportController(options: CreateWeeklyReportControllerOptions = {}) {
   const client = options.client ?? api;
 
-  const selectedWeekStart = ref<string | null>(options.initialData?.week.week_start ?? null);
+  const selectedWeekStart = ref<string | null>(
+    options.initialData?.week.week_start ??
+      (options.initialWeekStart ? mondayOfYmd(options.initialWeekStart) : null),
+  );
   const currentWeekStart = ref<string | null>(
     options.initialData?.week.is_current_week
       ? options.initialData.week.week_start

@@ -80,6 +80,19 @@ export function computeHabitInsightsFromApiPayload(
   return computeHabitInsights(inputs, query, options);
 }
 
+function doesPeriodResponseMatchQuery(
+  response: InsightsPeriodResponse | null | undefined,
+  query: HabitInsightsQuery,
+): response is InsightsPeriodResponse {
+  if (!response) return false;
+  if (response.period.key !== query.period) return false;
+  if (query.period === 'custom') {
+    if (query.start && response.period.start !== query.start) return false;
+    if (query.end && response.period.calendar_end !== query.end) return false;
+  }
+  return true;
+}
+
 /**
  * 只读拉取习惯洞察所需数据（不改动共享 endpoints.ts，直接复用底层 request 与 api.listHabits）。
  * 拉取足够长的历史打卡范围（自 coverage_start 或至少 366 天前至 today），确保当前与历史最长连续纪录可完整复算。
@@ -87,15 +100,21 @@ export function computeHabitInsightsFromApiPayload(
 export async function loadHabitInsightsFromApi(
   query: HabitInsightsQuery,
   existingPeriodResponse?: InsightsPeriodResponse | null,
+  signal?: AbortSignal,
 ): Promise<HabitInsightsResult> {
+  const matchedExisting = doesPeriodResponseMatchQuery(existingPeriodResponse, query)
+    ? existingPeriodResponse
+    : null;
+
   const periodResponse =
-    existingPeriodResponse ??
+    matchedExisting ??
     (await request<InsightsPeriodResponse>(
       `/api/insights/period${buildQuery({
         period: query.period,
         start: query.period === 'custom' ? query.start : undefined,
         end: query.period === 'custom' ? query.end : undefined,
       })}`,
+      signal ? { signal } : undefined,
     ));
 
   const today = periodResponse.meta.today;
@@ -109,11 +128,14 @@ export async function loadHabitInsightsFromApi(
   const from = candidates.reduce((earliest, cur) => (cur < earliest ? cur : earliest), fallbackFrom);
   const to = today;
 
-  const habits = await api.listHabits({
-    from,
-    to,
-    include_archived: true,
-  });
+  const habits = await api.listHabits(
+    {
+      from,
+      to,
+      include_archived: true,
+    },
+    signal,
+  );
 
   // 如果存在更早创建的习惯且 coverage_start 缺失，补齐至习惯最早创建日（只做一次保护）
   const earliestCreated = habits
@@ -122,11 +144,14 @@ export async function loadHabitInsightsFromApi(
     .reduce<string | null>((min, cur) => (!min || cur < min ? cur : min), null);
 
   if (earliestCreated && earliestCreated < from) {
-    const fullHabits = await api.listHabits({
-      from: earliestCreated,
-      to,
-      include_archived: true,
-    });
+    const fullHabits = await api.listHabits(
+      {
+        from: earliestCreated,
+        to,
+        include_archived: true,
+      },
+      signal,
+    );
     return computeHabitInsightsFromApiPayload(fullHabits, periodResponse, query);
   }
 

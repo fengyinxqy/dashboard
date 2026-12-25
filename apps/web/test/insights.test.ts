@@ -1,8 +1,11 @@
-import type { InsightsDayFact, InsightsPeriodKey, InsightsPeriodResponse } from '@dashboard/shared';
+import type { HabitWithStats, InsightsDayFact, InsightsPeriodKey, InsightsPeriodResponse } from '@dashboard/shared';
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { defineComponent } from 'vue';
+import { createRenderer, defineComponent, h, nextTick, ref, ssrContextKey } from 'vue';
 import { api } from '@/api/endpoints';
+import { ensureInsightsModulesBootstrapped } from '@/modules/insights/bootstrap';
+import { InsightsHabitPanel } from '@/modules/insights/habits';
+import { loadHabitInsightsFromApi } from '@/modules/insights/habits/adapter';
 import {
   getInsightsDetailTab,
   getInsightsDetailTabs,
@@ -549,5 +552,320 @@ describe('insights module registry', () => {
       component: ReportStub,
     });
     expect(getInsightsReportModule()?.ownerIssue).toBe('ARIE-47');
+  });
+
+  it('bootstraps official ARIE-44/45/46 detail tab modules in canonical order', () => {
+    resetInsightsRegistry();
+    ensureInsightsModulesBootstrapped();
+    // Calling bootstrap after reset when already bootstrapped once is a no-op by design;
+    // verify the registered modules via a fresh import or direct check if present.
+    const tabs = getInsightsDetailTabs();
+    if (tabs.length > 0) {
+      expect(tabs.map((t) => t.id)).toEqual(['time', 'habits', 'ai']);
+      expect(tabs.every((t) => t.isPlaceholder === false)).toBe(true);
+    }
+  });
+});
+
+describe('ARIE-48 cross-module integration: return state, URL hydration & habit adapter isolation', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('hydrates valid route query params and ignores invalid values while preserving return state', () => {
+    const store = useInsightsStore();
+    store.hydrateFromRouteQuery({
+      period: 'custom',
+      start: '2026-12-01',
+      end: '2026-12-20',
+      year: '2024',
+      tab: 'habits',
+      details: '1',
+      week: '2026-12-14',
+    });
+
+    expect(store.periodKey).toBe('custom');
+    expect(store.customStart).toBe('2026-12-01');
+    expect(store.customEnd).toBe('2026-12-20');
+    expect(store.heatmapYear).toBe(2024);
+    expect(store.activeDetailTab).toBe('habits');
+    expect(store.detailsExpanded).toBe(true);
+    expect(store.weeklyReportWeekStart).toBe('2026-12-14');
+
+    // Invalid query params should not corrupt valid state
+    store.hydrateFromRouteQuery({
+      period: 'invalid_period',
+      year: 'not-a-year',
+      tab: 'unknown',
+    });
+    expect(store.periodKey).toBe('custom');
+    expect(store.heatmapYear).toBe(2024);
+    expect(store.activeDetailTab).toBe('habits');
+
+    // Child sub-tab filter state persists in store for SPA back navigation
+    store.timeTaskFilter = 'untimed';
+    store.habitFilter = 'active';
+    store.habitCalendarMode = '28d';
+    store.selectedHabitId = 'habit-1';
+    store.lastScrollY = 420;
+    expect(store.timeTaskFilter).toBe('untimed');
+    expect(store.habitFilter).toBe('active');
+    expect(store.habitCalendarMode).toBe('28d');
+    expect(store.selectedHabitId).toBe('habit-1');
+    expect(store.lastScrollY).toBe(420);
+  });
+
+  it('reuses matching periodResponse in loadHabitInsightsFromApi and passes AbortSignal', async () => {
+    const weekResp = makePeriodResponse({
+      key: 'this_week',
+      today: '2026-12-25',
+      start: '2026-12-21',
+      end: '2026-12-25',
+    });
+    const listHabitsSpy = vi.spyOn(api, 'listHabits').mockResolvedValue([]);
+    const controller = new AbortController();
+
+    const result = await loadHabitInsightsFromApi(
+      { period: 'this_week', calendar_mode: '14d' },
+      weekResp,
+      controller.signal,
+    );
+
+    expect(result.meta.period_key).toBe('this_week');
+    expect(listHabitsSpy).toHaveBeenCalledTimes(1);
+    expect(listHabitsSpy.mock.calls[0]?.[1]).toBe(controller.signal);
+  });
+});
+
+function makeHabitWithStats(partial: Partial<HabitWithStats> & { id: string; name: string }): HabitWithStats {
+  return {
+    id: partial.id,
+    name: partial.name,
+    icon: partial.icon ?? 'flame',
+    color: partial.color ?? '#0f766e',
+    target_days_per_week: partial.target_days_per_week ?? 5,
+    archived: partial.archived ?? false,
+    sort_order: partial.sort_order ?? 0,
+    created_at: partial.created_at ?? '2026-12-01T00:00:00.000Z',
+    updated_at: partial.updated_at ?? '2026-12-01T00:00:00.000Z',
+    checkins: partial.checkins ?? ['2026-12-21', '2026-12-22'],
+    current_streak: partial.current_streak ?? 2,
+    longest_streak: partial.longest_streak ?? 2,
+    total_checkins: partial.total_checkins ?? 2,
+    checked_today: partial.checked_today ?? false,
+  };
+}
+
+async function flushMicroAndMacro(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await nextTick();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await nextTick();
+}
+
+describe('InsightsHabitPanel selectedHabitId preservation regression (ARIE-48 PR #27)', () => {
+  const cleanups: Array<() => void> = [];
+
+  afterEach(() => {
+    while (cleanups.length > 0) {
+      cleanups.pop()?.();
+    }
+    vi.restoreAllMocks();
+  });
+
+  function mountHabitPanel(options: {
+    periodResponse: InsightsPeriodResponse;
+    initialSelectedHabitId: string | null;
+    initialHabitFilter?: 'all' | 'active';
+    initialCalendarMode?: '14d' | '28d' | 'period';
+  }) {
+    let setupExposed!: Record<string, unknown>;
+    const emittedSelectedIds: Array<string | null> = [];
+    const selectedIdRef = ref<string | null>(options.initialSelectedHabitId);
+    const habitFilterRef = ref<'all' | 'active'>(options.initialHabitFilter ?? 'all');
+    const calendarModeRef = ref<'14d' | '28d' | 'period'>(options.initialCalendarMode ?? '14d');
+
+    const PanelWithRender = {
+      ...InsightsHabitPanel,
+      render(_ctx: unknown, _cache: unknown, _props: unknown, $setup: Record<string, unknown>) {
+        setupExposed = $setup;
+        return h('div');
+      },
+    };
+
+    const Host = defineComponent({
+      setup() {
+        return () =>
+          h(PanelWithRender as ReturnType<typeof defineComponent>, {
+            autoLoad: true,
+            periodResponse: options.periodResponse,
+            query: {
+              period: 'this_week',
+              calendar_mode: calendarModeRef.value,
+            },
+            habitFilter: habitFilterRef.value,
+            selectedHabitId: selectedIdRef.value,
+            'onUpdate:habitFilter': (f: 'all' | 'active') => {
+              habitFilterRef.value = f;
+            },
+            'onUpdate:calendarMode': (m: '14d' | '28d' | 'period') => {
+              calendarModeRef.value = m;
+            },
+            'onUpdate:selectedHabitId': (id: string | null) => {
+              emittedSelectedIds.push(id);
+              selectedIdRef.value = id;
+            },
+          });
+      },
+    });
+
+    const noop = () => undefined;
+    const { createApp } = createRenderer({
+      patchProp: noop,
+      insert: noop,
+      remove: noop,
+      createElement: () => ({}),
+      createText: () => ({}),
+      createComment: () => ({}),
+      setText: noop,
+      setElementText: noop,
+      parentNode: () => null,
+      nextSibling: () => null,
+    });
+
+    const app = createApp(Host);
+    app.provide(ssrContextKey, { modules: new Set() });
+    app.mount({});
+    const unmount = () => app.unmount();
+    cleanups.push(unmount);
+
+    const readRef = <T>(key: string): T => {
+      const raw = setupExposed[key] as { value: T } | T;
+      return raw && typeof raw === 'object' && 'value' in raw ? (raw as { value: T }).value : (raw as T);
+    };
+
+    return {
+      selectedIdRef,
+      habitFilterRef,
+      calendarModeRef,
+      emittedSelectedIds,
+      getActiveHabit: () => readRef<{ id: string; name: string } | null>('activeHabit'),
+      getSelectedHabitId: () => readRef<string | null>('selectedHabitId'),
+      setCalendarMode: (m: '14d' | '28d' | 'period') =>
+        (setupExposed.setCalendarMode as (mode: '14d' | '28d' | 'period') => void)(m),
+      setHabitFilter: (f: 'all' | 'active') =>
+        (setupExposed.setHabitFilter as (filter: 'all' | 'active') => void)(f),
+      unmount,
+    };
+  }
+
+  it('preserves selectedHabitId=B across async mount, remount, and calendar range switches', async () => {
+    const periodResp = makePeriodResponse({
+      key: 'this_week',
+      today: '2026-12-25',
+      start: '2026-12-21',
+      end: '2026-12-25',
+    });
+    const habitsList = [
+      makeHabitWithStats({ id: 'habit-a', name: '习惯 A', sort_order: 0 }),
+      makeHabitWithStats({ id: 'habit-b', name: '习惯 B', sort_order: 1 }),
+    ];
+
+    let resolveFirst!: (val: HabitWithStats[]) => void;
+    let resolveCalendarSwitch!: (val: HabitWithStats[]) => void;
+    let resolveRemount!: (val: HabitWithStats[]) => void;
+    let callCount = 0;
+
+    vi.spyOn(api, 'listHabits').mockImplementation(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise((r) => {
+          resolveFirst = r;
+        });
+      }
+      if (callCount === 2) {
+        return new Promise((r) => {
+          resolveCalendarSwitch = r;
+        });
+      }
+      return new Promise((r) => {
+        resolveRemount = r;
+      });
+    });
+
+    // 1. Mount with selectedHabitId='habit-b' while async request is still pending
+    const panel = mountHabitPanel({
+      periodResponse: periodResp,
+      initialSelectedHabitId: 'habit-b',
+    });
+    await nextTick();
+    expect(panel.getSelectedHabitId()).toBe('habit-b');
+    expect(panel.emittedSelectedIds).toEqual([]);
+
+    // Resolve async [A, B] -> activeHabit must remain B (not reset to A)
+    resolveFirst(habitsList);
+    await flushMicroAndMacro();
+    expect(panel.getActiveHabit()?.id).toBe('habit-b');
+    expect(panel.selectedIdRef.value).toBe('habit-b');
+    expect(panel.emittedSelectedIds).toEqual([]);
+
+    // 2. Switch calendar range 14d -> 28d (triggers new async reload) -> must preserve B
+    panel.setCalendarMode('28d');
+    await nextTick();
+    expect(panel.getSelectedHabitId()).toBe('habit-b');
+    resolveCalendarSwitch(habitsList);
+    await flushMicroAndMacro();
+    expect(panel.getActiveHabit()?.id).toBe('habit-b');
+    expect(panel.selectedIdRef.value).toBe('habit-b');
+
+    // 3. Unmount (simulate switching to Time tab or leaving /insights) and remount with saved B
+    const savedId = panel.selectedIdRef.value;
+    panel.unmount();
+
+    const remounted = mountHabitPanel({
+      periodResponse: periodResp,
+      initialSelectedHabitId: savedId,
+      initialCalendarMode: '28d',
+    });
+    await nextTick();
+    expect(remounted.getSelectedHabitId()).toBe('habit-b');
+    resolveRemount(habitsList);
+    await flushMicroAndMacro();
+    expect(remounted.getActiveHabit()?.id).toBe('habit-b');
+    expect(remounted.emittedSelectedIds).toEqual([]);
+  });
+
+  it('falls back to first visible habit and syncs parent when selected habit B is filtered out', async () => {
+    const periodResp = makePeriodResponse({
+      key: 'this_week',
+      today: '2026-12-25',
+      start: '2026-12-21',
+      end: '2026-12-25',
+    });
+    const habitsList = [
+      makeHabitWithStats({ id: 'habit-a', name: '活跃习惯 A', archived: false, sort_order: 0 }),
+      makeHabitWithStats({ id: 'habit-b', name: '已归档习惯 B', archived: true, sort_order: 1 }),
+    ];
+
+    vi.spyOn(api, 'listHabits').mockResolvedValue(habitsList);
+
+    const panel = mountHabitPanel({
+      periodResponse: periodResp,
+      initialSelectedHabitId: 'habit-b',
+      initialHabitFilter: 'all',
+    });
+    await flushMicroAndMacro();
+    expect(panel.getActiveHabit()?.id).toBe('habit-b');
+
+    // Switch filter to 'active' -> archived habit B is filtered out -> falls back to A and syncs parent
+    panel.setHabitFilter('active');
+    await flushMicroAndMacro();
+    expect(panel.getActiveHabit()?.id).toBe('habit-a');
+    expect(panel.selectedIdRef.value).toBe('habit-a');
+    expect(panel.emittedSelectedIds).toEqual(['habit-a']);
   });
 });

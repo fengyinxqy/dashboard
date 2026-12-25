@@ -137,6 +137,7 @@ const eventModalOpen = ref(false);
 const editingEvent = ref<Event | null>(null);
 const defaultEventStart = ref('09:00');
 const defaultEventEnd = ref('10:00');
+const savingEventIds = ref<Set<string>>(new Set());
 
 const countdownModalOpen = ref(false);
 const habitModalOpen = ref(false);
@@ -371,6 +372,54 @@ function openCreateEventAt(start: string, end: string): void {
 function openEditEvent(ev: Event): void {
   editingEvent.value = ev;
   eventModalOpen.value = true;
+}
+
+async function handleMoveEvent(payload: {
+  event: Event;
+  startTime: string;
+  endTime: string;
+}): Promise<void> {
+  if (!dashboard.data) return;
+  const targetId = payload.event.id;
+  const idx = dashboard.data.events.findIndex((item) => item.id === targetId);
+  if (idx === -1) return;
+
+  const prevSnapshot = dashboard.data.events[idx]!;
+  dashboard.data.events.splice(idx, 1, {
+    ...prevSnapshot,
+    start_time: payload.startTime,
+    end_time: payload.endTime,
+  });
+
+  const nextSaving = new Set(savingEventIds.value);
+  nextSaving.add(targetId);
+  savingEventIds.value = nextSaving;
+
+  try {
+    const saved = await api.updateEvent(targetId, {
+      start_time: payload.startTime,
+      end_time: payload.endTime,
+    });
+    if (dashboard.data) {
+      const currentIdx = dashboard.data.events.findIndex((item) => item.id === targetId);
+      if (currentIdx !== -1) {
+        dashboard.data.events.splice(currentIdx, 1, saved);
+      }
+    }
+    message.success(`已调整至 ${saved.start_time}–${saved.end_time}`);
+  } catch (err) {
+    if (dashboard.data) {
+      const currentIdx = dashboard.data.events.findIndex((item) => item.id === targetId);
+      if (currentIdx !== -1) {
+        dashboard.data.events.splice(currentIdx, 1, prevSnapshot);
+      }
+    }
+    message.error(err instanceof Error ? err.message : '调整日程时间失败');
+  } finally {
+    const cleaned = new Set(savingEventIds.value);
+    cleaned.delete(targetId);
+    savingEventIds.value = cleaned;
+  }
 }
 
 function openCreateLink(): void {
@@ -991,8 +1040,10 @@ onUnmounted(() => {
                 embedded
                 :date="todayStr"
                 :events="dashboard.data.events"
+                :saving-event-ids="savingEventIds"
                 @create-at="openCreateEventAt"
                 @edit-event="openEditEvent"
+                @move-event="handleMoveEvent"
               />
             </template>
 

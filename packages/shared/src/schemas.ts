@@ -7,6 +7,8 @@ function isValidCalendarDate(value: string): boolean {
   if (parts.length !== 3) return false;
   const [y, m, d] = parts;
   if (!y || !m || !d) return false;
+  // 支持的四位年份范围为 0100~9999；低于 0100 的年份会被 Date.UTC 映射到 1900+，直接拒绝
+  if (y < 100 || y > 9999) return false;
   const dt = new Date(Date.UTC(y, m - 1, d));
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 }

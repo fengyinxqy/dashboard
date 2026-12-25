@@ -10,7 +10,8 @@ import {
   type TimelineEventDragResult,
   useTimelineEventDrag,
 } from '@/composables/useTimelineEventDrag';
-import { isPastDate, pad2 } from '@/utils/date';
+import { formatLocalDate, isPastDate, pad2 } from '@/utils/date';
+import { isPastEvent } from '@/utils/eventEdit';
 import {
   computeTimelineOverlapLayout,
   type PositionedTimelineEvent,
@@ -39,7 +40,8 @@ const hoveredHour = ref<number | null>(null);
 const nowTick = ref(Date.now());
 let clockTimer: number | null = null;
 
-const isPastDay = computed(() => isPastDate(props.date));
+const todayStr = computed(() => formatLocalDate(new Date(nowTick.value)));
+const isPastDay = computed(() => isPastDate(props.date, todayStr.value));
 
 const {
   selection: dragSelection,
@@ -73,9 +75,9 @@ const {
   minHeightPx: MIN_EVENT_HEIGHT,
   stepMinutes: 15,
   scrollContainer: timelineScrollRef,
-  isEventDisabled: (ev) => Boolean(props.savingEventIds?.has(ev.id)),
+  isEventDisabled: (ev) => Boolean(props.savingEventIds?.has(ev.id)) || isPastEvent(ev),
   onDrop: (result: TimelineEventDragResult) => {
-    if (!result.changed) return;
+    if (!result.changed || isPastEvent(result.event)) return;
     emit('move-event', {
       event: result.event,
       startTime: result.startTime,
@@ -247,6 +249,11 @@ onUnmounted(() => {
         type="button"
         class="allday-chip"
         :style="{ '--ev-color': ev.color || '#0F766E' }"
+        :title="
+          isPastEvent(ev, todayStr)
+            ? `全天 · ${ev.title}（历史日程，点击编辑备注或色标）`
+            : `全天 · ${ev.title}（点击编辑）`
+        "
         @click="emit('edit-event', ev)"
       >
         <span class="chip-dot" />
@@ -327,9 +334,14 @@ onUnmounted(() => {
             'is-stacked': item.isOverlapped && effectiveEventHeight(item) >= 38,
             'is-dragging-source': isEventBeingDragged(item.event.id),
             'is-saving': Boolean(savingEventIds?.has(item.event.id)),
+            'is-past-event': isPastEvent(item.event, todayStr),
           }"
           :style="eventStyle(item)"
-          :title="`${item.event.start_time}–${item.event.end_time} ${item.event.title}（上下拖动调整时间，点击编辑）`"
+          :title="
+            isPastEvent(item.event, todayStr)
+              ? `${item.event.start_time}–${item.event.end_time} ${item.event.title}（历史日程，点击编辑备注或色标）`
+              : `${item.event.start_time}–${item.event.end_time} ${item.event.title}（上下拖动调整时间，点击编辑）`
+          "
           @mouseenter="hoveredHour = null"
           @pointerdown.stop="handleEventPointerDown($event, item.event)"
           @click.stop="handleEventClick(item.event)"
@@ -623,6 +635,10 @@ onUnmounted(() => {
   background: color-mix(in srgb, var(--ev-color) 20%, var(--bg-surface));
   box-shadow: var(--shadow-elevated);
   transition: none;
+}
+
+.event-block.is-past-event {
+  cursor: pointer;
 }
 
 .event-block.is-saving {

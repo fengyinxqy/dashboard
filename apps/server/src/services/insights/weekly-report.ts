@@ -130,10 +130,86 @@ const rawEvidenceSchema = z
   })
   .strict();
 
+/**
+ * 模型只允许从预置行动枚举中选择，并引用聚合指标证据；
+ * 标题与行动文案完全由服务端按行动枚举与指标生成，模型不输出任何自由文本。
+ */
+export const WEEKLY_ACTION_IDS = [
+  'keep_task_rhythm',
+  'protect_focus_time',
+  'maintain_habit_quota',
+  'close_review_loop',
+  'clear_leftovers',
+  'keep_records',
+  'review_ai_flow',
+] as const;
+
+export type WeeklyActionId = (typeof WEEKLY_ACTION_IDS)[number];
+
+interface WeeklyActionPreset {
+  title: string;
+  action: string;
+  metrics: readonly WeeklyMetricKey[];
+}
+
+const WEEKLY_ACTION_PRESETS: Record<WeeklyActionId, WeeklyActionPreset> = {
+  keep_task_rhythm: {
+    title: '保持任务完成节奏',
+    action: '下周延续当前任务完成节奏，优先安排高价值任务。',
+    metrics: [
+      'tasks_completed_days',
+      'task_completion_rate',
+      'unique_tasks_completed',
+      'unique_task_completion_rate',
+      'tasks_planned_days',
+      'unique_tasks_planned',
+    ],
+  },
+  protect_focus_time: {
+    title: '保障专注投入',
+    action: '继续为重点工作预留整段专注时间，减少碎片切换。',
+    metrics: ['focus_minutes_total', 'task_focus_minutes', 'standalone_focus_minutes', 'focus_ratio', 'planned_task_minutes'],
+  },
+  maintain_habit_quota: {
+    title: '维持习惯打卡',
+    action: '保持当前习惯打卡节奏，按配额完成每日安排。',
+    metrics: ['habit_checkins', 'habit_quota_done', 'habit_quota_expected', 'habit_quota_rate'],
+  },
+  close_review_loop: {
+    title: '补齐复盘闭环',
+    action: '在周末前集中完成草稿复盘并定稿，减少遗留。',
+    metrics: [
+      'review_final_days',
+      'review_final_rate',
+      'review_pending_days',
+      'review_draft_days',
+      'review_skipped_days',
+      'review_no_review_days',
+      'review_any_rate',
+    ],
+  },
+  clear_leftovers: {
+    title: '清理遗留事项',
+    action: '下周优先处理延期、取消和缺少时间记录的遗留事项。',
+    metrics: ['deferred_task_days', 'cancelled_task_days', 'tasks_without_time', 'ai_returned_events'],
+  },
+  keep_records: {
+    title: '保持记录习惯',
+    action: '继续按日记录任务与复盘，保持数据连续完整。',
+    metrics: ['recorded_days', 'time_recorded_rate', 'tasks_planned_days'],
+  },
+  review_ai_flow: {
+    title: '关注 AI 交付节奏',
+    action: '下周关注 AI 交付周期与退回记录，及时处理退回项。',
+    metrics: ['ai_archived_deliveries', 'ai_cycle_median_minutes', 'ai_returned_events'],
+  },
+};
+
 const rawSuggestionSchema = z
   .object({
-    title: z.string().trim().min(1, '建议标题不能为空').max(80, '建议标题不能超过 80 字'),
-    action: z.string().trim().min(1, '行动建议不能为空').max(600, '行动建议不能超过 600 字'),
+    action: z.enum(WEEKLY_ACTION_IDS, {
+      errorMap: () => ({ message: '行动建议须为允许的行动枚举值，不接受自由文本' }),
+    }),
     evidence: z
       .array(rawEvidenceSchema)
       .min(1, '每条建议至少需要 1 项证据')
@@ -153,11 +229,6 @@ const rawOutputSchema = z
 const NUMBER_TOLERANCE = 0.05;
 const MAX_VALIDATION_ISSUES = 10;
 const DEFAULT_PROVIDER_TIMEOUT_MS = 15_000;
-
-// 模型只能输出行动建议，不得自带数字或因果归因；事实与数值由服务端按证据模板填入。
-const UNBOUND_DIGIT_PATTERN = /[0-9０-９]/;
-const CAUSAL_PATTERN =
-  /(导致|造成|引起|因为|由于|归因|促使|使得|证明|必然|一定会|根源|带来|因此|所以|推动|影响|决定|全靠|都靠|多亏|归功|得益于|是因为|之所以|源于|致使|起因|功劳|原因|取决于|靠(?!近|谱))/g;
 
 // ---------- 指标目录 ----------
 
@@ -605,23 +676,24 @@ function describeEvidenceRef(ref: ResolvedEvidenceRef): string {
   return `${snapshot.label}本期（${formatInterval(snapshot.current_interval)}）较上期（${previousInterval}）变化 ${formatDelta(snapshot)}`;
 }
 
-function hasUnboundDigits(text: string): boolean {
-  return UNBOUND_DIGIT_PATTERN.test(text);
-}
-
-function findCausalWords(text: string): string[] {
-  const matches = text.match(CAUSAL_PATTERN) ?? [];
-  return [...new Set(matches)];
-}
-
-function endSentence(text: string): string {
-  return /[。！？.!?]$/.test(text) ? text : `${text}。`;
+function formatRawIssue(issue: z.ZodIssue): string {
+  const path = issue.path.join('.');
+  if (issue.code === 'unrecognized_keys') {
+    const message = `不接受自由文本或额外字段（${issue.keys.join('、')}）`;
+    return path ? `${path}：${message}` : message;
+  }
+  if (issue.code === 'invalid_enum_value') {
+    const message = '行动建议须为允许的行动枚举值，不接受自由文本';
+    return path ? `${path}：${message}` : message;
+  }
+  return path ? `${path}：${issue.message}` : issue.message;
 }
 
 /**
- * 校验模型输出：1–3 条结构化行动建议 + 证据引用。
- * 模型只提交 title / action / evidence（指标 + 范围），不得自带数字或因果归因；
- * 事实描述与数值完全由服务端按证据快照的指标、区间与单位填入，因此本周/上周数值对调无法通过。
+ * 校验模型输出：1–3 条行动建议，每条只包含行动枚举与证据引用。
+ * 模型不得输出标题、行动文案等自由文本（额外字段一律拒绝）；
+ * 标题、行动文案与事实描述全部由服务端按行动枚举与证据快照的指标、区间、单位生成，
+ * 因此中文数字、因果归因等自由文本无法进入展示与缓存流程。
  */
 export function validateWeeklySuggestions(input: {
   raw: unknown;
@@ -632,10 +704,7 @@ export function validateWeeklySuggestions(input: {
   const issues: string[] = [];
   const parsed = rawOutputSchema.safeParse(input.raw);
   if (!parsed.success) {
-    const mapped = parsed.error.issues.map((issue) => {
-      const path = issue.path.join('.');
-      return path ? `${path}：${issue.message}` : issue.message;
-    });
+    const mapped = parsed.error.issues.map(formatRawIssue);
     return { passed: false, issues: mapped.slice(0, MAX_VALIDATION_ISSUES), suggestions: [] };
   }
 
@@ -644,6 +713,7 @@ export function validateWeeklySuggestions(input: {
 
   parsed.data.suggestions.forEach((rawSuggestion, index) => {
     const prefix = `第 ${index + 1} 条建议`;
+    const preset = WEEKLY_ACTION_PRESETS[rawSuggestion.action];
     const evidenceByMetric = new Map<WeeklyMetricKey, WeeklyReportMetricSnapshot>();
     const resolvedByRef = new Map<string, ResolvedEvidenceRef>();
     let hasEvidenceIssue = false;
@@ -693,21 +763,20 @@ export function validateWeeklySuggestions(input: {
       issues.push(`${prefix}缺少有效证据`);
     }
 
-    const modelText = `${rawSuggestion.title} ${rawSuggestion.action}`;
-    if (hasUnboundDigits(rawSuggestion.title) || hasUnboundDigits(rawSuggestion.action)) {
-      issues.push(`${prefix}标题或行动建议含未绑定数字，数值须由服务端按证据生成`);
-    }
-    const causalWords = findCausalWords(modelText);
-    if (causalWords.length > 0) {
-      issues.push(`${prefix}含因果归因词「${causalWords.join('、')}」，请改为事实或行动建议`);
+    let primary: WeeklyReportMetricSnapshot | undefined;
+    if (!hasEvidenceIssue) {
+      primary = evidence.find((snapshot) => preset.metrics.includes(snapshot.metric));
+      if (primary === undefined) {
+        issues.push(`${prefix}的证据指标与行动 ${rawSuggestion.action} 不匹配`);
+      }
     }
 
-    if (evidence.length > 0 && resolvedByRef.size > 0) {
+    if (evidence.length > 0 && resolvedByRef.size > 0 && primary !== undefined) {
       const facts = [...resolvedByRef.values()].map(describeEvidenceRef).join('；');
       suggestions.push({
         id: `weekly-${input.weekStart}-s${index + 1}`,
-        title: rawSuggestion.title,
-        text: `${facts}。可尝试：${endSentence(rawSuggestion.action)}`,
+        title: `${preset.title}（${primary.label}）`,
+        text: `${facts}。可尝试：${preset.action}`,
         evidence,
       });
     }
@@ -746,19 +815,33 @@ async function findCachedWeeklyReport(
     .get(userId, weekStart);
 }
 
+const CACHED_SUGGESTION_CONTRACT = 2;
+
+/**
+ * 缓存只接受当前契约（服务端按行动枚举与证据生成的标题/文案）。
+ * 旧版可能存有模型自由文本的缓存视为未命中，由校验器重新生成。
+ */
 function parseCachedSuggestions(raw: string): WeeklyReportSuggestion[] | null {
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed) || parsed.length === 0) return null;
-    for (const item of parsed) {
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    if (record.version !== CACHED_SUGGESTION_CONTRACT) return null;
+    const list = record.suggestions;
+    if (!Array.isArray(list) || list.length === 0) return null;
+    for (const item of list) {
       if (typeof item !== 'object' || item === null) return null;
-      const record = item as Record<string, unknown>;
-      if (typeof record.id !== 'string' || typeof record.title !== 'string' || typeof record.text !== 'string') {
+      const suggestion = item as Record<string, unknown>;
+      if (
+        typeof suggestion.id !== 'string' ||
+        typeof suggestion.title !== 'string' ||
+        typeof suggestion.text !== 'string'
+      ) {
         return null;
       }
-      if (!Array.isArray(record.evidence) || record.evidence.length === 0) return null;
+      if (!Array.isArray(suggestion.evidence) || suggestion.evidence.length === 0) return null;
     }
-    return parsed as WeeklyReportSuggestion[];
+    return list as WeeklyReportSuggestion[];
   } catch {
     return null;
   }
@@ -803,7 +886,7 @@ async function saveWeeklyReportCache(
       input.channel,
       JSON.stringify(input.report),
       JSON.stringify(input.catalog),
-      JSON.stringify(input.suggestions),
+      JSON.stringify({ version: CACHED_SUGGESTION_CONTRACT, suggestions: input.suggestions }),
       input.generatedAt,
       now,
       now,

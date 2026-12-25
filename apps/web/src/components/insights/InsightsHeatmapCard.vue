@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { AlertCircle, ArrowRight, CalendarDays, RefreshCw, Sparkles } from 'lucide-vue-next';
 import { NButton, NSelect, NSkeleton, NTag } from 'naive-ui';
-import { computed } from 'vue';
+import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import {
+  addUtcDays,
   type AnnualHeatmapGrid,
   describeDayState,
   formatDurationMinutes,
@@ -65,6 +66,49 @@ const selectedDayMeta = computed(() => {
   };
 });
 
+const scrollContainerRef = ref<HTMLElement | null>(null);
+
+const activeFocusDate = computed<string>(() => {
+  if (props.grid.dayMap.has(props.selectedDate)) return props.selectedDate;
+  return `${props.year}-01-01`;
+});
+
+function scrollCellIntoHorizontalView(date: string, behavior: ScrollBehavior = 'auto'): void {
+  const container = scrollContainerRef.value;
+  if (!container) return;
+  const btn = container.querySelector<HTMLElement>(`[data-date="${date}"]`);
+  if (!btn) return;
+  const containerRect = container.getBoundingClientRect();
+  const btnRect = btn.getBoundingClientRect();
+  if (btnRect.width === 0 || containerRect.width === 0) return;
+  const padding = 28;
+  if (btnRect.left < containerRect.left + padding) {
+    const delta = btnRect.left - (containerRect.left + padding);
+    container.scrollTo({ left: Math.max(0, container.scrollLeft + delta), behavior });
+  } else if (btnRect.right > containerRect.right - padding) {
+    const delta = btnRect.right - (containerRect.right - padding);
+    container.scrollTo({ left: container.scrollLeft + delta, behavior });
+  }
+}
+
+watch(
+  () => [props.loading, props.year, props.selectedDate] as const,
+  ([isLoading, , date]) => {
+    if (isLoading || !date) return;
+    void nextTick(() => {
+      scrollCellIntoHorizontalView(date);
+    });
+  },
+);
+
+onMounted(() => {
+  if (!props.loading && props.selectedDate) {
+    void nextTick(() => {
+      scrollCellIntoHorizontalView(props.selectedDate);
+    });
+  }
+});
+
 function handleCellClick(cell: HeatmapCell): void {
   if (cell.pad || !cell.date) return;
   if (props.selectedDate === cell.date) {
@@ -72,6 +116,54 @@ function handleCellClick(cell: HeatmapCell): void {
   } else {
     emit('select-date', cell.date);
   }
+}
+
+function handleCellKeydown(e: KeyboardEvent, cell: HeatmapCell): void {
+  if (cell.pad || !cell.date) return;
+  const minDate = `${props.year}-01-01`;
+  const maxDate = `${props.year}-12-31`;
+  let nextDate: string | null = null;
+
+  switch (e.key) {
+    case 'ArrowUp':
+      nextDate = addUtcDays(cell.date, -1);
+      break;
+    case 'ArrowDown':
+      nextDate = addUtcDays(cell.date, 1);
+      break;
+    case 'ArrowLeft':
+      nextDate = addUtcDays(cell.date, -7);
+      break;
+    case 'ArrowRight':
+      nextDate = addUtcDays(cell.date, 7);
+      break;
+    case 'Home':
+      nextDate = minDate;
+      break;
+    case 'End':
+      nextDate = maxDate;
+      break;
+    case 'Enter':
+    case ' ':
+      e.preventDefault();
+      emit('open-day', cell.date);
+      return;
+    default:
+      return;
+  }
+
+  e.preventDefault();
+  if (nextDate < minDate) nextDate = minDate;
+  if (nextDate > maxDate) nextDate = maxDate;
+  emit('select-date', nextDate);
+
+  void nextTick(() => {
+    scrollCellIntoHorizontalView(nextDate);
+    const target = scrollContainerRef.value?.querySelector<HTMLButtonElement>(
+      `[data-date="${nextDate}"]`,
+    );
+    target?.focus();
+  });
 }
 
 function handleJumpLeapDay(): void {
@@ -151,7 +243,10 @@ function handleJumpLeapDay(): void {
 
     <!-- Calendar Grid -->
     <template v-else>
-      <div class="heatmap-scroll">
+      <div class="hm-touch-hint">
+        左右滑动查看全年 · 点按选中日期，再次点按查看明细（键盘方向键可移动，回车打开明细）
+      </div>
+      <div ref="scrollContainerRef" class="heatmap-scroll">
         <div
           class="heatmap-inner"
           :style="{ '--hm-weeks-count': String(grid.weeksCount) }"
@@ -200,12 +295,14 @@ function handleJumpLeapDay(): void {
                       selected: cell.date === selectedDate,
                       'is-leap-day': cell.isLeapDay,
                     }"
+                    :tabindex="cell.date === activeFocusDate ? 0 : -1"
                     :data-state="cell.visualState"
                     :data-date="cell.date"
                     :title="cell.ariaLabel"
                     :aria-label="cell.ariaLabel"
                     :aria-pressed="cell.date === selectedDate"
                     @click="handleCellClick(cell)"
+                    @keydown="handleCellKeydown($event, cell)"
                   />
                 </template>
               </div>
@@ -397,11 +494,18 @@ function handleJumpLeapDay(): void {
   color: var(--text-secondary);
 }
 
+.hm-touch-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+
 .heatmap-scroll {
   width: 100%;
   overflow-x: auto;
   padding-bottom: 6px;
   -webkit-overflow-scrolling: touch;
+  touch-action: pan-x pan-y;
 }
 
 .heatmap-inner {
@@ -635,6 +739,31 @@ function handleJumpLeapDay(): void {
 
   .card-tools {
     width: 100%;
+  }
+
+  .card-tools .segmented-control {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+  }
+
+  .heatmap-inner {
+    min-width: 860px;
+  }
+
+  .hm-weekdays {
+    grid-template-rows: repeat(7, 14px);
+    line-height: 14px;
+  }
+
+  .hm-col {
+    grid-template-rows: repeat(7, 14px);
+  }
+
+  .hm-cell {
+    height: 14px;
+    min-width: 13px;
+    border-radius: 3px;
   }
 
   .hm-selected-bar {

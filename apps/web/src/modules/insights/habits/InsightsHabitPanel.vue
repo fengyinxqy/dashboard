@@ -19,7 +19,7 @@ import {
   X,
 } from 'lucide-vue-next';
 import { NButton, NEmpty, NSkeleton, NTag } from 'naive-ui';
-import { computed, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { computeHabitInsightsFromApiPayload, loadHabitInsightsFromApi } from './adapter';
 import { computeHabitInsights } from './engine';
 import type {
@@ -49,6 +49,9 @@ const props = withDefaults(
     /** 外部受控加载与错误态 */
     loading?: boolean;
     errorMessage?: string | null;
+    /** 可选外部初始/受控筛选与选中习惯（用于返回页面时保持状态） */
+    habitFilter?: 'all' | 'active';
+    selectedHabitId?: string | null;
   }>(),
   {
     result: null,
@@ -60,6 +63,8 @@ const props = withDefaults(
     autoLoad: false,
     loading: false,
     errorMessage: null,
+    habitFilter: undefined,
+    selectedHabitId: undefined,
   },
 );
 
@@ -68,20 +73,51 @@ const emit = defineEmits<{
   'select-day': [date: string];
   /** 重试加载回调 */
   retry: [];
+  'update:habitFilter': [filter: 'all' | 'active'];
+  'update:calendarMode': [mode: '14d' | '28d' | 'period'];
+  'update:selectedHabitId': [habitId: string | null];
 }>();
 
 const WEEKDAY_HEADERS = ['一', '二', '三', '四', '五', '六', '日'] as const;
 
+function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException
+    ? err.name === 'AbortError'
+    : err instanceof Error && err.name === 'AbortError';
+}
+
+function buildHabitQueryKey(q: HabitInsightsQuery): string {
+  const base = q.period === 'custom' ? `custom:${q.start ?? ''}:${q.end ?? ''}` : q.period;
+  return `${base}:${q.calendar_mode ?? '14d'}`;
+}
+
 const internalLoading = ref(false);
 const internalError = ref<string | null>(null);
 const loadedResult = ref<HabitInsightsResult | null>(null);
-const habitFilter = ref<'all' | 'active'>('all');
+const loadedQueryKey = ref<string | null>(null);
+const habitFilter = ref<'all' | 'active'>(props.habitFilter ?? 'all');
 const calendarMode = ref<'14d' | '28d' | 'period'>(props.query.calendar_mode ?? '14d');
-const selectedHabitId = ref<string | null>(null);
+const selectedHabitId = ref<string | null>(props.selectedHabitId ?? null);
 const selectedCalendarDate = ref<string | null>(null);
 const auditExpanded = ref(false);
+const calGridRef = ref<HTMLElement | null>(null);
 
 let loadSeq = 0;
+let abortController: AbortController | null = null;
+
+watch(
+  () => props.habitFilter,
+  (next) => {
+    if (next && next !== habitFilter.value) habitFilter.value = next;
+  },
+);
+
+watch(
+  () => props.selectedHabitId,
+  (next) => {
+    if (next !== undefined && next !== selectedHabitId.value) selectedHabitId.value = next;
+  },
+);
 
 watch(
   () => props.query.calendar_mode,
@@ -97,17 +133,33 @@ const effectiveQuery = computed<HabitInsightsQuery>(() => ({
   calendar_mode: calendarMode.value,
 }));
 
+const activeQueryKey = computed(() => buildHabitQueryKey(effectiveQuery.value));
+
 async function fetchFromApi(): Promise<void> {
   if (!props.autoLoad) return;
+  const reqKey = activeQueryKey.value;
+  abortController?.abort();
+  abortController = new AbortController();
+  const signal = abortController.signal;
   const seq = ++loadSeq;
+
+  if (loadedQueryKey.value !== reqKey) {
+    loadedResult.value = null;
+    loadedQueryKey.value = null;
+  }
   internalLoading.value = true;
   internalError.value = null;
   try {
-    const res = await loadHabitInsightsFromApi(effectiveQuery.value, props.periodResponse);
-    if (seq !== loadSeq) return;
+    const res = await loadHabitInsightsFromApi(effectiveQuery.value, props.periodResponse, signal);
+    if (seq !== loadSeq || signal.aborted) return;
     loadedResult.value = res;
+    loadedQueryKey.value = reqKey;
   } catch (err) {
-    if (seq !== loadSeq) return;
+    if (seq !== loadSeq || isAbortError(err)) return;
+    if (loadedQueryKey.value !== reqKey) {
+      loadedResult.value = null;
+      loadedQueryKey.value = null;
+    }
     internalError.value = err instanceof Error ? err.message : '加载习惯统计失败';
   } finally {
     if (seq === loadSeq) internalLoading.value = false;
@@ -131,6 +183,10 @@ watch(
   { immediate: true },
 );
 
+onBeforeUnmount(() => {
+  abortController?.abort();
+});
+
 const computedResult = computed<HabitInsightsResult | null>(() => {
   if (props.result) return props.result;
   if (props.habits) {
@@ -143,7 +199,8 @@ const computedResult = computed<HabitInsightsResult | null>(() => {
       effectiveQuery.value,
     );
   }
-  return loadedResult.value;
+  if (!loadedResult.value) return null;
+  return loadedQueryKey.value === activeQueryKey.value ? loadedResult.value : null;
 });
 
 const isLoading = computed(() => props.loading || internalLoading.value);
@@ -284,8 +341,71 @@ function handleRetry(): void {
   emit('retry');
 }
 
+function setHabitFilter(next: 'all' | 'active'): void {
+  habitFilter.value = next;
+  emit('update:habitFilter', next);
+}
+
+function setCalendarMode(next: '14d' | '28d' | 'period'): void {
+  calendarMode.value = next;
+  emit('update:calendarMode', next);
+}
+
+function selectHabit(habitId: string): void {
+  selectedHabitId.value = habitId;
+  emit('update:selectedHabitId', habitId);
+}
+
+function handleHabitFilterKeydown(e: KeyboardEvent, current: 'all' | 'active'): void {
+  const order: Array<'all' | 'active'> = ['all', 'active'];
+  const idx = order.indexOf(current);
+  if (idx < 0) return;
+  let nextIdx: number | null = null;
+  if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') nextIdx = (idx + 1) % order.length;
+  else if (e.key === 'Home') nextIdx = 0;
+  else if (e.key === 'End') nextIdx = order.length - 1;
+  if (nextIdx === null) return;
+  e.preventDefault();
+  setHabitFilter(order[nextIdx]!);
+  const tablist = (e.currentTarget as HTMLElement | null)?.closest('[role="tablist"]');
+  const buttons = tablist?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+  buttons?.[nextIdx]?.focus();
+}
+
 function handleSelectDay(cell: HabitCalendarCell): void {
   selectedCalendarDate.value = cell.date;
+}
+
+function handleCalendarCellKeydown(e: KeyboardEvent, idx: number, cell: HabitCalendarCell): void {
+  const cells = activeHabit.value?.calendar ?? [];
+  if (cells.length === 0) return;
+  let nextIdx: number | null = null;
+  if (e.key === 'ArrowRight') nextIdx = Math.min(cells.length - 1, idx + 1);
+  else if (e.key === 'ArrowLeft') nextIdx = Math.max(0, idx - 1);
+  else if (e.key === 'ArrowDown') nextIdx = Math.min(cells.length - 1, idx + 7);
+  else if (e.key === 'ArrowUp') nextIdx = Math.max(0, idx - 7);
+  else if (e.key === 'Home') nextIdx = 0;
+  else if (e.key === 'End') nextIdx = cells.length - 1;
+  else if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    if (selectedCalendarDate.value === cell.date) {
+      handleOpenDayDetail(cell.date);
+    } else {
+      handleSelectDay(cell);
+    }
+    return;
+  }
+  if (nextIdx === null || nextIdx === idx) return;
+  e.preventDefault();
+  const nextCell = cells[nextIdx];
+  if (!nextCell) return;
+  selectedCalendarDate.value = nextCell.date;
+  void nextTick(() => {
+    const targetBtn = calGridRef.value?.querySelector<HTMLButtonElement>(
+      `[data-cal-date="${nextCell.date}"]`,
+    );
+    targetBtn?.focus();
+  });
 }
 
 function handleOpenDayDetail(date: string): void {
@@ -514,7 +634,9 @@ function handleOpenDayDetail(date: string): void {
             :class="{ active: habitFilter === 'all' }"
             role="tab"
             :aria-selected="habitFilter === 'all'"
-            @click="habitFilter = 'all'"
+            :tabindex="habitFilter === 'all' ? 0 : -1"
+            @click="setHabitFilter('all')"
+            @keydown="handleHabitFilterKeydown($event, 'all')"
           >
             全部习惯 ({{ computedResult.items.length }})
           </button>
@@ -524,7 +646,9 @@ function handleOpenDayDetail(date: string): void {
             :class="{ active: habitFilter === 'active' }"
             role="tab"
             :aria-selected="habitFilter === 'active'"
-            @click="habitFilter = 'active'"
+            :tabindex="habitFilter === 'active' ? 0 : -1"
+            @click="setHabitFilter('active')"
+            @keydown="handleHabitFilterKeydown($event, 'active')"
           >
             仅活跃 ({{ computedResult.summary.active_habits_count }})
           </button>
@@ -560,7 +684,7 @@ function handleOpenDayDetail(date: string): void {
             'is-archived': item.archived,
           }"
           :aria-pressed="activeHabit?.id === item.id"
-          @click="selectedHabitId = item.id"
+          @click="selectHabit(item.id)"
         >
           <div class="habit-card-top">
             <div class="habit-card-title-wrap">
@@ -689,7 +813,7 @@ function handleOpenDayDetail(date: string): void {
               class="segmented-btn"
               :class="{ active: calendarMode === '14d' }"
               :aria-pressed="calendarMode === '14d'"
-              @click="calendarMode = '14d'"
+              @click="setCalendarMode('14d')"
             >
               近 14 天
             </button>
@@ -698,7 +822,7 @@ function handleOpenDayDetail(date: string): void {
               class="segmented-btn"
               :class="{ active: calendarMode === '28d' }"
               :aria-pressed="calendarMode === '28d'"
-              @click="calendarMode = '28d'"
+              @click="setCalendarMode('28d')"
             >
               近 28 天
             </button>
@@ -707,7 +831,7 @@ function handleOpenDayDetail(date: string): void {
               class="segmented-btn"
               :class="{ active: calendarMode === 'period' }"
               :aria-pressed="calendarMode === 'period'"
-              @click="calendarMode = 'period'"
+              @click="setCalendarMode('period')"
             >
               当前周期
             </button>
@@ -747,9 +871,9 @@ function handleOpenDayDetail(date: string): void {
           <span v-for="wd in WEEKDAY_HEADERS" :key="wd">周{{ wd }}</span>
         </div>
 
-        <div class="habit-cal-grid tabular-nums" role="grid" aria-label="单习惯逐日打卡状态">
+        <div ref="calGridRef" class="habit-cal-grid tabular-nums" role="grid" aria-label="单习惯逐日打卡状态">
           <button
-            v-for="cell in activeHabit.calendar"
+            v-for="(cell, cellIdx) in activeHabit.calendar"
             :key="cell.date"
             type="button"
             class="habit-day-pill"
@@ -759,9 +883,12 @@ function handleOpenDayDetail(date: string): void {
               'is-outside-period': !cell.in_selected_period,
             }"
             :data-h="cell.state"
+            :data-cal-date="cell.date"
+            :tabindex="selectedCalendarDate === cell.date ? 0 : -1"
             :aria-pressed="selectedCalendarDate === cell.date"
             :aria-label="`${cell.date} ${cell.weekday_label}：${cellShortLabel(cell.state)}。${cell.note}`"
             @click="handleSelectDay(cell)"
+            @keydown="handleCalendarCellKeydown($event, cellIdx, cell)"
           >
             <span class="habit-day-date">{{ cell.date.slice(5) }}</span>
             <span class="habit-day-status">

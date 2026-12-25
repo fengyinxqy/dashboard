@@ -56,6 +56,14 @@ export const useInsightsStore = defineStore('insights', () => {
   const detailsExpanded = ref(false);
   const activeDetailTab = ref<InsightsDetailTabId>('time');
 
+  // ---- Child module UI state persisted across SPA route transitions (return state) ----
+  const timeTaskFilter = ref<'all' | 'timed' | 'untimed' | 'attention'>('all');
+  const habitFilter = ref<'all' | 'active'>('all');
+  const habitCalendarMode = ref<'14d' | '28d' | 'period'>('14d');
+  const selectedHabitId = ref<string | null>(null);
+  const lastScrollY = ref<number>(0);
+  const hasVisited = ref(false);
+
   // ---- Request race-condition guards ----
   let periodReqSeq = 0;
   let periodAbort: AbortController | null = null;
@@ -230,9 +238,10 @@ export const useInsightsStore = defineStore('insights', () => {
   }
 
   async function selectPeriod(key: InsightsPeriodKey): Promise<void> {
-    if (periodKey.value === key && activePeriodData.value) return;
+    if (periodKey.value === key && activePeriodData.value && !periodError.value) return;
     periodKey.value = key;
     customValidationError.value = null;
+    periodError.value = null;
     if (key === 'custom') {
       // Populate defaults from current serverToday if empty
       if (!customStart.value || !customEnd.value) {
@@ -248,12 +257,51 @@ export const useInsightsStore = defineStore('insights', () => {
   async function applyCustomRange(start: string, end: string): Promise<boolean> {
     const err = validateCustomDateRange(start, end);
     customValidationError.value = err;
-    if (err) return false;
+    if (err) {
+      periodError.value = null;
+      return false;
+    }
     periodKey.value = 'custom';
     customStart.value = start;
     customEnd.value = end;
     await fetchPeriod({ force: true });
     return true;
+  }
+
+  function hydrateFromRouteQuery(query: Record<string, unknown>): void {
+    const rawPeriod = typeof query.period === 'string' ? query.period : null;
+    if (
+      rawPeriod === 'this_week' ||
+      rawPeriod === 'last_7d' ||
+      rawPeriod === 'last_30d' ||
+      rawPeriod === 'custom'
+    ) {
+      periodKey.value = rawPeriod;
+      if (rawPeriod === 'custom') {
+        const s = typeof query.start === 'string' ? query.start : '';
+        const e = typeof query.end === 'string' ? query.end : '';
+        if (validateCustomDateRange(s, e) === null) {
+          customStart.value = s;
+          customEnd.value = e;
+        }
+      }
+    }
+
+    const rawYear = typeof query.year === 'string' ? Number(query.year) : NaN;
+    if (Number.isInteger(rawYear) && rawYear >= 1970 && rawYear <= 2100) {
+      heatmapYear.value = rawYear;
+    }
+
+    const rawTab = typeof query.tab === 'string' ? query.tab : null;
+    if (rawTab === 'time' || rawTab === 'habits' || rawTab === 'ai') {
+      activeDetailTab.value = rawTab;
+    }
+
+    if (query.details === '1') {
+      detailsExpanded.value = true;
+    } else if (query.details === '0') {
+      detailsExpanded.value = false;
+    }
   }
 
   async function selectHeatmapYear(year: number, preferredDate?: string): Promise<void> {
@@ -334,6 +382,12 @@ export const useInsightsStore = defineStore('insights', () => {
     aiExpanded,
     detailsExpanded,
     activeDetailTab,
+    timeTaskFilter,
+    habitFilter,
+    habitCalendarMode,
+    selectedHabitId,
+    lastScrollY,
+    hasVisited,
 
     // getters
     activeQuery,
@@ -364,5 +418,6 @@ export const useInsightsStore = defineStore('insights', () => {
     toggleReportExpanded,
     toggleAiExpanded,
     toggleDetailsExpanded,
+    hydrateFromRouteQuery,
   };
 });

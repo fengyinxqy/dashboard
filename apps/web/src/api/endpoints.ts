@@ -264,12 +264,18 @@ export const api = {
   },
 
   // Habits
-  listHabits(params?: {
-    from?: string;
-    to?: string;
-    include_archived?: boolean;
-  }): Promise<HabitWithStats[]> {
-    return request<HabitWithStats[]>(`/api/habits${buildQuery(params)}`);
+  listHabits(
+    params?: {
+      from?: string;
+      to?: string;
+      include_archived?: boolean;
+    },
+    signal?: AbortSignal,
+  ): Promise<HabitWithStats[]> {
+    return request<HabitWithStats[]>(
+      `/api/habits${buildQuery(params)}`,
+      signal ? { signal } : undefined,
+    );
   },
   createHabit(input: HabitCreateInput): Promise<Habit> {
     return request<Habit>('/api/habits', {
@@ -544,8 +550,11 @@ export const api = {
   },
 
   // Daily Reviews
-  getDailyReview(date: string): Promise<DailyReviewResponse> {
-    return request<DailyReviewResponse>(`/api/daily-reviews/${encodeURIComponent(date)}`);
+  getDailyReview(date: string, signal?: AbortSignal): Promise<DailyReviewResponse> {
+    return request<DailyReviewResponse>(
+      `/api/daily-reviews/${encodeURIComponent(date)}`,
+      signal ? { signal } : undefined,
+    );
   },
   updateDailyReview(date: string, input: DailyReviewUpdateInput): Promise<DailyReviewResponse> {
     return request<DailyReviewResponse>(`/api/daily-reviews/${encodeURIComponent(date)}`, {

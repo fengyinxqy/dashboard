@@ -1,14 +1,20 @@
-import type { InsightsPeriodKey, InsightsPeriodResponse } from '@dashboard/shared';
+import type {
+  InsightsPeriodKey,
+  InsightsPeriodQuery,
+  InsightsPeriodResponse,
+} from '@dashboard/shared';
 import { type Component, markRaw, reactive } from 'vue';
 
 export type InsightsDetailTabId = 'time' | 'habits' | 'ai';
 
 export interface InsightsModuleContext {
   periodKey: InsightsPeriodKey;
+  query: InsightsPeriodQuery;
   periodResponse: InsightsPeriodResponse | null;
   periodLoading: boolean;
   periodError: string | null;
   heatmapYear: number;
+  selectedDate: string;
   openDayDrawer: (date: string) => void;
   retryPeriod: () => void;
   jumpToDetailTab: (tabId: InsightsDetailTabId) => void;

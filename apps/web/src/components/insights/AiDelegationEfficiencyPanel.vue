@@ -36,11 +36,14 @@ const props = withDefaults(
     initialData?: InsightsAiDelegationsResponse | null;
     /** 为 false 时不发请求（纯展示静态注入数据时使用） */
     autoFetch?: boolean;
+    /** 嵌入到 InsightsView 单卡片趋势明细容器中时去除重复外框 */
+    embedded?: boolean;
   }>(),
   {
     period: 'this_week',
     initialData: null,
     autoFetch: true,
+    embedded: false,
   },
 );
 
@@ -66,7 +69,8 @@ const CYCLE_REASON_TEXT: Record<InsightsAiCycleUnavailableReason, string> = {
   invalid_timestamps: '时间戳缺失或倒挂，已跳过',
 };
 
-const data = ref<InsightsAiDelegationsResponse | null>(props.initialData);
+const rawData = ref<InsightsAiDelegationsResponse | null>(props.initialData);
+const loadedQueryKey = ref<string | null>(props.initialData ? 'initial' : null);
 const loading = ref(false);
 const error = ref<string | null>(null);
 let requestSeq = 0;
@@ -78,19 +82,43 @@ const query = computed<InsightsPeriodQuery>(() => ({
   end: props.period === 'custom' ? props.end : undefined,
 }));
 
+const activeQueryKey = computed(() =>
+  query.value.period === 'custom'
+    ? `custom:${query.value.start ?? ''}:${query.value.end ?? ''}`
+    : query.value.period,
+);
+
+const data = computed<InsightsAiDelegationsResponse | null>(() => {
+  if (props.initialData) return props.initialData;
+  if (!rawData.value) return null;
+  return loadedQueryKey.value === activeQueryKey.value ? rawData.value : null;
+});
+
 async function load(): Promise<void> {
   if (!props.autoFetch) return;
+  const reqKey = activeQueryKey.value;
   controller?.abort();
   controller = new AbortController();
   const seq = ++requestSeq;
+  if (loadedQueryKey.value !== reqKey) {
+    rawData.value = null;
+    loadedQueryKey.value = null;
+  }
   loading.value = true;
   error.value = null;
   try {
     const response = await fetchInsightsAiDelegations(query.value, controller.signal);
-    if (seq === requestSeq) data.value = response;
+    if (seq === requestSeq) {
+      rawData.value = response;
+      loadedQueryKey.value = reqKey;
+    }
   } catch (err) {
     if (seq !== requestSeq) return;
     if (err instanceof DOMException && err.name === 'AbortError') return;
+    if (loadedQueryKey.value !== reqKey) {
+      rawData.value = null;
+      loadedQueryKey.value = null;
+    }
     error.value = err instanceof Error ? err.message : '加载 AI 委派洞察失败';
   } finally {
     if (seq === requestSeq) loading.value = false;
@@ -246,14 +274,14 @@ function itemNote(item: InsightsAiDelegationItem): string {
 
 <template>
   <section
-    class="ai-insight surface-card"
-    :class="{ 'is-loading': loading }"
+    class="ai-insight"
+    :class="{ 'surface-card': !embedded, 'is-embedded': embedded, 'is-loading': loading }"
     :aria-busy="loading"
     aria-label="AI 委派效率与交付记录"
   >
     <header class="ai-insight__header">
       <div>
-        <div class="ai-insight__eyebrow">
+        <div v-if="!embedded" class="ai-insight__eyebrow">
           <Sparkles :size="14" />
           <span>洞察 07</span>
         </div>
@@ -529,6 +557,12 @@ function itemNote(item: InsightsAiDelegationItem): string {
   flex-direction: column;
   gap: var(--section-gap);
   padding: var(--card-pad-y) var(--card-pad-x);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ai-insight.is-embedded {
+  padding: 0;
 }
 
 .ai-insight.is-loading {

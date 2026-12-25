@@ -9,8 +9,8 @@ import {
   RefreshCw,
 } from 'lucide-vue-next';
 import { NButton, NDatePicker, NSpin, NTag } from 'naive-ui';
-import { computed, onMounted, ref, watch } from 'vue';
-import { useRouter } from 'vue-router';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router';
 import InsightsDayDrawer from '@/components/insights/InsightsDayDrawer.vue';
 import InsightsHeatmapCard from '@/components/insights/InsightsHeatmapCard.vue';
 import InsightsKpiSummary from '@/components/insights/InsightsKpiSummary.vue';
@@ -29,6 +29,7 @@ import { describeComparisonReasons } from '@/utils/insights';
 
 ensureInsightsModulesBootstrapped();
 
+const route = useRoute();
 const router = useRouter();
 const store = useInsightsStore();
 
@@ -108,10 +109,12 @@ const coverageNote = computed(() => {
 
 const moduleContext = computed<InsightsModuleContext>(() => ({
   periodKey: store.periodKey,
+  query: store.activeQuery,
   periodResponse: store.activePeriodData,
   periodLoading: store.periodLoading,
   periodError: store.periodError,
   heatmapYear: store.heatmapYear,
+  selectedDate: store.selectedHeatmapDate,
   openDayDrawer: (date: string) => {
     void store.openDayDrawer(date);
   },
@@ -171,8 +174,121 @@ function handleSelectDetailTab(tabId: InsightsDetailTabId): void {
   store.detailsExpanded = true;
 }
 
-onMounted(() => {
-  void store.init();
+function handlePeriodKeydown(e: KeyboardEvent, idx: number): void {
+  const count = periodOptions.length;
+  let nextIdx: number | null = null;
+  if (e.key === 'ArrowRight') nextIdx = (idx + 1) % count;
+  else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + count) % count;
+  else if (e.key === 'Home') nextIdx = 0;
+  else if (e.key === 'End') nextIdx = count - 1;
+  if (nextIdx === null) return;
+  e.preventDefault();
+  const nextOpt = periodOptions[nextIdx];
+  if (!nextOpt) return;
+  handleSelectPeriod(nextOpt.key);
+  const tablist = (e.currentTarget as HTMLElement | null)?.closest('[role="tablist"]');
+  const buttons = tablist?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+  buttons?.[nextIdx]?.focus();
+}
+
+function handleDetailTabKeydown(e: KeyboardEvent, idx: number): void {
+  const tabs = detailTabs.value;
+  if (tabs.length === 0) return;
+  let nextIdx: number | null = null;
+  if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+  else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+  else if (e.key === 'Home') nextIdx = 0;
+  else if (e.key === 'End') nextIdx = tabs.length - 1;
+  if (nextIdx === null) return;
+  e.preventDefault();
+  const nextTab = tabs[nextIdx];
+  if (!nextTab) return;
+  handleSelectDetailTab(nextTab.id);
+  const tablist = (e.currentTarget as HTMLElement | null)?.closest('[role="tablist"]');
+  const buttons = tablist?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+  buttons?.[nextIdx]?.focus();
+}
+
+function buildSyncedQuery(): Record<string, string> {
+  const q: Record<string, string> = {};
+  if (store.periodKey !== 'this_week') {
+    q.period = store.periodKey;
+  }
+  if (store.periodKey === 'custom') {
+    q.start = store.customStart;
+    q.end = store.customEnd;
+  }
+  q.year = String(store.heatmapYear);
+  if (store.detailsExpanded) {
+    q.details = '1';
+    q.tab = store.activeDetailTab;
+  }
+  return q;
+}
+
+function syncUrlQuery(): void {
+  if (route.path !== '/insights') return;
+  const next = buildSyncedQuery();
+  const cur = route.query;
+  const keys = new Set([...Object.keys(next), ...Object.keys(cur)]);
+  let changed = false;
+  for (const k of keys) {
+    if (String(cur[k] ?? '') !== String(next[k] ?? '')) {
+      changed = true;
+      break;
+    }
+  }
+  if (changed) {
+    void router.replace({ path: '/insights', query: next });
+  }
+}
+
+watch(
+  () => [
+    store.periodKey,
+    store.customStart,
+    store.customEnd,
+    store.heatmapYear,
+    store.detailsExpanded,
+    store.activeDetailTab,
+  ],
+  () => {
+    if (store.hasVisited) {
+      syncUrlQuery();
+    }
+  },
+);
+
+function saveScrollPosition(): void {
+  if (typeof window !== 'undefined') {
+    store.lastScrollY = window.scrollY;
+  }
+}
+
+onBeforeRouteLeave(() => {
+  saveScrollPosition();
+  store.closeDayDrawer();
+});
+
+onBeforeUnmount(() => {
+  saveScrollPosition();
+});
+
+onMounted(async () => {
+  const hasUrlParams = Object.keys(route.query).length > 0;
+  if (!store.hasVisited && hasUrlParams) {
+    store.hydrateFromRouteQuery(route.query as Record<string, unknown>);
+  }
+  const returning = store.hasVisited;
+  store.hasVisited = true;
+  draftStart.value = store.customStart;
+  draftEnd.value = store.customEnd;
+  syncUrlQuery();
+  await store.init();
+  if (returning && store.lastScrollY > 0 && typeof window !== 'undefined') {
+    await nextTick();
+    window.scrollTo({ top: store.lastScrollY, behavior: 'auto' });
+  }
 });
 </script>
 
@@ -193,14 +309,16 @@ onMounted(() => {
       <div class="filter-controls">
         <div class="segmented-control" role="tablist" aria-label="统一时间区间筛选">
           <button
-            v-for="opt in periodOptions"
+            v-for="(opt, optIdx) in periodOptions"
             :key="opt.key"
             type="button"
             role="tab"
             class="segmented-btn"
             :class="{ active: store.periodKey === opt.key }"
             :aria-selected="store.periodKey === opt.key"
+            :tabindex="store.periodKey === opt.key ? 0 : -1"
             @click="handleSelectPeriod(opt.key)"
+            @keydown="handlePeriodKeydown($event, optIdx)"
           >
             {{ opt.label }}
           </button>
@@ -409,14 +527,18 @@ onMounted(() => {
           <h2 class="details-title">趋势与明细分析</h2>
           <div class="segmented-control" role="tablist" aria-label="分析维度切换">
             <button
-              v-for="tab in detailTabs"
+              v-for="(tab, tabIdx) in detailTabs"
               :key="tab.id"
+              :id="`insights-tab-${tab.id}`"
               type="button"
               role="tab"
               class="segmented-btn"
               :class="{ active: store.activeDetailTab === tab.id }"
               :aria-selected="store.activeDetailTab === tab.id"
+              :tabindex="store.activeDetailTab === tab.id ? 0 : -1"
+              aria-controls="insights-deep-dive-panel"
               @click="handleSelectDetailTab(tab.id)"
+              @keydown="handleDetailTabKeydown($event, tabIdx)"
             >
               {{ tab.label }}
             </button>
@@ -427,6 +549,7 @@ onMounted(() => {
           size="small"
           quaternary
           :aria-expanded="store.detailsExpanded"
+          aria-controls="insights-deep-dive-panel"
           @click="store.toggleDetailsExpanded()"
         >
           <template #icon>
@@ -437,7 +560,13 @@ onMounted(() => {
         </NButton>
       </div>
 
-      <div v-if="store.detailsExpanded && activeTabEntry" class="details-body">
+      <div
+        v-if="store.detailsExpanded && activeTabEntry"
+        id="insights-deep-dive-panel"
+        role="tabpanel"
+        :aria-labelledby="`insights-tab-${activeTabEntry.id}`"
+        class="details-body"
+      >
         <InsightsModuleBoundary :module-name="activeTabEntry.label">
           <component
             :is="activeTabEntry.component"
@@ -696,6 +825,14 @@ onMounted(() => {
     width: 100%;
     display: grid;
     grid-template-columns: repeat(3, 1fr);
+  }
+
+  .details-header {
+    padding: 12px;
+  }
+
+  .details-body {
+    padding: 12px;
   }
 }
 </style>

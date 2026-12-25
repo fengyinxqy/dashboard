@@ -35,6 +35,15 @@ import {
 } from './formatters';
 import TaskExecutionDetailDrawer from './TaskExecutionDetailDrawer.vue';
 
+type TaskFilterKey = 'all' | 'timed' | 'untimed' | 'attention';
+const TASK_FILTER_ORDER: readonly TaskFilterKey[] = ['all', 'timed', 'untimed', 'attention'];
+
+function buildQueryKey(query: InsightsPeriodQuery): string {
+  return query.period === 'custom'
+    ? `custom:${query.start ?? ''}:${query.end ?? ''}`
+    : query.period;
+}
+
 const props = withDefaults(
   defineProps<{
     /** 查询参数；未传入 data 时自动请求 GET /api/insights/time-execution */
@@ -44,6 +53,8 @@ const props = withDefaults(
     loading?: boolean;
     error?: string | null;
     selectedDate?: string | null;
+    /** 可选外部受控/初始任务筛选状态（用于跨页面返回时保持状态） */
+    taskFilter?: TaskFilterKey;
   }>(),
   {
     query: () => ({ period: 'this_week' }),
@@ -51,12 +62,14 @@ const props = withDefaults(
     loading: false,
     error: null,
     selectedDate: null,
+    taskFilter: undefined,
   },
 );
 
 const emit = defineEmits<{
   'select-date': [date: string];
   'select-task': [task: InsightsTaskExecutionRow];
+  'update:taskFilter': [filter: TaskFilterKey];
   retry: [];
 }>();
 
@@ -64,15 +77,20 @@ const instance = getCurrentInstance();
 const router = (instance?.appContext.config.globalProperties.$router ?? null) as Router | null;
 
 const internalData = ref<InsightsTimeExecutionResponse | null>(null);
+const loadedQueryKey = ref<string | null>(null);
 const internalLoading = ref(false);
 const internalError = ref<string | null>(null);
 let abortController: AbortController | null = null;
+let requestSeq = 0;
 
 const isControlled = computed(() => props.data !== undefined);
+const activeQueryKey = computed(() => buildQueryKey(props.query));
 
-const activeData = computed<InsightsTimeExecutionResponse | null>(() =>
-  isControlled.value ? (props.data ?? null) : internalData.value,
-);
+const activeData = computed<InsightsTimeExecutionResponse | null>(() => {
+  if (isControlled.value) return props.data ?? null;
+  if (!internalData.value) return null;
+  return loadedQueryKey.value === activeQueryKey.value ? internalData.value : null;
+});
 
 const effectiveLoading = computed(() =>
   isControlled.value ? props.loading : internalLoading.value,
@@ -84,22 +102,33 @@ const effectiveError = computed(() =>
 
 async function loadData(): Promise<void> {
   if (isControlled.value) return;
+  const reqKey = activeQueryKey.value;
   abortController?.abort();
   abortController = new AbortController();
   const signal = abortController.signal;
+  const seq = ++requestSeq;
 
+  if (loadedQueryKey.value !== reqKey) {
+    internalData.value = null;
+    loadedQueryKey.value = null;
+  }
   internalLoading.value = true;
   internalError.value = null;
   try {
     const res = await fetchInsightsTimeExecution(props.query, signal);
-    if (!signal.aborted) {
+    if (seq === requestSeq && !signal.aborted) {
       internalData.value = res;
+      loadedQueryKey.value = reqKey;
     }
   } catch (err) {
-    if (signal.aborted) return;
+    if (seq !== requestSeq || signal.aborted) return;
+    if (loadedQueryKey.value !== reqKey) {
+      internalData.value = null;
+      loadedQueryKey.value = null;
+    }
     internalError.value = err instanceof Error ? err.message : '加载时间投入与任务执行分析失败';
   } finally {
-    if (!signal.aborted) {
+    if (seq === requestSeq && !signal.aborted) {
       internalLoading.value = false;
     }
   }
@@ -128,8 +157,39 @@ function handleRetry(): void {
 }
 
 // Filter for deduplicated task execution table
-type TaskFilterKey = 'all' | 'timed' | 'untimed' | 'attention';
-const taskFilter = ref<TaskFilterKey>('all');
+const taskFilter = ref<TaskFilterKey>(props.taskFilter ?? 'all');
+
+watch(
+  () => props.taskFilter,
+  (next) => {
+    if (next && next !== taskFilter.value) {
+      taskFilter.value = next;
+    }
+  },
+);
+
+function setTaskFilter(next: TaskFilterKey): void {
+  taskFilter.value = next;
+  emit('update:taskFilter', next);
+}
+
+function handleTaskFilterKeydown(e: KeyboardEvent, current: TaskFilterKey): void {
+  const idx = TASK_FILTER_ORDER.indexOf(current);
+  if (idx < 0) return;
+  let nextIdx: number | null = null;
+  if (e.key === 'ArrowRight') nextIdx = (idx + 1) % TASK_FILTER_ORDER.length;
+  else if (e.key === 'ArrowLeft')
+    nextIdx = (idx - 1 + TASK_FILTER_ORDER.length) % TASK_FILTER_ORDER.length;
+  else if (e.key === 'Home') nextIdx = 0;
+  else if (e.key === 'End') nextIdx = TASK_FILTER_ORDER.length - 1;
+  if (nextIdx === null) return;
+  e.preventDefault();
+  const nextKey = TASK_FILTER_ORDER[nextIdx]!;
+  setTaskFilter(nextKey);
+  const tablist = (e.currentTarget as HTMLElement | null)?.closest('[role="tablist"]');
+  const buttons = tablist?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+  buttons?.[nextIdx]?.focus();
+}
 
 const taskFilterCounts = computed(() => {
   const list = activeData.value?.tasks ?? [];
@@ -499,7 +559,9 @@ const trendNotices = computed(() => {
               class="segmented-btn"
               :class="{ active: taskFilter === 'all' }"
               :aria-selected="taskFilter === 'all'"
-              @click="taskFilter = 'all'"
+              :tabindex="taskFilter === 'all' ? 0 : -1"
+              @click="setTaskFilter('all')"
+              @keydown="handleTaskFilterKeydown($event, 'all')"
             >
               全部 ({{ taskFilterCounts.all }})
             </button>
@@ -509,7 +571,9 @@ const trendNotices = computed(() => {
               class="segmented-btn"
               :class="{ active: taskFilter === 'timed' }"
               :aria-selected="taskFilter === 'timed'"
-              @click="taskFilter = 'timed'"
+              :tabindex="taskFilter === 'timed' ? 0 : -1"
+              @click="setTaskFilter('timed')"
+              @keydown="handleTaskFilterKeydown($event, 'timed')"
             >
               已计时 ({{ taskFilterCounts.timed }})
             </button>
@@ -519,7 +583,9 @@ const trendNotices = computed(() => {
               class="segmented-btn"
               :class="{ active: taskFilter === 'untimed' }"
               :aria-selected="taskFilter === 'untimed'"
-              @click="taskFilter = 'untimed'"
+              :tabindex="taskFilter === 'untimed' ? 0 : -1"
+              @click="setTaskFilter('untimed')"
+              @keydown="handleTaskFilterKeydown($event, 'untimed')"
             >
               未计时 ({{ taskFilterCounts.untimed }})
             </button>
@@ -529,7 +595,9 @@ const trendNotices = computed(() => {
               class="segmented-btn"
               :class="{ active: taskFilter === 'attention' }"
               :aria-selected="taskFilter === 'attention'"
-              @click="taskFilter = 'attention'"
+              :tabindex="taskFilter === 'attention' ? 0 : -1"
+              @click="setTaskFilter('attention')"
+              @keydown="handleTaskFilterKeydown($event, 'attention')"
             >
               延期/积压 ({{ taskFilterCounts.attention }})
             </button>

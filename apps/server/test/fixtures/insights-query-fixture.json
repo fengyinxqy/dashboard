@@ -1,0 +1,581 @@
+{
+  "description": "ARIE-42 洞察统计查询固定测试数据；业务日固定东八区（UTC+8），时间戳为 UTC ISO-8601",
+  "scenarios": {
+    "cross_year": {
+      "today": "2025-01-02",
+      "tables": {
+        "daily_plans": [
+          { "date": "2024-12-14", "created_at": "2024-12-14T01:00:00Z", "updated_at": "2024-12-14T01:00:00Z" },
+          { "date": "2024-12-16", "created_at": "2024-12-16T01:00:00Z", "updated_at": "2024-12-16T01:00:00Z" },
+          { "date": "2024-12-17", "created_at": "2024-12-17T01:00:00Z", "updated_at": "2024-12-17T01:00:00Z" },
+          { "date": "2024-12-18", "created_at": "2024-12-18T01:00:00Z", "updated_at": "2024-12-18T01:00:00Z" },
+          { "date": "2024-12-19", "created_at": "2024-12-19T01:00:00Z", "updated_at": "2024-12-19T01:00:00Z" },
+          { "date": "2024-12-20", "created_at": "2024-12-20T01:00:00Z", "updated_at": "2024-12-20T01:00:00Z" },
+          { "date": "2024-12-21", "created_at": "2024-12-21T01:00:00Z", "updated_at": "2024-12-21T01:00:00Z" },
+          { "date": "2024-12-22", "created_at": "2024-12-22T01:00:00Z", "updated_at": "2024-12-22T01:00:00Z" },
+          { "date": "2024-12-23", "created_at": "2024-12-23T01:00:00Z", "updated_at": "2024-12-23T01:00:00Z" },
+          { "date": "2024-12-24", "created_at": "2024-12-24T01:00:00Z", "updated_at": "2024-12-24T01:00:00Z" },
+          { "date": "2024-12-25", "created_at": "2024-12-25T01:00:00Z", "updated_at": "2024-12-25T01:00:00Z" },
+          { "date": "2024-12-26", "created_at": "2024-12-26T01:00:00Z", "updated_at": "2024-12-26T01:00:00Z" },
+          { "date": "2024-12-27", "created_at": "2024-12-27T01:00:00Z", "updated_at": "2024-12-27T01:00:00Z" },
+          { "date": "2024-12-28", "created_at": "2024-12-28T01:00:00Z", "updated_at": "2024-12-28T01:00:00Z" },
+          { "date": "2024-12-29", "created_at": "2024-12-29T01:00:00Z", "updated_at": "2024-12-29T01:00:00Z" },
+          { "date": "2024-12-30", "created_at": "2024-12-30T01:00:00Z", "updated_at": "2024-12-30T01:00:00Z" },
+          { "date": "2024-12-31", "created_at": "2024-12-31T01:00:00Z", "updated_at": "2024-12-31T01:00:00Z" },
+          { "date": "2025-01-01", "created_at": "2025-01-01T01:00:00Z", "updated_at": "2025-01-01T01:00:00Z" },
+          { "date": "2025-01-02", "created_at": "2025-01-02T01:00:00Z", "updated_at": "2025-01-02T01:00:00Z" }
+        ],
+        "tasks": [
+          {
+            "id": "t1",
+            "title": "撰写周报",
+            "status": "done",
+            "priority": "high",
+            "due_date": "2024-12-30",
+            "completed_at": "2024-12-30T02:00:00Z",
+            "created_at": "2024-12-16T01:00:00Z",
+            "updated_at": "2024-12-30T02:00:00Z"
+          },
+          {
+            "id": "t2",
+            "title": "季度复盘",
+            "status": "done",
+            "due_date": "2024-12-31",
+            "completed_at": "2024-12-31T08:00:00Z",
+            "created_at": "2024-12-16T01:00:00Z",
+            "updated_at": "2024-12-31T08:00:00Z"
+          },
+          {
+            "id": "t3",
+            "title": "准备跨年计划",
+            "status": "todo",
+            "due_date": "2025-01-02",
+            "created_at": "2024-12-16T01:00:00Z",
+            "updated_at": "2024-12-16T01:00:00Z"
+          },
+          {
+            "id": "t4",
+            "title": "整理收件箱",
+            "status": "todo",
+            "due_date": "2025-01-02",
+            "created_at": "2024-12-16T01:00:00Z",
+            "updated_at": "2024-12-16T01:00:00Z"
+          },
+          {
+            "id": "t5",
+            "title": "阅读笔记",
+            "status": "done",
+            "due_date": "2024-12-23",
+            "completed_at": "2024-12-23T03:00:00Z",
+            "created_at": "2024-12-14T01:00:00Z",
+            "updated_at": "2024-12-23T03:00:00Z"
+          },
+          {
+            "id": "t6",
+            "title": "整理资料",
+            "status": "todo",
+            "due_date": "2024-12-24",
+            "created_at": "2024-12-14T01:00:00Z",
+            "updated_at": "2024-12-14T01:00:00Z"
+          },
+          {
+            "id": "t7",
+            "title": "跟进事项",
+            "status": "todo",
+            "due_date": "2024-12-25",
+            "created_at": "2024-12-14T01:00:00Z",
+            "updated_at": "2024-12-14T01:00:00Z"
+          },
+          {
+            "id": "t8",
+            "title": "已取消的延期任务",
+            "status": "todo",
+            "created_at": "2024-12-14T01:00:00Z",
+            "updated_at": "2025-01-02T01:00:00Z",
+            "cancelled_at": "2025-01-02T01:00:00Z"
+          },
+          {
+            "id": "t9",
+            "title": "直接取消的任务",
+            "status": "todo",
+            "created_at": "2024-12-14T01:00:00Z",
+            "updated_at": "2025-01-02T02:00:00Z",
+            "cancelled_at": "2025-01-02T02:00:00Z"
+          }
+        ],
+        "events": [
+          {
+            "id": "e1",
+            "title": "周报时间",
+            "date": "2024-12-30",
+            "start_time": "09:00",
+            "end_time": "10:00",
+            "all_day": 0,
+            "task_id": "t1",
+            "created_at": "2024-12-16T01:00:00Z",
+            "updated_at": "2024-12-16T01:00:00Z"
+          },
+          {
+            "id": "e2",
+            "title": "季度复盘时间",
+            "date": "2024-12-31",
+            "start_time": "13:00",
+            "end_time": "14:30",
+            "all_day": 0,
+            "task_id": "t2",
+            "created_at": "2024-12-16T01:00:00Z",
+            "updated_at": "2024-12-16T01:00:00Z"
+          },
+          {
+            "id": "e3",
+            "title": "跨年计划时间",
+            "date": "2025-01-02",
+            "start_time": "09:00",
+            "end_time": "10:00",
+            "all_day": 0,
+            "task_id": "t3",
+            "created_at": "2024-12-16T01:00:00Z",
+            "updated_at": "2024-12-16T01:00:00Z"
+          },
+          {
+            "id": "e5",
+            "title": "阅读时间",
+            "date": "2024-12-23",
+            "start_time": "09:00",
+            "end_time": "10:00",
+            "all_day": 0,
+            "task_id": "t5",
+            "created_at": "2024-12-14T01:00:00Z",
+            "updated_at": "2024-12-14T01:00:00Z"
+          }
+        ],
+        "focus_sessions": [
+          {
+            "id": "f1",
+            "task_id": "t3",
+            "mode": "focus",
+            "planned_minutes": 25,
+            "actual_minutes": 25,
+            "status": "completed",
+            "started_at": "2024-12-31T15:00:00Z",
+            "ended_at": "2025-01-01T01:00:00Z",
+            "intervals": null,
+            "created_at": "2024-12-31T15:00:00Z"
+          },
+          {
+            "id": "f2",
+            "task_id": null,
+            "mode": "focus",
+            "planned_minutes": 30,
+            "actual_minutes": 30,
+            "status": "completed",
+            "started_at": "2025-01-02T02:00:00Z",
+            "ended_at": "2025-01-02T02:30:00Z",
+            "intervals": null,
+            "created_at": "2025-01-02T02:00:00Z"
+          },
+          {
+            "id": "f3",
+            "task_id": "t5",
+            "mode": "focus",
+            "planned_minutes": 40,
+            "actual_minutes": 40,
+            "status": "completed",
+            "started_at": "2024-12-23T02:00:00Z",
+            "ended_at": "2024-12-23T02:40:00Z",
+            "intervals": null,
+            "created_at": "2024-12-23T02:00:00Z"
+          },
+          {
+            "id": "f4",
+            "task_id": "t6",
+            "mode": "focus",
+            "planned_minutes": 30,
+            "actual_minutes": 10,
+            "status": "abandoned",
+            "started_at": "2024-12-24T02:00:00Z",
+            "ended_at": "2024-12-24T02:10:00Z",
+            "intervals": null,
+            "created_at": "2024-12-24T02:00:00Z"
+          },
+          {
+            "id": "f5",
+            "task_id": null,
+            "mode": "break",
+            "planned_minutes": 10,
+            "actual_minutes": 10,
+            "status": "completed",
+            "started_at": "2025-01-02T03:00:00Z",
+            "ended_at": "2025-01-02T03:10:00Z",
+            "intervals": null,
+            "created_at": "2025-01-02T03:00:00Z"
+          }
+        ],
+        "habits": [
+          {
+            "id": "h1",
+            "name": "晨间阅读",
+            "target_days_per_week": 3,
+            "archived": 0,
+            "sort_order": 1,
+            "created_at": "2024-12-14T01:00:00Z",
+            "updated_at": "2024-12-14T01:00:00Z"
+          },
+          {
+            "id": "h2",
+            "name": "已归档习惯",
+            "target_days_per_week": 7,
+            "archived": 1,
+            "sort_order": 2,
+            "created_at": "2024-12-14T01:00:00Z",
+            "updated_at": "2024-12-14T01:00:00Z"
+          }
+        ],
+        "habit_checkins": [
+          { "habit_id": "h1", "date": "2024-12-23", "created_at": "2024-12-23T01:00:00Z" },
+          { "habit_id": "h1", "date": "2024-12-27", "created_at": "2024-12-27T01:00:00Z" },
+          { "habit_id": "h1", "date": "2024-12-30", "created_at": "2024-12-30T01:00:00Z" },
+          { "habit_id": "h1", "date": "2025-01-01", "created_at": "2025-01-01T01:00:00Z" },
+          { "habit_id": "h2", "date": "2024-12-30", "created_at": "2024-12-30T01:00:00Z" }
+        ],
+        "daily_reviews": [
+          {
+            "date": "2024-12-23",
+            "reflection": "",
+            "status": "final",
+            "created_at": "2024-12-23T14:00:00Z",
+            "updated_at": "2024-12-23T14:00:00Z"
+          },
+          {
+            "date": "2024-12-24",
+            "reflection": "",
+            "status": "final",
+            "created_at": "2024-12-24T14:00:00Z",
+            "updated_at": "2024-12-24T14:00:00Z"
+          },
+          {
+            "date": "2024-12-25",
+            "reflection": "",
+            "status": "draft",
+            "created_at": "2024-12-25T14:00:00Z",
+            "updated_at": "2024-12-25T14:00:00Z"
+          },
+          {
+            "date": "2024-12-26",
+            "reflection": "",
+            "status": "draft",
+            "skipped_at": "2024-12-26T14:00:00Z",
+            "created_at": "2024-12-26T14:00:00Z",
+            "updated_at": "2024-12-26T14:00:00Z"
+          },
+          {
+            "date": "2024-12-30",
+            "reflection": "",
+            "status": "final",
+            "created_at": "2024-12-30T14:00:00Z",
+            "updated_at": "2024-12-30T14:00:00Z"
+          },
+          {
+            "date": "2024-12-31",
+            "reflection": "",
+            "status": "draft",
+            "snapshot_json": {
+              "task_comparisons": [
+                { "task_id": "t2", "completed": true },
+                { "task_id": "t3", "completed": false }
+              ],
+              "completed_tasks": [{ "id": "t2" }],
+              "planned_minutes_total": 60,
+              "actual_focus_minutes_total": 10,
+              "standalone_focus_minutes": 0,
+              "focus_minutes_total": 10,
+              "tasks_without_time": 0
+            },
+            "created_at": "2024-12-31T14:00:00Z",
+            "updated_at": "2024-12-31T14:00:00Z"
+          },
+          {
+            "date": "2025-01-01",
+            "reflection": "",
+            "status": "draft",
+            "skipped_at": "2025-01-01T14:00:00Z",
+            "created_at": "2025-01-01T14:00:00Z",
+            "updated_at": "2025-01-01T14:00:00Z"
+          }
+        ],
+        "daily_plan_carryovers": [
+          {
+            "id": "c1",
+            "date": "2024-12-25",
+            "task_id": "t7",
+            "action": "move",
+            "target_date": "2024-12-26",
+            "previous_due_date": "2024-12-25",
+            "task_snapshot": {
+              "id": "t7",
+              "title": "跟进事项",
+              "description": "",
+              "status": "todo",
+              "priority": "medium",
+              "is_today_focus": false,
+              "due_date": "2024-12-25",
+              "sort_order": 0,
+              "estimated_minutes": null,
+              "completed_at": null,
+              "cancelled_at": null,
+              "source_note_id": null,
+              "source_event_id": null,
+              "created_at": "2024-12-14T01:00:00Z",
+              "updated_at": "2024-12-14T01:00:00Z"
+            },
+            "created_at": "2024-12-25T13:00:00Z"
+          },
+          {
+            "id": "c2",
+            "date": "2024-12-31",
+            "task_id": "t8",
+            "action": "keep",
+            "target_date": null,
+            "previous_due_date": null,
+            "task_snapshot": {
+              "id": "t8",
+              "title": "已取消的延期任务",
+              "description": "",
+              "status": "todo",
+              "priority": "medium",
+              "is_today_focus": false,
+              "due_date": null,
+              "sort_order": 0,
+              "estimated_minutes": null,
+              "completed_at": null,
+              "cancelled_at": null,
+              "source_note_id": null,
+              "source_event_id": null,
+              "created_at": "2024-12-14T01:00:00Z",
+              "updated_at": "2024-12-14T01:00:00Z"
+            },
+            "created_at": "2024-12-31T13:00:00Z"
+          },
+          {
+            "id": "c3",
+            "date": "2025-01-02",
+            "task_id": "t8",
+            "action": "cancel",
+            "target_date": null,
+            "previous_due_date": null,
+            "task_snapshot": {
+              "id": "t8",
+              "title": "已取消的延期任务",
+              "description": "",
+              "status": "todo",
+              "priority": "medium",
+              "is_today_focus": false,
+              "due_date": null,
+              "sort_order": 0,
+              "estimated_minutes": null,
+              "completed_at": null,
+              "cancelled_at": null,
+              "source_note_id": null,
+              "source_event_id": null,
+              "created_at": "2024-12-14T01:00:00Z",
+              "updated_at": "2024-12-14T01:00:00Z"
+            },
+            "created_at": "2025-01-02T01:00:00Z"
+          }
+        ],
+        "ai_delegations": [
+          {
+            "id": "a1",
+            "request_id": "req-a1",
+            "title": "AI 交付 1",
+            "status": "archived",
+            "accessible": 1,
+            "dispatched_at": "2024-12-30T01:00:00Z",
+            "archived_at": "2024-12-30T01:20:00Z",
+            "created_at": "2024-12-30T01:00:00Z",
+            "updated_at": "2024-12-30T01:20:00Z"
+          },
+          {
+            "id": "a2",
+            "request_id": "req-a2",
+            "title": "AI 交付 2",
+            "status": "archived",
+            "accessible": 1,
+            "dispatched_at": "2025-01-01T01:00:00Z",
+            "archived_at": "2025-01-01T01:22:00Z",
+            "created_at": "2025-01-01T01:00:00Z",
+            "updated_at": "2025-01-01T01:22:00Z"
+          },
+          {
+            "id": "a3-secret",
+            "request_id": "req-a3",
+            "title": "不可访问的归档交付",
+            "status": "archived",
+            "accessible": 0,
+            "dispatched_at": "2024-12-31T01:00:00Z",
+            "archived_at": "2024-12-31T01:15:00Z",
+            "created_at": "2024-12-31T01:00:00Z",
+            "updated_at": "2024-12-31T01:15:00Z"
+          },
+          {
+            "id": "a4",
+            "request_id": "req-a4",
+            "title": "上周 AI 交付",
+            "status": "archived",
+            "accessible": 1,
+            "dispatched_at": "2024-12-23T01:00:00Z",
+            "archived_at": "2024-12-23T01:16:00Z",
+            "created_at": "2024-12-23T01:00:00Z",
+            "updated_at": "2024-12-23T01:16:00Z"
+          },
+          {
+            "id": "a5",
+            "request_id": "req-a5",
+            "title": "退回自我的交付",
+            "status": "pending_acceptance",
+            "accessible": 1,
+            "dispatched_at": "2024-12-30T01:00:00Z",
+            "returned_to_self_at": "2025-01-02T02:00:00Z",
+            "created_at": "2024-12-30T01:00:00Z",
+            "updated_at": "2025-01-02T02:00:00Z"
+          },
+          {
+            "id": "a6-secret",
+            "request_id": "req-a6",
+            "title": "不可访问的退回交付",
+            "status": "pending_acceptance",
+            "accessible": 0,
+            "returned_to_self_at": "2025-01-02T03:00:00Z",
+            "created_at": "2025-01-02T00:30:00Z",
+            "updated_at": "2025-01-02T03:00:00Z"
+          },
+          {
+            "id": "a7",
+            "request_id": "req-a7",
+            "title": "缺少派发时间的归档交付",
+            "status": "archived",
+            "accessible": 1,
+            "archived_at": "2025-01-02T01:00:00Z",
+            "created_at": "2025-01-02T00:30:00Z",
+            "updated_at": "2025-01-02T01:00:00Z"
+          }
+        ]
+      }
+    },
+    "leap_day": {
+      "today": "2024-03-01",
+      "tables": {
+        "daily_plans": [
+          { "date": "2024-02-26", "created_at": "2024-02-26T01:00:00Z", "updated_at": "2024-02-26T01:00:00Z" },
+          { "date": "2024-02-27", "created_at": "2024-02-27T01:00:00Z", "updated_at": "2024-02-27T01:00:00Z" },
+          { "date": "2024-02-28", "created_at": "2024-02-28T01:00:00Z", "updated_at": "2024-02-28T01:00:00Z" },
+          { "date": "2024-02-29", "created_at": "2024-02-29T01:00:00Z", "updated_at": "2024-02-29T01:00:00Z" },
+          { "date": "2024-03-01", "created_at": "2024-03-01T01:00:00Z", "updated_at": "2024-03-01T01:00:00Z" }
+        ],
+        "tasks": [
+          {
+            "id": "l1",
+            "title": "闰日交付",
+            "status": "done",
+            "priority": "high",
+            "due_date": "2024-02-29",
+            "completed_at": "2024-02-29T03:00:00Z",
+            "created_at": "2024-02-26T01:00:00Z",
+            "updated_at": "2024-02-29T03:00:00Z"
+          },
+          {
+            "id": "l2",
+            "title": "月初待办",
+            "status": "todo",
+            "due_date": "2024-03-01",
+            "created_at": "2024-02-26T01:00:00Z",
+            "updated_at": "2024-02-26T01:00:00Z"
+          }
+        ],
+        "events": [
+          {
+            "id": "el1",
+            "title": "闰日交付时间",
+            "date": "2024-02-29",
+            "start_time": "09:00",
+            "end_time": "10:00",
+            "all_day": 0,
+            "task_id": "l1",
+            "created_at": "2024-02-26T01:00:00Z",
+            "updated_at": "2024-02-26T01:00:00Z"
+          }
+        ],
+        "focus_sessions": [
+          {
+            "id": "lf1",
+            "task_id": "l1",
+            "mode": "focus",
+            "planned_minutes": 40,
+            "actual_minutes": 40,
+            "status": "completed",
+            "started_at": "2024-02-29T02:00:00Z",
+            "ended_at": "2024-02-29T02:40:00Z",
+            "intervals": null,
+            "created_at": "2024-02-29T02:00:00Z"
+          }
+        ],
+        "habits": [
+          {
+            "id": "hl1",
+            "name": "闰日习惯",
+            "target_days_per_week": 2,
+            "archived": 0,
+            "sort_order": 1,
+            "created_at": "2024-02-26T01:00:00Z",
+            "updated_at": "2024-02-26T01:00:00Z"
+          }
+        ],
+        "habit_checkins": [
+          { "habit_id": "hl1", "date": "2024-02-29", "created_at": "2024-02-29T01:00:00Z" }
+        ],
+        "daily_reviews": [
+          {
+            "date": "2024-02-29",
+            "reflection": "",
+            "status": "final",
+            "created_at": "2024-02-29T14:00:00Z",
+            "updated_at": "2024-02-29T14:00:00Z"
+          }
+        ],
+        "ai_delegations": [
+          {
+            "id": "al1",
+            "request_id": "req-al1",
+            "title": "闰日 AI 交付",
+            "status": "archived",
+            "accessible": 1,
+            "dispatched_at": "2024-02-29T01:00:00Z",
+            "archived_at": "2024-02-29T01:10:00Z",
+            "created_at": "2024-02-29T01:00:00Z",
+            "updated_at": "2024-02-29T01:10:00Z"
+          }
+        ]
+      }
+    },
+    "timezone_boundary": {
+      "today": "2025-01-01",
+      "tables": {
+        "daily_plans": [
+          { "date": "2024-12-30", "created_at": "2024-12-30T01:00:00Z", "updated_at": "2024-12-30T01:00:00Z" },
+          { "date": "2024-12-31", "created_at": "2024-12-31T01:00:00Z", "updated_at": "2024-12-31T01:00:00Z" },
+          { "date": "2025-01-01", "created_at": "2025-01-01T01:00:00Z", "updated_at": "2025-01-01T01:00:00Z" }
+        ],
+        "tasks": [
+          {
+            "id": "td",
+            "title": "UTC 跨日完成的任务",
+            "status": "done",
+            "completed_at": "2024-12-31T17:00:00Z",
+            "created_at": "2024-12-30T01:00:00Z",
+            "updated_at": "2024-12-31T17:00:00Z"
+          }
+        ]
+      }
+    }
+  }
+}

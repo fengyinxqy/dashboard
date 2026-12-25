@@ -35,6 +35,9 @@ import type {
   Task,
   TaskPriority,
   TaskStatus,
+  WeeklyReportAiRequest,
+  WeeklyReportQuery,
+  WeeklyReportResponse,
 } from '@dashboard/shared';
 import { buildQuery, request, requestEnvelope, requestRaw, requestWithMeta } from './client';
 
@@ -237,6 +240,27 @@ export const api = {
       )}`,
       signal ? { signal } : undefined,
     );
+  },
+  getInsightsWeeklyReport(
+    params?: Partial<WeeklyReportQuery>,
+    signal?: AbortSignal,
+  ): Promise<WeeklyReportResponse> {
+    return request<WeeklyReportResponse>(
+      `/api/insights/weekly-report${buildQuery(
+        params as Record<string, string | number | boolean | undefined>,
+      )}`,
+      signal ? { signal } : undefined,
+    );
+  },
+  generateInsightsWeeklyReportAi(
+    input?: Partial<WeeklyReportAiRequest>,
+    signal?: AbortSignal,
+  ): Promise<WeeklyReportResponse> {
+    return request<WeeklyReportResponse>('/api/insights/weekly-report/ai', {
+      method: 'POST',
+      body: JSON.stringify(input ?? {}),
+      ...(signal ? { signal } : {}),
+    });
   },
 
   // Tasks

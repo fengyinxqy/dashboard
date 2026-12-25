@@ -1,7 +1,7 @@
 import InsightsAiDelegationTab from '@/components/insights/InsightsAiDelegationTab.vue';
 import InsightsHabitsTab from '@/components/insights/InsightsHabitsTab.vue';
 import InsightsTimeExecutionTab from '@/components/insights/InsightsTimeExecutionTab.vue';
-import InsightsWeeklyReportFallback from '@/components/insights/InsightsWeeklyReportFallback.vue';
+import { InsightsWeeklyReportPanel } from '@/modules/insights/weekly-report';
 import {
   getInsightsDetailTab,
   getInsightsReportModule,
@@ -12,7 +12,7 @@ import {
 let bootstrapped = false;
 
 /**
- * 为洞察页面注册正式趋势与明细模块（ARIE-44/45/46）及周报默认槽位（不覆盖 ARIE-47 已注册模块）。
+ * 为洞察页面注册正式趋势与明细模块（ARIE-44/45/46）及自然周自动周报与 AI 解读模块（ARIE-47）。
  */
 export function ensureInsightsModulesBootstrapped(): void {
   if (bootstrapped) return;
@@ -57,10 +57,10 @@ export function ensureInsightsModulesBootstrapped(): void {
   if (!getInsightsReportModule()) {
     registerInsightsReportModule({
       id: 'weekly-report',
-      title: '自动周报与 AI 解读',
+      title: '自动周报与可核实 AI 建议',
       ownerIssue: 'ARIE-47',
-      component: InsightsWeeklyReportFallback,
-      isPlaceholder: true,
+      component: InsightsWeeklyReportPanel,
+      isPlaceholder: false,
     });
   }
 }

@@ -71,6 +71,13 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       : options.dispatcher;
   const bridge =
     options.bridge ?? createMulticaBridge({ searchDir: process.cwd(), workDir: options.dataDir });
-  registerRoutes(app, { db: options.db, dataDir: options.dataDir, dispatcher, bridge });
+  registerRoutes(app, {
+    db: options.db,
+    dataDir: options.dataDir,
+    dispatcher,
+    bridge,
+    weeklyAiChannel: options.weeklyAiChannel ?? null,
+    now: options.now,
+  });
   return app;
 }

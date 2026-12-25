@@ -5,6 +5,7 @@ import {
   useTimelineEventDrag,
 } from '@/composables/useTimelineEventDrag';
 import { minutesToTime, timeToMinutes } from '@/utils/date';
+import { isPastEvent } from '@/utils/eventEdit';
 
 type Listener = (event: unknown) => void;
 
@@ -319,5 +320,110 @@ describe('useTimelineEventDrag', () => {
         changed: true,
       }),
     );
+  });
+
+  it('blocks dragging past-date events (mouse and touch) while allowing click to edit note/color', () => {
+    const onDrop = vi.fn();
+    const today = '2026-12-25';
+    const { isDragging, activeDrag, handleEventPointerDown, shouldIgnoreClick } =
+      useTimelineEventDrag({
+        startHour: 7,
+        endHour: 22,
+        hourHeight: 48,
+        minHeightPx: 22,
+        touchHoldMs: 280,
+        isEventDisabled: (e) => isPastEvent(e, today),
+        onDrop,
+      });
+
+    const { buttonEl } = createColumnAndButton(100);
+    const yesterdayEv = makeEvent({ id: 'past-ev', date: '2026-12-24' });
+
+    // Mouse drag attempt on yesterday's event is ignored and does not suppress click
+    handleEventPointerDown(
+      createPointerEvent({ currentTarget: buttonEl, clientY: 640 }),
+      yesterdayEv,
+    );
+    expect(mockWin.addEventListener).not.toHaveBeenCalled();
+    mockWin.dispatch('pointermove', createPointerEvent({ clientY: 592 }));
+    mockWin.dispatch('pointerup', createPointerEvent({ clientY: 592 }));
+    expect(isDragging.value).toBe(false);
+    expect(activeDrag.value).toBeNull();
+    expect(onDrop).not.toHaveBeenCalled();
+    expect(shouldIgnoreClick()).toBe(false);
+
+    // Touch hold attempt on yesterday's event is also ignored
+    handleEventPointerDown(
+      createPointerEvent({ pointerType: 'touch', currentTarget: buttonEl, clientY: 640 }),
+      yesterdayEv,
+    );
+    vi.advanceTimersByTime(400);
+    expect(isDragging.value).toBe(false);
+    expect(onDrop).not.toHaveBeenCalled();
+  });
+
+  it('allows dragging today (even already-ended) and tomorrow events, and cancels on midnight rollover', () => {
+    let today = '2026-12-25';
+    const onDrop = vi.fn();
+    const { isDragging, handleEventPointerDown } = useTimelineEventDrag({
+      startHour: 7,
+      endHour: 22,
+      hourHeight: 48,
+      minHeightPx: 22,
+      isEventDisabled: (e) => isPastEvent(e, today),
+      onDrop,
+    });
+
+    const { buttonEl } = createColumnAndButton(100);
+
+    // Today's already-ended morning event (08:00-09:00) can still be dragged
+    const todayEnded = makeEvent({
+      id: 'today-ended',
+      date: '2026-12-25',
+      start_time: '08:00',
+      end_time: '09:00',
+    });
+    handleEventPointerDown(
+      createPointerEvent({ currentTarget: buttonEl, clientY: 148 }),
+      todayEnded,
+    );
+    mockWin.dispatch('pointermove', createPointerEvent({ clientY: 196 }));
+    mockWin.dispatch('pointerup', createPointerEvent({ clientY: 196 }));
+    expect(onDrop).toHaveBeenCalledTimes(1);
+    expect(onDrop).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        startTime: '09:00',
+        endTime: '10:00',
+        changed: true,
+      }),
+    );
+
+    // Tomorrow's event can be dragged
+    const tomorrowEv = makeEvent({
+      id: 'tomorrow-ev',
+      date: '2026-12-26',
+      start_time: '14:00',
+      end_time: '15:00',
+    });
+    handleEventPointerDown(
+      createPointerEvent({ currentTarget: buttonEl, clientY: 436 }),
+      tomorrowEv,
+    );
+    mockWin.dispatch('pointermove', createPointerEvent({ clientY: 484 }));
+    mockWin.dispatch('pointerup', createPointerEvent({ clientY: 484 }));
+    expect(onDrop).toHaveBeenCalledTimes(2);
+
+    // Midnight rollover mid-drag cancels active drag without calling onDrop
+    handleEventPointerDown(
+      createPointerEvent({ currentTarget: buttonEl, clientY: 148 }),
+      todayEnded,
+    );
+    mockWin.dispatch('pointermove', createPointerEvent({ clientY: 196 }));
+    expect(isDragging.value).toBe(true);
+    today = '2026-12-26';
+    mockWin.dispatch('pointermove', createPointerEvent({ clientY: 244 }));
+    expect(isDragging.value).toBe(false);
+    mockWin.dispatch('pointerup', createPointerEvent({ clientY: 244 }));
+    expect(onDrop).toHaveBeenCalledTimes(2);
   });
 });

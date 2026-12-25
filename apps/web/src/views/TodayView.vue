@@ -58,6 +58,7 @@ import {
   getGreeting,
   isPastDate,
 } from '@/utils/date';
+import { isPastEvent } from '@/utils/eventEdit';
 import { extractNotePreview } from '@/utils/markdown';
 import {
   TODAY_GRID_COLS,
@@ -379,7 +380,7 @@ async function handleMoveEvent(payload: {
   startTime: string;
   endTime: string;
 }): Promise<void> {
-  if (!dashboard.data) return;
+  if (!dashboard.data || isPastEvent(payload.event)) return;
   const targetId = payload.event.id;
   const idx = dashboard.data.events.findIndex((item) => item.id === targetId);
   if (idx === -1) return;

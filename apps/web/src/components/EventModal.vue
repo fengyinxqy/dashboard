@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { Event, Task } from '@dashboard/shared';
 import {
+  NAlert,
   NButton,
   NCheckbox,
   NDatePicker,
@@ -17,6 +18,11 @@ import {
 import { computed, reactive, ref, useId, watch } from 'vue';
 import { api } from '@/api/endpoints';
 import { formatLocalDate, isPastDate, timeToMinutes } from '@/utils/date';
+import {
+  buildEventUpdatePayload,
+  hasLockedEventFieldChanges,
+  isPastEvent as checkIsPastEvent,
+} from '@/utils/eventEdit';
 
 const props = defineProps<{
   show: boolean;
@@ -68,6 +74,9 @@ const form = reactive<{
 });
 
 const isEdit = computed(() => Boolean(props.event));
+const isPastEvent = computed(() =>
+  Boolean(props.event && checkIsPastEvent(props.event, currentToday.value)),
+);
 const isTodayEvent = computed(() => form.date === currentToday.value);
 const syncTaskLabel = computed(() =>
   isTodayEvent.value ? '同时添加到今日任务' : '同时添加到待办任务',
@@ -114,6 +123,38 @@ watch(
 
 async function handleSubmit(): Promise<void> {
   if (submitting.value) return;
+  const freshToday = formatLocalDate();
+
+  if (props.event && checkIsPastEvent(props.event, freshToday)) {
+    const wasLockedAtOpen = isPastEvent.value;
+    currentToday.value = freshToday;
+    if (!wasLockedAtOpen && hasLockedEventFieldChanges(props.event, form)) {
+      form.title = props.event.title;
+      form.date = props.event.date;
+      form.all_day = props.event.all_day;
+      form.start_time = props.event.start_time ?? '09:00';
+      form.end_time = props.event.end_time ?? '10:00';
+      message.warning('已跨日，今天之前的日程仅允许编辑备注和颜色');
+      return;
+    }
+
+    submitting.value = true;
+    try {
+      const saved = await api.updateEvent(
+        props.event.id,
+        buildEventUpdatePayload(props.event, form, freshToday),
+      );
+      message.success('日程已更新');
+      emit('saved', saved, null);
+      emit('update:show', false);
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '保存日程失败');
+    } finally {
+      submitting.value = false;
+    }
+    return;
+  }
+
   const title = form.title.trim();
   if (!title) {
     message.warning('请输入日程标题');
@@ -123,7 +164,7 @@ async function handleSubmit(): Promise<void> {
     message.warning('请选择日期');
     return;
   }
-  if (!isEdit.value && isPastDate(form.date)) {
+  if (!isEdit.value && isPastDate(form.date, freshToday)) {
     message.warning('今天以前的日期不支持新建日程');
     return;
   }
@@ -140,22 +181,22 @@ async function handleSubmit(): Promise<void> {
 
   submitting.value = true;
   try {
-    const basePayload = {
-      title,
-      date: form.date,
-      all_day: form.all_day,
-      start_time: form.all_day ? null : form.start_time,
-      end_time: form.all_day ? null : form.end_time,
-      color: form.color,
-      note: form.note,
-    };
     if (props.event) {
-      const saved = await api.updateEvent(props.event.id, basePayload);
+      const saved = await api.updateEvent(
+        props.event.id,
+        buildEventUpdatePayload(props.event, form, freshToday),
+      );
       message.success('日程已更新');
       emit('saved', saved, null);
     } else {
       const result = await api.createEvent({
-        ...basePayload,
+        title,
+        date: form.date,
+        all_day: form.all_day,
+        start_time: form.all_day ? null : form.start_time,
+        end_time: form.all_day ? null : form.end_time,
+        color: form.color,
+        note: form.note,
         ...(form.sync_to_task ? { sync_to_task: true } : {}),
       });
       if (result.synced_task) {
@@ -202,49 +243,63 @@ async function handleDelete(): Promise<void> {
   >
     <NForm label-placement="top" :show-feedback="false" @submit.prevent="handleSubmit">
       <div class="form-stack">
-        <NFormItem label="日程标题" required>
+        <NAlert
+          v-if="isPastEvent"
+          type="info"
+          :bordered="false"
+          :show-icon="false"
+          class="past-event-alert"
+        >
+          今天之前的日程仅支持编辑色标和备注，标题、日期与时间已锁定。
+        </NAlert>
+
+        <NFormItem label="日程标题" :required="!isPastEvent">
           <NInput
             v-model:value="form.title"
             placeholder="例如：深度编码 / 需求评审 / 运动"
             maxlength="200"
-            autofocus
+            :disabled="isPastEvent"
+            :autofocus="!isPastEvent"
           />
         </NFormItem>
 
         <div class="form-row-2">
-          <NFormItem label="日期" required>
+          <NFormItem label="日期" :required="!isPastEvent">
             <NDatePicker
               v-model:formatted-value="form.date"
               type="date"
               value-format="yyyy-MM-dd"
+              :disabled="isPastEvent"
               :is-date-disabled="isDateDisabled"
               style="width: 100%"
             />
           </NFormItem>
           <NFormItem label="全天日程">
             <div class="allday-toggle">
-              <NSwitch v-model:value="form.all_day" />
+              <NSwitch v-model:value="form.all_day" :disabled="isPastEvent" />
               <span class="allday-hint">{{ form.all_day ? '全天事件' : '指定时间段' }}</span>
             </div>
           </NFormItem>
         </div>
 
         <div v-if="!form.all_day" class="form-row-2">
-          <NFormItem label="开始时间" required>
+          <NFormItem label="开始时间" :required="!isPastEvent">
             <NTimePicker
               v-model:formatted-value="form.start_time"
               value-format="HH:mm"
               format="HH:mm"
               :minutes="5"
+              :disabled="isPastEvent"
               style="width: 100%"
             />
           </NFormItem>
-          <NFormItem label="结束时间" required>
+          <NFormItem label="结束时间" :required="!isPastEvent">
             <NTimePicker
               v-model:formatted-value="form.end_time"
               value-format="HH:mm"
               format="HH:mm"
               :minutes="5"
+              :disabled="isPastEvent"
               style="width: 100%"
             />
           </NFormItem>
@@ -259,6 +314,7 @@ async function handleDelete(): Promise<void> {
               class="swatch-btn"
               :class="{ active: form.color === swatch.value }"
               :style="{ '--swatch': swatch.value }"
+              :disabled="submitting"
               :title="swatch.label"
               :aria-label="`选择色标：${swatch.label}`"
               :aria-pressed="form.color === swatch.value"
@@ -272,6 +328,7 @@ async function handleDelete(): Promise<void> {
             v-model:value="form.note"
             type="textarea"
             :autosize="{ minRows: 2, maxRows: 4 }"
+            :disabled="submitting"
             placeholder="地点、议程或准备事项（可选）"
           />
         </NFormItem>
@@ -322,6 +379,10 @@ async function handleDelete(): Promise<void> {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.past-event-alert {
+  font-size: 12.5px;
 }
 
 .form-row-2 {

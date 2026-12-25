@@ -9,6 +9,7 @@
 -- 注意：daily_reviews.snapshot_json 是不可变事实来源，但其可被后续 PUT 覆盖；本文件只统计现状，不能恢复旧版本。
 
 -- name: table_row_counts
+-- 内部审计查询：保留全表行数（含不可访问 AI 委派及其反馈），不得作为用户侧指标输出。
 SELECT 'tasks' AS table_name, COUNT(*) AS row_count FROM tasks
 UNION ALL SELECT 'events', COUNT(*) FROM events
 UNION ALL SELECT 'focus_sessions', COUNT(*) FROM focus_sessions
@@ -53,13 +54,15 @@ UNION ALL SELECT 'daily_plan_carryovers', MIN(date), MAX(date) FROM daily_plan_c
 UNION ALL SELECT 'daily_task_snapshots', MIN(date), MAX(date) FROM daily_task_snapshots
 UNION ALL SELECT 'daily_reviews', MIN(date), MAX(date) FROM daily_reviews
 UNION ALL SELECT 'schedule_suggestions', MIN(plan_date), MAX(plan_date) FROM schedule_suggestions
-UNION ALL SELECT 'ai_delegations', MIN(date(created_at, '+8 hours')), MAX(date(created_at, '+8 hours')) FROM ai_delegations
-UNION ALL SELECT 'ai_delegation_feedback', MIN(date(created_at, '+8 hours')), MAX(date(created_at, '+8 hours')) FROM ai_delegation_feedback
+UNION ALL SELECT 'ai_delegations', MIN(date(created_at, '+8 hours')), MAX(date(created_at, '+8 hours')) FROM ai_delegations WHERE accessible = 1
+UNION ALL SELECT 'ai_delegation_feedback', MIN(date(f.created_at, '+8 hours')), MAX(date(f.created_at, '+8 hours')) FROM ai_delegation_feedback f WHERE EXISTS (SELECT 1 FROM ai_delegations d WHERE d.id = f.delegation_id AND d.accessible = 1)
 ORDER BY source;
 
 -- name: daily_record_markers
 -- 一个日期只要有任一来源的“活动记录”即视为 recorded day（与 recompute.mjs 的 recordedSet 同口径）。
--- 未包含 due_date / updated_at / remote_updated_at / last_synced_at 这类非活动或非语义字段。
+-- 未包含 due_date / updated_at / remote_updated_at / last_synced_at 这类非活动或非语义字段；
+-- 特别是 events.updated_at 属于纯编辑时间，编辑旧日程不得把原本未记录的日期变为已记录。
+-- 不可访问的 AI 委派（accessible != 1）及其关联反馈不参与覆盖日期计算。
 -- 局限：focus_sessions.intervals 内部跨多日的中间日期未在 SQL 中展开（样例中无多日中间日）。
 WITH markers(record_date, source) AS (
   SELECT date, 'daily_plans' FROM daily_plans
@@ -68,7 +71,6 @@ WITH markers(record_date, source) AS (
   UNION SELECT date, 'daily_task_snapshots' FROM daily_task_snapshots
   UNION SELECT date, 'events' FROM events
   UNION SELECT date(created_at, '+8 hours'), 'events' FROM events
-  UNION SELECT date(updated_at, '+8 hours'), 'events' FROM events
   UNION SELECT date, 'habit_checkins' FROM habit_checkins
   UNION SELECT date(created_at, '+8 hours'), 'habit_checkins' FROM habit_checkins
   UNION SELECT date(created_at, '+8 hours'), 'tasks' FROM tasks
@@ -77,11 +79,11 @@ WITH markers(record_date, source) AS (
   UNION SELECT date(started_at, '+8 hours'), 'focus_sessions' FROM focus_sessions
   UNION SELECT date(ended_at, '+8 hours'), 'focus_sessions' FROM focus_sessions WHERE ended_at IS NOT NULL
   UNION SELECT date(created_at, '+8 hours'), 'focus_sessions' FROM focus_sessions
-  UNION SELECT date(created_at, '+8 hours'), 'ai_delegations' FROM ai_delegations
-  UNION SELECT date(dispatched_at, '+8 hours'), 'ai_delegations' FROM ai_delegations WHERE dispatched_at IS NOT NULL
-  UNION SELECT date(archived_at, '+8 hours'), 'ai_delegations' FROM ai_delegations WHERE archived_at IS NOT NULL
-  UNION SELECT date(returned_to_self_at, '+8 hours'), 'ai_delegations' FROM ai_delegations WHERE returned_to_self_at IS NOT NULL
-  UNION SELECT date(created_at, '+8 hours'), 'ai_delegation_feedback' FROM ai_delegation_feedback
+  UNION SELECT date(created_at, '+8 hours'), 'ai_delegations' FROM ai_delegations WHERE accessible = 1
+  UNION SELECT date(dispatched_at, '+8 hours'), 'ai_delegations' FROM ai_delegations WHERE accessible = 1 AND dispatched_at IS NOT NULL
+  UNION SELECT date(archived_at, '+8 hours'), 'ai_delegations' FROM ai_delegations WHERE accessible = 1 AND archived_at IS NOT NULL
+  UNION SELECT date(returned_to_self_at, '+8 hours'), 'ai_delegations' FROM ai_delegations WHERE accessible = 1 AND returned_to_self_at IS NOT NULL
+  UNION SELECT date(f.created_at, '+8 hours'), 'ai_delegation_feedback' FROM ai_delegation_feedback f WHERE EXISTS (SELECT 1 FROM ai_delegations d WHERE d.id = f.delegation_id AND d.accessible = 1)
   UNION SELECT plan_date, 'schedule_suggestions' FROM schedule_suggestions
   UNION SELECT date(created_at, '+8 hours'), 'schedule_suggestions' FROM schedule_suggestions
   UNION SELECT date(confirmed_at, '+8 hours'), 'schedule_suggestions' FROM schedule_suggestions WHERE confirmed_at IS NOT NULL
@@ -94,6 +96,7 @@ ORDER BY record_date;
 
 -- name: coverage_gap_days
 -- 从最早记录日到最晚记录日逐日展开，标出 unrecorded 空洞（between 最早与最晚记录日之间没有任何活动记录）。
+-- 与 daily_record_markers 同口径：排除 events.updated_at 等纯编辑时间，并过滤不可访问 AI 委派/反馈。
 WITH RECURSIVE
 markers(record_date) AS (
   SELECT date FROM daily_plans
@@ -102,7 +105,6 @@ markers(record_date) AS (
   UNION SELECT date FROM daily_task_snapshots
   UNION SELECT date FROM events
   UNION SELECT date(created_at, '+8 hours') FROM events
-  UNION SELECT date(updated_at, '+8 hours') FROM events
   UNION SELECT date FROM habit_checkins
   UNION SELECT date(created_at, '+8 hours') FROM habit_checkins
   UNION SELECT date(created_at, '+8 hours') FROM tasks
@@ -111,11 +113,11 @@ markers(record_date) AS (
   UNION SELECT date(started_at, '+8 hours') FROM focus_sessions
   UNION SELECT date(ended_at, '+8 hours') FROM focus_sessions WHERE ended_at IS NOT NULL
   UNION SELECT date(created_at, '+8 hours') FROM focus_sessions
-  UNION SELECT date(created_at, '+8 hours') FROM ai_delegations
-  UNION SELECT date(dispatched_at, '+8 hours') FROM ai_delegations WHERE dispatched_at IS NOT NULL
-  UNION SELECT date(archived_at, '+8 hours') FROM ai_delegations WHERE archived_at IS NOT NULL
-  UNION SELECT date(returned_to_self_at, '+8 hours') FROM ai_delegations WHERE returned_to_self_at IS NOT NULL
-  UNION SELECT date(created_at, '+8 hours') FROM ai_delegation_feedback
+  UNION SELECT date(created_at, '+8 hours') FROM ai_delegations WHERE accessible = 1
+  UNION SELECT date(dispatched_at, '+8 hours') FROM ai_delegations WHERE accessible = 1 AND dispatched_at IS NOT NULL
+  UNION SELECT date(archived_at, '+8 hours') FROM ai_delegations WHERE accessible = 1 AND archived_at IS NOT NULL
+  UNION SELECT date(returned_to_self_at, '+8 hours') FROM ai_delegations WHERE accessible = 1 AND returned_to_self_at IS NOT NULL
+  UNION SELECT date(f.created_at, '+8 hours') FROM ai_delegation_feedback f WHERE EXISTS (SELECT 1 FROM ai_delegations d WHERE d.id = f.delegation_id AND d.accessible = 1)
   UNION SELECT plan_date FROM schedule_suggestions
   UNION SELECT date(created_at, '+8 hours') FROM schedule_suggestions
   UNION SELECT date(confirmed_at, '+8 hours') FROM schedule_suggestions WHERE confirmed_at IS NOT NULL
@@ -203,6 +205,8 @@ GROUP BY action
 ORDER BY action;
 
 -- name: ai_status_and_access
+-- 内部审计查询：同时列出 accessible=0 行以核对权限隔离；用户侧输出必须过滤 accessible != 1，
+-- 且不返回被排除记录的 ID 或数量。
 SELECT status, accessible,
        COUNT(*) AS total,
        SUM(CASE WHEN archived_at IS NOT NULL THEN 1 ELSE 0 END) AS archived_at_set,
@@ -223,6 +227,7 @@ WHERE status = 'archived' AND accessible = 1
   AND archived_at IS NOT NULL AND dispatched_at IS NOT NULL;
 
 -- name: ai_timestamp_coverage
+-- 内部审计查询：统计全表时间戳缺口（含不可访问行），仅用于数据质量评估。
 SELECT COUNT(*) AS total,
        SUM(CASE WHEN dispatched_at IS NULL THEN 1 ELSE 0 END) AS missing_dispatched,
        SUM(CASE WHEN status = 'archived' AND archived_at IS NULL THEN 1 ELSE 0 END) AS archived_without_timestamp,

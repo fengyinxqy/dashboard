@@ -161,8 +161,17 @@ const carryovers = tables.daily_plan_carryovers ?? [];
 const taskSnapshots = tables.daily_task_snapshots ?? [];
 const dailyReviews = tables.daily_reviews ?? [];
 const scheduleSuggestions = tables.schedule_suggestions ?? [];
-const aiDelegations = tables.ai_delegations ?? [];
-const aiFeedback = tables.ai_delegation_feedback ?? [];
+const rawAiDelegations = tables.ai_delegations ?? [];
+const rawAiFeedback = tables.ai_delegation_feedback ?? [];
+
+// 不可访问的委派及其关联反馈在计算覆盖日期与所有用户侧汇总前过滤；
+// 用户侧结果不返回被排除记录的 ID、数量或其他存在性信号。
+function isAccessibleAi(row) {
+  return row.accessible === 1 || row.accessible === true;
+}
+const aiDelegations = rawAiDelegations.filter(isAccessibleAi);
+const accessibleAiIds = new Set(aiDelegations.map((row) => row.id));
+const aiFeedback = rawAiFeedback.filter((row) => accessibleAiIds.has(row.delegation_id));
 
 const taskByRawId = new Map(tasks.map((row) => [row.id, row]));
 const reviewByDate = new Map(dailyReviews.map((row) => [row.date, row]));
@@ -312,7 +321,7 @@ function collectRecordedDates() {
   for (const e of events) {
     addDate(e.date);
     addIso(e.created_at);
-    addIso(e.updated_at);
+    // updated_at 是纯编辑时间：编辑旧日程不得把原本未记录的日期变成已记录
   }
   for (const c of habitCheckins) {
     addDate(c.date);
@@ -780,13 +789,7 @@ function computeHabitQuota(start, end) {
 
 function computeAiWindow(start, end) {
   const archived = aiDelegations.filter((row) => {
-    if (row.status !== 'archived' || row.accessible !== 1) return false;
-    if (!row.archived_at) return false;
-    const d = localDate(row.archived_at);
-    return d && d >= start && d <= end;
-  });
-  const excludedInaccessible = aiDelegations.filter((row) => {
-    if (row.status !== 'archived' || row.accessible === 1) return false;
+    if (row.status !== 'archived' || !isAccessibleAi(row)) return false;
     if (!row.archived_at) return false;
     const d = localDate(row.archived_at);
     return d && d >= start && d <= end;
@@ -800,15 +803,13 @@ function computeAiWindow(start, end) {
   }
   cycles.sort((a, b) => a - b);
   const returned = aiDelegations.filter((row) => {
-    if (row.accessible !== 1 || !row.returned_to_self_at) return false;
+    if (!isAccessibleAi(row) || !row.returned_to_self_at) return false;
     const d = localDate(row.returned_to_self_at);
     return d && d >= start && d <= end;
   });
   return {
     archived_deliveries: archived.length,
     archived_ids: archived.map((row) => row.id).sort(),
-    excluded_inaccessible: excludedInaccessible.length,
-    excluded_inaccessible_ids: excludedInaccessible.map((row) => row.id).sort(),
     cycle_samples: cycles,
     cycle_median_minutes: cycles.length ? roundTo(median(cycles), 1) : null,
     returned_events: returned.length,
@@ -899,6 +900,78 @@ function buildWindowFacts(effectiveDates) {
       habit_checkins_raw: rawCheckinByDate.get(date) ?? 0,
     };
   });
+  const start = effectiveDates[0] ?? null;
+  const end = effectiveDates[effectiveDates.length - 1] ?? null;
+
+  // 窗口内没有任何已记录日：该区间是“未知”，不是“全为零”。
+  // 所有累计指标返回 null + unknown_reason，比率返回 null_reason='no_recorded_days'；
+  // 环比因覆盖原因失格且不计算 deltas。已记录但实际为零的日期仍走下方正常路径并保留 0。
+  if (recordedDates.length === 0) {
+    const unknownReason = 'no_recorded_days';
+    const unknownRate = () => ({
+      numerator: null,
+      denominator: null,
+      value: null,
+      unit: 'percent',
+      null_reason: unknownReason,
+    });
+    return {
+      facts: {
+        recorded_days: 0,
+        unknown_reason: unknownReason,
+        tasks_planned_days: null,
+        tasks_completed_days: null,
+        task_completion_rate: unknownRate(),
+        unique_tasks_planned: null,
+        unique_tasks_completed: null,
+        unique_task_completion_rate: unknownRate(),
+        planned_task_minutes: null,
+        task_focus_minutes: null,
+        standalone_focus_minutes: null,
+        focus_minutes_total: null,
+        focus_ratio: unknownRate(),
+        tasks_without_time: null,
+        time_recorded_rate: unknownRate(),
+        habit_checkins: null,
+        habit_quota: { done: null, expected: null, rate: unknownRate(), weeks: [], unknown_reason: unknownReason },
+        ai: {
+          archived_deliveries: null,
+          archived_ids: [],
+          cycle_samples: [],
+          cycle_median_minutes: null,
+          returned_events: null,
+          returned_ids: [],
+          unknown_reason: unknownReason,
+        },
+        deferred_task_days: null,
+        cancelled_task_days: null,
+        review: {
+          recorded_days: 0,
+          final_days: null,
+          draft_days: null,
+          skipped_days: null,
+          no_review_days: null,
+          final_rate: unknownRate(),
+          any_rate: unknownRate(),
+          unknown_reason: unknownReason,
+        },
+      },
+      days,
+      details: {
+        deferredAndCancelled: {
+          deferred_task_days: null,
+          deferred_ids: [],
+          cancelled_task_days: null,
+          cancelled_pairs: [],
+          carryover_cancel_pairs: [],
+          direct_cancel_pairs: [],
+        },
+        unique_planned_task_ids: [],
+        unique_completed_task_ids: [],
+        unknown_reason: unknownReason,
+      },
+    };
+  }
 
   let tasksPlannedDays = 0;
   let tasksCompletedDays = 0;
@@ -922,16 +995,14 @@ function buildWindowFacts(effectiveDates) {
     for (const id of c.completed_task_ids) uniqueCompleted.add(id);
   }
 
-  const start = effectiveDates[0] ?? null;
-  const end = effectiveDates[effectiveDates.length - 1] ?? null;
-  const ai = start && end ? computeAiWindow(start, end) : computeAiWindow('9999-01-01', '9999-01-01');
-  const deferredAndCancelled =
-    start && end ? computeDeferredAndCancelled(start, end) : computeDeferredAndCancelled('9999-01-01', '9999-01-01');
-  const habitQuota = start && end ? computeHabitQuota(start, end) : { done: 0, expected: 0, rate: rate(0, 0), weeks: [] };
-  const rawCheckins = start && end ? rawCheckinCount(start, end) : 0;
+  const ai = computeAiWindow(start, end);
+  const deferredAndCancelled = computeDeferredAndCancelled(start, end);
+  const habitQuota = computeHabitQuota(start, end);
+  const rawCheckins = rawCheckinCount(start, end);
 
   const facts = {
     recorded_days: recordedDates.length,
+    unknown_reason: null,
     tasks_planned_days: tasksPlannedDays,
     tasks_completed_days: tasksCompletedDays,
     task_completion_rate: rate(tasksCompletedDays, tasksPlannedDays),
@@ -946,13 +1017,22 @@ function buildWindowFacts(effectiveDates) {
     tasks_without_time: tasksWithoutTime,
     time_recorded_rate: rate(tasksPlannedDays - tasksWithoutTime, tasksPlannedDays),
     habit_checkins: rawCheckins,
-    habit_quota: habitQuota,
-    ai,
+    habit_quota: { ...habitQuota, unknown_reason: null },
+    ai: { ...ai, unknown_reason: null },
     deferred_task_days: deferredAndCancelled.deferred_task_days,
     cancelled_task_days: deferredAndCancelled.cancelled_task_days,
-    review: computeReviewStats(recordedDates),
+    review: { ...computeReviewStats(recordedDates), unknown_reason: null },
   };
-  return { facts, days, details: { deferredAndCancelled, unique_planned_task_ids: [...uniquePlanned].sort(), unique_completed_task_ids: [...uniqueCompleted].sort() } };
+  return {
+    facts,
+    days,
+    details: {
+      deferredAndCancelled,
+      unique_planned_task_ids: [...uniquePlanned].sort(),
+      unique_completed_task_ids: [...uniqueCompleted].sort(),
+      unknown_reason: null,
+    },
+  };
 }
 
 function deltaEntry(current, previous, unit) {
@@ -1024,8 +1104,10 @@ function buildComparison({ currentDates, effectiveEnd, sameWeekdaysPrevious, cur
   if (prevBefore.length) reasons.push({ code: 'previous_before_coverage', dates: prevBefore });
   if (prevUnrecorded.length) reasons.push({ code: 'previous_unrecorded', dates: prevUnrecorded });
   if (prevFuture.length) reasons.push({ code: 'previous_future', dates: prevFuture });
-  const eligible = reasons.length === 0;
   const prevWindow = buildWindowFacts(prevDates);
+  if (currentFacts.unknown_reason) reasons.push({ code: 'current_no_recorded_days', dates: [] });
+  if (prevWindow.facts.unknown_reason) reasons.push({ code: 'previous_no_recorded_days', dates: [] });
+  const eligible = reasons.length === 0;
   return {
     eligible,
     rule: sameWeekdaysPrevious ? 'previous_same_weekdays' : 'previous_equal_length_window',
@@ -1108,7 +1190,7 @@ const periods = {
 
 // ---------- AI 当前状态（as of today，不随周期变化） ----------
 function buildAiCurrent() {
-  const accessible = aiDelegations.filter((row) => row.accessible === 1);
+  const accessible = aiDelegations.filter(isAccessibleAi);
   const pending = accessible
     .filter((row) => row.status === 'pending_acceptance' && !row.archived_at)
     .sort((a, b) => (b.updated_at ?? '').localeCompare(a.updated_at ?? '') || a.id.localeCompare(b.id));
@@ -1120,13 +1202,12 @@ function buildAiCurrent() {
   return {
     as_of: TODAY,
     accessible_count: accessible.length,
-    inaccessible_count: aiDelegations.length - accessible.length,
     pending_acceptance: { count: pending.length, ids: pending.map((row) => row.id) },
     failed_not_returned: { count: failedNotReturned.length, ids: failedNotReturned.map((row) => row.id).sort() },
     cancelled_not_returned: { count: cancelledNotReturned.length, ids: cancelledNotReturned.map((row) => row.id).sort() },
     returned: { count: returned.length, ids: returned.map((row) => row.id).sort() },
     by_status: byStatus,
-    note: '当前状态是查询时点快照，不属于任何统计周期；returned 与 failed/cancelled 可能重叠。',
+    note: '当前状态是查询时点快照，不属于任何统计周期；returned 与 failed/cancelled 可能重叠；已过滤不可访问委派。',
   };
 }
 const aiCurrent = buildAiCurrent();
@@ -1351,7 +1432,7 @@ function buildSources() {
   };
   const rows = [
     ['tasks', tasks.length, tasks.flatMap((t) => [localDate(t.created_at), localDate(t.completed_at), localDate(t.cancelled_at)])],
-    ['events', events.length, events.flatMap((e) => [e.date, localDate(e.created_at), localDate(e.updated_at)])],
+    ['events', events.length, events.flatMap((e) => [e.date, localDate(e.created_at)])],
     ['focus_sessions', focusSessions.length, focusDates()],
     ['habits', habits.length, habits.map((h) => localDate(h.created_at))],
     ['habit_checkins', habitCheckins.length, habitCheckins.map((c) => c.date)],
@@ -1492,7 +1573,7 @@ function buildBoundaryCases() {
     ['time_recorded_rate', periods.custom.facts.time_recorded_rate],
   ];
   for (const [metric, value] of rateChecks) {
-    if (value && value.value === null) {
+    if (value && value.value === null && value.null_reason === 'zero_denominator') {
       zeroDenominators.push({
         period: 'custom',
         metric,
@@ -1502,6 +1583,13 @@ function buildBoundaryCases() {
       });
     }
   }
+  const unknownWindows = Object.entries(periods)
+    .filter(([, period]) => period.facts.unknown_reason)
+    .map(([key, period]) => ({
+      period: key,
+      reason: period.facts.unknown_reason,
+      recorded_days: 0,
+    }));
 
   const snapshotDrifts = Object.entries(days)
     .filter(([, rec]) => rec.drift.length > 0)
@@ -1520,6 +1608,7 @@ function buildBoundaryCases() {
     },
     unrecorded_days: unrecordedWithinCoverage,
     zero_denominators: zeroDenominators,
+    unknown_windows: unknownWindows,
     week_in_progress: {
       calendar_start: thisWeekStart,
       calendar_end: thisWeekEnd,
@@ -1550,7 +1639,10 @@ const result = {
     live_recompute: '镜像 apps/server/src/services/daily-reviews.ts computeLiveReviewSummary',
     canonical: 'daily_reviews.snapshot_json 优先；无快照时使用 live 重算；live 漂移仅作诊断',
     rounding: { rates: '百分比保留 1 位小数', focus_ratio: '整数百分比（四舍五入）', median: '偶数个样本取中间两项均值，保留 1 位小数' },
+    recorded_marker: '仅活动记录与业务时间戳（date/created_at/completed_at/cancelled_at/archived_at/returned_to_self_at 等）可作为记录标记；updated_at、remote_updated_at、last_synced_at 等纯编辑/同步时间不计入',
+    ai_access: '不可访问（accessible≠1）的 AI 委派及其关联反馈在计算覆盖日期与所有用户侧汇总前过滤，不输出其 ID 或数量',
     zero_denominator: '分母为 0 时返回 value=null 且 null_reason=zero_denominator',
+    no_recorded_days: '窗口内没有任何已记录日时，所有指标返回 null 且 unknown_reason=no_recorded_days（比率 null_reason=no_recorded_days），不按 0 处理；已记录但实际为零的日期仍返回 0',
     heatmap_weights: HEATMAP_WEIGHTS,
   },
   coverage,
@@ -1578,6 +1670,7 @@ function printHuman(r) {
     const p = r.periods[key];
     const f = p.facts;
     lines.push(`[${key}] ${p.start}..${p.effective_end} (calendar_end=${p.calendar_end}, ${p.status}) days=${f.recorded_days}/${p.coverage.total_days}`);
+    if (f.unknown_reason) lines.push(`  unknown_reason=${f.unknown_reason}（无已记录日，指标为 null）`);
     lines.push(
       `  任务完成 ${f.tasks_completed_days}/${f.tasks_planned_days}=${fmtRate(f.task_completion_rate)}；唯一任务 ${f.unique_tasks_completed}/${f.unique_tasks_planned}=${fmtRate(f.unique_task_completion_rate)}`,
     );
@@ -1602,7 +1695,7 @@ function printHuman(r) {
   lines.push(
     `里程碑: 最佳专注=${r.milestones.best_focus_day?.date}(${r.milestones.best_focus_day?.value}) 最佳任务=${r.milestones.best_task_day?.date}(${r.milestones.best_task_day?.value}) 最长日连续打卡=${r.milestones.habit_streaks_daily.best?.habit_id}(${r.milestones.habit_streaks_daily.best?.longest_days}天)`,
   );
-  lines.push(`边界: 跨午夜专注=${r.boundary_cases.cross_midnight_focus.map((x) => x.session_id).join(',') || '无'} 跨周AI归档=${r.boundary_cases.cross_week_ai_archive.map((x) => x.id).join(',') || '无'} 快照漂移日=${r.boundary_cases.snapshot_drift.map((x) => x.date).join(',') || '无'}`);
+  lines.push(`边界: 跨午夜专注=${r.boundary_cases.cross_midnight_focus.map((x) => x.session_id).join(',') || '无'} 跨周AI归档=${r.boundary_cases.cross_week_ai_archive.map((x) => x.id).join(',') || '无'} 快照漂移日=${r.boundary_cases.snapshot_drift.map((x) => x.date).join(',') || '无'} 未知窗口=${r.boundary_cases.unknown_windows.map((x) => x.period).join(',') || '无'}`);
   process.stdout.write(`${lines.join('\n')}\n`);
 }
 

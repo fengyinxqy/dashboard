@@ -1,4 +1,6 @@
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
@@ -28,6 +30,19 @@ type Json = any;
 
 function fact(period: Json) {
   return period.facts;
+}
+
+function withMutatedLedger(mutate: (ledger: Json) => void, run: (ledgerFile: string) => void): void {
+  const dir = mkdtempSync(join(insightsDir, '.tmp-regression-'));
+  try {
+    const ledger = JSON.parse(readFileSync(join(insightsDir, 'sample-ledger.json'), 'utf8')) as Json;
+    mutate(ledger);
+    const ledgerFile = join(dir, 'ledger.json');
+    writeFileSync(ledgerFile, JSON.stringify(ledger), 'utf8');
+    run(ledgerFile);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 describe('insights sample ledger recompute (ARIE-40)', () => {
@@ -80,7 +95,7 @@ describe('insights sample ledger recompute (ARIE-40)', () => {
     expect(f.ai.archived_deliveries).toBe(4);
     expect(f.ai.cycle_samples).toEqual([16, 20, 22, 24]);
     expect(f.ai.cycle_median_minutes).toBe(21);
-    expect(f.ai.excluded_inaccessible).toBe(1);
+    expect(f.ai).not.toHaveProperty('excluded_inaccessible');
     expect(f.ai.returned_events).toBe(1);
     expect(f.deferred_task_days).toBe(1);
     expect(f.cancelled_task_days).toBe(2);
@@ -162,7 +177,7 @@ describe('insights sample ledger recompute (ARIE-40)', () => {
   it('keeps AI current state as-of query time separate from period metrics', () => {
     expect(output.ai_current.as_of).toBe('2026-12-25');
     expect(output.ai_current.accessible_count).toBe(8);
-    expect(output.ai_current.inaccessible_count).toBe(1);
+    expect(output.ai_current).not.toHaveProperty('inaccessible_count');
     expect(output.ai_current.pending_acceptance).toEqual({ count: 1, ids: ['A5'] });
     expect(output.ai_current.failed_not_returned).toEqual({ count: 1, ids: ['A9'] });
     expect(output.ai_current.cancelled_not_returned).toEqual({ count: 0, ids: [] });
@@ -173,6 +188,10 @@ describe('insights sample ledger recompute (ARIE-40)', () => {
       cancelled: 1,
       failed: 1,
     });
+    expect(output.coverage.table_counts.ai_delegations).toBe(8);
+    expect(output.coverage.table_counts.ai_delegation_feedback).toBe(1);
+    expect(output.coverage.sources.ai_delegations.row_count).toBe(8);
+    expect(JSON.stringify(output)).not.toContain('A7');
   });
 
   it('builds the yearly heatmap with four states and weighted values', () => {
@@ -266,6 +285,190 @@ describe('insights sample ledger recompute (ARIE-40)', () => {
       { field: 'tasks_without_time', snapshot: 1, live: 0 },
       { field: 'completed_task_ids', snapshot: ['T1', 'T5'], live: ['T1'] },
     ]);
+  });
+});
+
+describe('insights review regressions (ARIE-40)', () => {
+  const baseline = runJson<Json>(recomputeScript, ['--json']);
+  const baselineSql = runJson<Json>(validateScript, ['--json']);
+
+  it('does not treat a pure event edit timestamp as a recorded day', () => {
+    withMutatedLedger(
+      (ledger) => {
+        const event = ledger.tables.events.find((row: Json) => row.id === 'E5');
+        // 12-19 12:00 Asia/Shanghai；仅编辑旧日程，不产生任何活动记录
+        event.updated_at = '2026-12-19T04:00:00Z';
+      },
+      (ledgerFile) => {
+        const mutated = runJson<Json>(recomputeScript, ['--json', '--ledger', ledgerFile]);
+        expect(mutated.coverage.coverage_start).toBe('2026-12-14');
+        expect(mutated.coverage.recorded_days).toHaveLength(11);
+        expect(mutated.coverage.unrecorded_days).toEqual(['2026-12-19']);
+        expect(mutated.days['2026-12-19'].state).toBe('unrecorded');
+        expect(mutated.periods.this_week.comparison.eligible).toBe(true);
+        expect(mutated.periods.this_week.facts.habit_quota).toEqual(baseline.periods.this_week.facts.habit_quota);
+        expect(mutated.periods.last_7d.coverage.recorded_days).toHaveLength(6);
+        expect(mutated.periods.last_7d.facts.habit_quota.expected).toBe(12);
+        expect(mutated.periods.last_7d.comparison.eligible).toBe(false);
+        expect(mutated).toEqual(baseline);
+
+        const mutatedSql = runJson<Json>(validateScript, ['--json', '--ledger', ledgerFile]);
+        expect(mutatedSql.ok).toBe(true);
+        expect(mutatedSql.queries).toEqual(baselineSql.queries);
+        expect(mutatedSql.queries.daily_record_markers).toHaveLength(11);
+        expect(mutatedSql.queries.daily_record_markers.find((row: Json) => row.record_date === '2026-12-19')).toBeUndefined();
+        expect(mutatedSql.queries.coverage_gap_days.filter((row: Json) => row.state === 'unrecorded')).toEqual([
+          { record_date: '2026-12-19', state: 'unrecorded' },
+        ]);
+      },
+    );
+  });
+
+  it('returns null with reason for windows without recorded days while keeping recorded zeros', () => {
+    const before = runJson<Json>(recomputeScript, [
+      '--json',
+      '--custom-start',
+      '2026-12-01',
+      '--custom-end',
+      '2026-12-07',
+    ]);
+    const custom = before.periods.custom;
+    expect(custom.coverage.recorded_days).toEqual([]);
+    expect(custom.coverage.before_coverage_days).toHaveLength(7);
+    const f = custom.facts;
+    expect(f.recorded_days).toBe(0);
+    expect(f.unknown_reason).toBe('no_recorded_days');
+    expect(f.tasks_planned_days).toBeNull();
+    expect(f.tasks_completed_days).toBeNull();
+    expect(f.unique_tasks_planned).toBeNull();
+    expect(f.unique_tasks_completed).toBeNull();
+    expect(f.planned_task_minutes).toBeNull();
+    expect(f.task_focus_minutes).toBeNull();
+    expect(f.standalone_focus_minutes).toBeNull();
+    expect(f.focus_minutes_total).toBeNull();
+    expect(f.tasks_without_time).toBeNull();
+    expect(f.habit_checkins).toBeNull();
+    expect(f.deferred_task_days).toBeNull();
+    expect(f.cancelled_task_days).toBeNull();
+    const unknownRate = {
+      numerator: null,
+      denominator: null,
+      value: null,
+      unit: 'percent',
+      null_reason: 'no_recorded_days',
+    };
+    expect(f.task_completion_rate).toEqual(unknownRate);
+    expect(f.unique_task_completion_rate).toEqual(unknownRate);
+    expect(f.focus_ratio).toEqual(unknownRate);
+    expect(f.time_recorded_rate).toEqual(unknownRate);
+    expect(f.habit_quota.done).toBeNull();
+    expect(f.habit_quota.expected).toBeNull();
+    expect(f.habit_quota.rate).toEqual(unknownRate);
+    expect(f.habit_quota.weeks).toEqual([]);
+    expect(f.habit_quota.unknown_reason).toBe('no_recorded_days');
+    expect(f.ai.archived_deliveries).toBeNull();
+    expect(f.ai.cycle_median_minutes).toBeNull();
+    expect(f.ai.returned_events).toBeNull();
+    expect(f.ai.unknown_reason).toBe('no_recorded_days');
+    expect(f.review.final_days).toBeNull();
+    expect(f.review.final_rate).toEqual(unknownRate);
+    expect(f.review.any_rate).toEqual(unknownRate);
+    expect(f.review.unknown_reason).toBe('no_recorded_days');
+
+    expect(custom.comparison.eligible).toBe(false);
+    expect(custom.comparison.deltas).toBeNull();
+    expect(custom.comparison.previous.facts.unknown_reason).toBe('no_recorded_days');
+    expect(custom.comparison.reasons.map((r: Json) => r.code)).toEqual([
+      'current_before_coverage',
+      'previous_before_coverage',
+      'current_no_recorded_days',
+      'previous_no_recorded_days',
+    ]);
+    expect(before.boundary_cases.zero_denominators).toEqual([]);
+    expect(before.boundary_cases.unknown_windows).toEqual([
+      { period: 'custom', reason: 'no_recorded_days', recorded_days: 0 },
+    ]);
+
+    // 已记录但实际为零的日期：仍返回 0，不误判为未知
+    const zeroDay = runJson<Json>(recomputeScript, [
+      '--json',
+      '--custom-start',
+      '2026-12-20',
+      '--custom-end',
+      '2026-12-20',
+    ]).periods.custom;
+    expect(zeroDay.coverage.recorded_days).toEqual(['2026-12-20']);
+    expect(zeroDay.facts.unknown_reason).toBeNull();
+    expect(zeroDay.facts.tasks_planned_days).toBe(0);
+    expect(zeroDay.facts.tasks_completed_days).toBe(0);
+    expect(zeroDay.facts.focus_minutes_total).toBe(0);
+    expect(zeroDay.facts.habit_checkins).toBe(0);
+    expect(zeroDay.facts.review.final_days).toBe(0);
+    expect(zeroDay.facts.review.final_rate.value).toBe(0);
+    expect(zeroDay.facts.task_completion_rate.value).toBeNull();
+    expect(zeroDay.facts.task_completion_rate.null_reason).toBe('zero_denominator');
+    expect(zeroDay.facts.habit_quota.unknown_reason).toBeNull();
+  });
+
+  it('filters inaccessible AI delegations and linked feedback before coverage and user summaries', () => {
+    withMutatedLedger(
+      (ledger) => {
+        const a7 = ledger.tables.ai_delegations.find((row: Json) => row.id === 'A7');
+        a7.created_at = '2026-12-13T02:59:00Z';
+        a7.dispatched_at = '2026-12-13T03:00:00Z';
+        a7.archived_at = '2026-12-13T04:00:00Z';
+        a7.updated_at = '2026-12-13T04:00:00Z';
+        a7.remote_updated_at = '2026-12-13T03:50:00Z';
+        ledger.tables.ai_delegation_feedback.push({
+          id: 'FB2',
+          delegation_id: 'A7',
+          request_id: 'req-fb-2',
+          content: '不可访问委派的关联反馈',
+          remote_comment_id: 'comment-2',
+          created_at: '2026-12-19T04:00:00Z',
+        });
+      },
+      (ledgerFile) => {
+        const mutated = runJson<Json>(recomputeScript, ['--json', '--ledger', ledgerFile]);
+        expect(mutated.coverage.coverage_start).toBe('2026-12-14');
+        expect(mutated.coverage.recorded_days).toHaveLength(11);
+        expect(mutated.coverage.unrecorded_days).toEqual(['2026-12-19']);
+        expect(mutated.days['2026-12-13']).toBeUndefined();
+        expect(mutated.periods.last_7d.coverage.recorded_days).toHaveLength(6);
+        expect(mutated.periods.this_week.facts).toEqual(baseline.periods.this_week.facts);
+        expect(mutated.coverage.table_counts.ai_delegations).toBe(8);
+        expect(mutated.coverage.table_counts.ai_delegation_feedback).toBe(1);
+        expect(mutated.coverage.sources.ai_delegations.row_count).toBe(8);
+        expect(mutated.coverage.sources.ai_delegation_feedback.row_count).toBe(1);
+        expect(mutated.ai_current.accessible_count).toBe(8);
+        expect(mutated.ai_current).not.toHaveProperty('inaccessible_count');
+        const text = JSON.stringify(mutated);
+        expect(text).not.toContain('A7');
+        expect(text).not.toContain('FB2');
+
+        const mutatedSql = runJson<Json>(validateScript, ['--json', '--ledger', ledgerFile]);
+        expect(mutatedSql.ok).toBe(true);
+        expect(mutatedSql.queries.coverage_gap_days).toHaveLength(12);
+        expect(mutatedSql.queries.coverage_gap_days[0].record_date).toBe('2026-12-14');
+        expect(mutatedSql.queries.coverage_gap_days.filter((row: Json) => row.state === 'unrecorded')).toEqual([
+          { record_date: '2026-12-19', state: 'unrecorded' },
+        ]);
+        expect(mutatedSql.queries.daily_record_markers.find((row: Json) => row.record_date === '2026-12-13')).toBeUndefined();
+        expect(mutatedSql.queries.daily_record_markers.find((row: Json) => row.record_date === '2026-12-19')).toBeUndefined();
+        expect(mutatedSql.queries.earliest_dates_by_source.find((row: Json) => row.source === 'ai_delegations')).toEqual({
+          source: 'ai_delegations',
+          earliest: '2026-12-17',
+          latest: '2026-12-24',
+        });
+        expect(
+          mutatedSql.queries.earliest_dates_by_source.find((row: Json) => row.source === 'ai_delegation_feedback'),
+        ).toEqual({
+          source: 'ai_delegation_feedback',
+          earliest: '2026-12-22',
+          latest: '2026-12-22',
+        });
+      },
+    );
   });
 });
 

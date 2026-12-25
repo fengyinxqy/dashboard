@@ -24,6 +24,13 @@
   --accent-border: rgba(15, 118, 110, 0.28);
   --accent-contrast: #ffffff;
 
+  /* Global Pointer Ambient Glow (Light) */
+  --pointer-glow-blend: multiply;
+  --pointer-glow-core-inner: rgba(15, 118, 110, 0.068);
+  --pointer-glow-core-mid: rgba(20, 184, 166, 0.032);
+  --pointer-glow-halo-inner: rgba(13, 148, 136, 0.046);
+  --pointer-glow-halo-mid: rgba(56, 189, 248, 0.02);
+
   /* Semantic Status */
   --success: #15803d;
   --success-soft: rgba(21, 128, 61, 0.1);
@@ -129,6 +136,13 @@
   --accent-soft: rgba(45, 212, 191, 0.12);
   --accent-border: rgba(45, 212, 191, 0.34);
   --accent-contrast: #06211e;
+
+  /* Global Pointer Ambient Glow (Dark) */
+  --pointer-glow-blend: screen;
+  --pointer-glow-core-inner: rgba(45, 212, 191, 0.1);
+  --pointer-glow-core-mid: rgba(45, 212, 191, 0.042);
+  --pointer-glow-halo-inner: rgba(56, 189, 248, 0.06);
+  --pointer-glow-halo-mid: rgba(45, 212, 191, 0.022);
 
   /* Semantic Status */
   --success: #4ade80;

@@ -24,6 +24,7 @@ import CommandPalette from '@/components/CommandPalette.vue';
 import DataBackupModal from '@/components/DataBackupModal.vue';
 import EventModal from '@/components/EventModal.vue';
 import FeatureRequestDrawer from '@/components/FeatureRequestDrawer.vue';
+import GlobalPointerGlow from '@/components/GlobalPointerGlow.vue';
 import TaskModal from '@/components/TaskModal.vue';
 import { useDashboardStore } from '@/stores/dashboard';
 import { useFocusTimerStore } from '@/stores/focusTimer';
@@ -116,6 +117,7 @@ onUnmounted(() => {
 
 <template>
   <div class="app-shell" :class="{ collapsed }">
+    <GlobalPointerGlow />
     <a href="#main-content" class="skip-link">跳转到主内容</a>
 
     <!-- Desktop Sidebar / Icon Rail -->

@@ -1,6 +1,9 @@
 import type { FastifyInstance } from 'fastify';
 import type { AppContext } from '../context';
+import { registerAiDelegationRoutes } from './ai-delegations';
 import { registerCountdownRoutes } from './countdowns';
+import { registerDailyPlanRoutes } from './daily-plans';
+import { registerDailyReviewRoutes } from './daily-reviews';
 import { registerDashboardRoutes } from './dashboard';
 import { registerEventRoutes } from './events';
 import { registerFeatureRequestRoutes } from './feature-requests';
@@ -15,6 +18,9 @@ import { registerTaskRoutes } from './tasks';
 export function registerRoutes(app: FastifyInstance, ctx: AppContext): void {
   registerSystemRoutes(app, ctx);
   registerDashboardRoutes(app, ctx);
+  registerDailyPlanRoutes(app, ctx);
+  registerDailyReviewRoutes(app, ctx);
+  registerAiDelegationRoutes(app, ctx);
   registerTaskRoutes(app, ctx);
   registerHabitRoutes(app, ctx);
   registerFocusRoutes(app, ctx);

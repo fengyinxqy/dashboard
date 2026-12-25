@@ -7,12 +7,15 @@ import type { AppContext } from './context';
 import { AppError } from './errors';
 import { registerRoutes } from './routes';
 import { createMulticaDispatcher, type IssueDispatcher } from './services/multica-dispatcher';
+import { createMulticaBridge, type MulticaBridge } from './services/multica-bridge';
 
-export interface BuildAppOptions extends Omit<AppContext, 'dispatcher'> {
+export interface BuildAppOptions extends Omit<AppContext, 'dispatcher' | 'bridge'> {
   staticDir?: string;
   logger?: boolean | Record<string, unknown>;
   /** 未传入时按环境变量选择：配置 MULTICA_API_TOKEN 走 HTTP API，否则使用本机 Multica CLI */
   dispatcher?: IssueDispatcher | null;
+  /** 未传入时按环境变量选择：配置 MULTICA_API_TOKEN 走 HTTP API，否则使用本机 Multica CLI */
+  bridge?: MulticaBridge;
 }
 
 export function buildApp(options: BuildAppOptions): FastifyInstance {
@@ -66,6 +69,8 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     options.dispatcher === undefined
       ? createMulticaDispatcher({ searchDir: process.cwd(), workDir: options.dataDir })
       : options.dispatcher;
-  registerRoutes(app, { db: options.db, dataDir: options.dataDir, dispatcher });
+  const bridge =
+    options.bridge ?? createMulticaBridge({ searchDir: process.cwd(), workDir: options.dataDir });
+  registerRoutes(app, { db: options.db, dataDir: options.dataDir, dispatcher, bridge });
   return app;
 }

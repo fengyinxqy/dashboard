@@ -42,3 +42,38 @@ export function dayRangeUtc(dateStr: string): { start: string; end: string } {
   const end = new Date(y, m - 1, d + 1, 0, 0, 0, 0);
   return { start: start.toISOString(), end: end.toISOString() };
 }
+
+/** 本地日期当日 [00:00, 次日 00:00) 的毫秒时间戳区间 */
+export function dayBoundsMs(dateStr: string): { start: number; end: number } {
+  const [y, m, d] = parseDateParts(dateStr);
+  return {
+    start: new Date(y, m - 1, d, 0, 0, 0, 0).getTime(),
+    end: new Date(y, m - 1, d + 1, 0, 0, 0, 0).getTime(),
+  };
+}
+
+/** 本地日期 + HH:mm 对应的毫秒时间戳 */
+export function localDateTimeMs(dateStr: string, time: string): number {
+  const [y, m, d] = parseDateParts(dateStr);
+  const [hh, mm] = time.split(':').map(Number);
+  return new Date(y, m - 1, d, hh ?? 0, mm ?? 0, 0, 0).getTime();
+}
+
+/** "HH:mm" → 当日分钟数 */
+export function timeToMinutes(time: string): number {
+  const [hh, mm] = time.split(':').map(Number);
+  return (hh ?? 0) * 60 + (mm ?? 0);
+}
+
+/** 当日分钟数 → "HH:mm"（超过 24:00 时截断到 23:59，仅用于展示窗口内时间） */
+export function minutesToTime(totalMinutes: number): string {
+  const clamped = Math.max(0, Math.min(24 * 60 - 1, Math.round(totalMinutes)));
+  const hh = Math.floor(clamped / 60);
+  const mm = clamped % 60;
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+/** 当前本地时间距当日 00:00 的分钟数 */
+export function localMinutesNow(now: Date = new Date()): number {
+  return now.getHours() * 60 + now.getMinutes();
+}

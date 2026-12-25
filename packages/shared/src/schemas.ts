@@ -51,11 +51,23 @@ const offsetSchema = z.coerce.number().int().min(0).default(0);
 
 // ---------- 枚举 ----------
 
-export const taskStatusSchema = z.enum(['todo', 'done']);
+export const taskStatusSchema = z.enum(['todo', 'done', 'cancelled']);
 export const taskPrioritySchema = z.enum(['low', 'medium', 'high']);
 export const featureRequestStatusSchema = z.enum(['pending', 'claimed', 'failed']);
 export const focusModeSchema = z.enum(['focus', 'break']);
 export const focusStatusSchema = z.enum(['completed', 'abandoned']);
+export const dailyReviewStatusSchema = z.enum(['draft', 'final']);
+export const carryoverActionSchema = z.enum(['move', 'keep', 'cancel']);
+export const assigneeTypeSchema = z.enum(['member', 'agent', 'squad']);
+export const aiDelegationStatusSchema = z.enum([
+  'awaiting_pickup',
+  'running',
+  'needs_user',
+  'pending_acceptance',
+  'archived',
+  'failed',
+  'cancelled',
+]);
 
 // ---------- 实体（响应 / 导出通用） ----------
 
@@ -68,7 +80,9 @@ export const taskEntitySchema = z.object({
   is_today_focus: z.boolean(),
   due_date: dateSchema.nullable(),
   sort_order: z.number().int(),
+  estimated_minutes: z.number().int().min(1).max(1440).nullable().default(null),
   completed_at: datetimeSchema.nullable(),
+  cancelled_at: datetimeSchema.nullable().default(null),
   source_note_id: z.string().nullable(),
   source_event_id: z.string().nullable().default(null),
   created_at: datetimeSchema,
@@ -93,6 +107,13 @@ export const habitCheckinEntitySchema = z.object({
   created_at: datetimeSchema,
 });
 
+export const focusIntervalSchema = z
+  .object({
+    start_at: datetimeSchema,
+    end_at: datetimeSchema,
+  })
+  .strict();
+
 export const focusSessionEntitySchema = z.object({
   id: z.string(),
   task_id: z.string().nullable(),
@@ -102,6 +123,7 @@ export const focusSessionEntitySchema = z.object({
   status: focusStatusSchema,
   started_at: datetimeSchema,
   ended_at: datetimeSchema.nullable(),
+  intervals: z.array(focusIntervalSchema).nullable().default(null),
   created_at: datetimeSchema,
 });
 
@@ -125,6 +147,7 @@ export const eventEntitySchema = z.object({
   all_day: z.boolean(),
   color: z.string(),
   note: z.string(),
+  task_id: idSchema.nullable().default(null),
   created_at: datetimeSchema,
   updated_at: datetimeSchema,
 });
@@ -210,6 +233,7 @@ export type FeatureRequestAttachment = z.infer<typeof featureRequestAttachmentSc
 export type Habit = z.infer<typeof habitEntitySchema>;
 export type HabitCheckin = z.infer<typeof habitCheckinEntitySchema>;
 export type FocusSession = z.infer<typeof focusSessionEntitySchema>;
+export type FocusInterval = z.infer<typeof focusIntervalSchema>;
 export type Note = z.infer<typeof noteEntitySchema>;
 export type Event = z.infer<typeof eventEntitySchema>;
 export type Countdown = z.infer<typeof countdownEntitySchema>;
@@ -217,6 +241,10 @@ export type LinkGroup = z.infer<typeof linkGroupEntitySchema>;
 export type Link = z.infer<typeof linkEntitySchema>;
 export type TaskStatus = z.infer<typeof taskStatusSchema>;
 export type TaskPriority = z.infer<typeof taskPrioritySchema>;
+export type DailyReviewStatus = z.infer<typeof dailyReviewStatusSchema>;
+export type CarryoverAction = z.infer<typeof carryoverActionSchema>;
+export type AssigneeType = z.infer<typeof assigneeTypeSchema>;
+export type AiDelegationStatus = z.infer<typeof aiDelegationStatusSchema>;
 
 export interface HabitWithStats extends Habit {
   checkins: string[];
@@ -230,6 +258,27 @@ export interface CountdownWithDays extends Countdown {
 
 export interface LinkGroupWithLinks extends LinkGroup {
   links: Link[];
+}
+
+export interface DailyPlanDashboardSummary {
+  date: string;
+  work_start: string;
+  work_end: string;
+  focus_task_ids: string[] | null;
+  focus_configured: boolean;
+  skipped_at: string | null;
+  remaining_minutes: number;
+  carryover_count: number;
+}
+
+export interface AiDelegationSummary {
+  needs_user: number;
+  pending_acceptance: number;
+  running: number;
+  awaiting_pickup: number;
+  failed: number;
+  cancelled: number;
+  total: number;
 }
 
 export interface DashboardToday {
@@ -246,6 +295,9 @@ export interface DashboardToday {
   link_groups: LinkGroupWithLinks[];
   ungrouped_links: Link[];
   focus_summary: { completed_sessions: number; focus_minutes: number };
+  daily_plan: DailyPlanDashboardSummary;
+  ai_delegations: AiDelegation[];
+  ai_delegations_summary: AiDelegationSummary;
 }
 
 export interface SearchResult {
@@ -274,6 +326,7 @@ export const taskCreateSchema = z
     is_today_focus: z.boolean().optional(),
     due_date: dateSchema.nullable().optional(),
     sort_order: z.number().int().min(-1_000_000).max(1_000_000).optional(),
+    estimated_minutes: z.number().int().min(1).max(1440).nullable().optional(),
   })
   .strict();
 
@@ -286,6 +339,7 @@ export const taskUpdateSchema = z
     is_today_focus: z.boolean().optional(),
     due_date: dateSchema.nullable().optional(),
     sort_order: z.number().int().min(-1_000_000).max(1_000_000).optional(),
+    estimated_minutes: z.number().int().min(1).max(1440).nullable().optional(),
   })
   .strict();
 
@@ -348,6 +402,7 @@ export const focusSessionCreateSchema = z
     status: focusStatusSchema.default('completed'),
     started_at: datetimeSchema,
     ended_at: datetimeSchema.nullable().optional(),
+    intervals: z.array(focusIntervalSchema).min(1).max(100).optional(),
   })
   .strict();
 
@@ -416,6 +471,7 @@ export const eventCreateSchema = z
     color: z.string().trim().max(32).optional(),
     note: z.string().max(2000).optional(),
     sync_to_task: z.boolean().optional(),
+    task_id: idSchema.nullable().optional(),
   })
   .strict();
 
@@ -559,6 +615,340 @@ export const featureRequestListQuerySchema = z
     offset: offsetSchema,
   })
   .strict();
+
+// ---------- 每日计划与结转 ----------
+
+export const dailyDateParamSchema = z.object({ date: dateSchema }).strict();
+export const dailySuggestionParamSchema = z.object({ date: dateSchema, suggestionId: idSchema }).strict();
+export const carryoverUndoParamSchema = z.object({ date: dateSchema, taskId: idSchema }).strict();
+
+export const dailyPlanUpdateSchema = z
+  .object({
+    work_start: timeSchema.optional(),
+    work_end: timeSchema.optional(),
+    focus_task_ids: z
+      .array(idSchema)
+      .max(3, '最多选择 3 个专注任务')
+      .refine((ids) => new Set(ids).size === ids.length, '专注任务不能重复')
+      .nullable()
+      .optional(),
+    skipped: z.boolean().optional(),
+  })
+  .strict();
+
+export const carryoverItemSchema = z
+  .object({
+    task_id: idSchema,
+    action: carryoverActionSchema,
+    target_date: dateSchema.nullable().optional(),
+  })
+  .strict();
+
+export const carryoverApplySchema = z
+  .object({ items: z.array(carryoverItemSchema).min(1).max(200) })
+  .strict();
+
+export const scheduleSuggestionCreateSchema = z
+  .object({
+    focus_task_ids: z
+      .array(idSchema)
+      .max(3, '最多选择 3 个专注任务')
+      .refine((ids) => new Set(ids).size === ids.length, '专注任务不能重复')
+      .optional(),
+    work_start: timeSchema.optional(),
+    work_end: timeSchema.optional(),
+  })
+  .strict();
+
+export const scheduleSuggestionConfirmItemSchema = z
+  .object({
+    task_id: idSchema,
+    date: dateSchema.optional(),
+    start_time: timeSchema,
+    end_time: timeSchema,
+  })
+  .strict();
+
+export const scheduleSuggestionConfirmSchema = z
+  .object({
+    items: z.array(scheduleSuggestionConfirmItemSchema).min(1).max(50).optional(),
+  })
+  .strict();
+
+export const dailyReviewUpdateSchema = z
+  .object({
+    reflection: z.string().max(2000).optional(),
+    status: dailyReviewStatusSchema.optional(),
+    skipped: z.boolean().optional(),
+  })
+  .strict();
+
+export interface DailyPlanView {
+  date: string;
+  work_start: string;
+  work_end: string;
+  focus_task_ids: string[] | null;
+  focus_configured: boolean;
+  skipped_at: string | null;
+  saved: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface DailyPlanFreeSlot {
+  start_time: string;
+  end_time: string;
+  minutes: number;
+}
+
+export interface CarryoverCandidate {
+  task: Task;
+  original_date: string;
+}
+
+export interface CarryoverDecision {
+  id: string;
+  date: string;
+  task_id: string;
+  action: CarryoverAction;
+  target_date: string | null;
+  previous_due_date: string | null;
+  task_snapshot: Task | null;
+  created_at: string;
+}
+
+export interface DailyPlanResponse {
+  date: string;
+  plan: DailyPlanView;
+  remaining_minutes: number;
+  free_slots: DailyPlanFreeSlot[];
+  focus_tasks: Task[];
+  carryover_candidates: CarryoverCandidate[];
+  carryover_decisions: CarryoverDecision[];
+}
+
+export interface ScheduleSuggestionItem {
+  task_id: string;
+  title: string;
+  date: string;
+  start_time: string;
+  end_time: string;
+  minutes: number;
+  estimated_minutes: number;
+}
+
+export interface ScheduleSuggestionUnscheduled {
+  task_id: string;
+  title: string;
+  reason: string;
+}
+
+export interface ScheduleSuggestionEntity {
+  id: string;
+  plan_date: string;
+  items: ScheduleSuggestionItem[];
+  unscheduled: ScheduleSuggestionUnscheduled[];
+  confirmed_at: string | null;
+  created_at: string;
+}
+
+export interface ScheduleSuggestionPreviewResponse {
+  suggestion: ScheduleSuggestionEntity;
+  free_slots: DailyPlanFreeSlot[];
+  remaining_minutes: number;
+}
+
+export interface ScheduleSuggestionConfirmResponse {
+  suggestion: ScheduleSuggestionEntity;
+  created_events: Event[];
+  deduplicated: boolean;
+}
+
+// ---------- 每日复盘 ----------
+
+export interface DailyReviewEntity {
+  date: string;
+  reflection: string;
+  status: DailyReviewStatus;
+  skipped_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DailyReviewTask {
+  task_id: string;
+  title: string;
+  status: TaskStatus;
+  completed: boolean;
+  completed_at: string | null;
+  due_date: string | null;
+  priority: TaskPriority;
+  planned_minutes: number | null;
+  actual_minutes: number | null;
+  planned_recorded: boolean;
+  actual_recorded: boolean;
+  is_ai_delegated: boolean;
+}
+
+export interface DailyReviewSummary {
+  date: string;
+  completed_tasks: DailyReviewTask[];
+  remaining_tasks: DailyReviewTask[];
+  task_comparisons: DailyReviewTask[];
+  planned_minutes_total: number;
+  actual_focus_minutes_total: number;
+  standalone_focus_minutes: number;
+  focus_minutes_total: number;
+  tasks_without_time: number;
+  ai_pending_acceptance: AiDelegation[];
+  carryover_decisions: CarryoverDecision[];
+}
+
+export interface DailyReviewResponse {
+  date: string;
+  review: DailyReviewEntity | null;
+  summary: DailyReviewSummary;
+}
+
+// ---------- AI 任务委派 ----------
+
+export const aiDelegationResultRefSchema = z.object({
+  type: z.enum(['issue', 'link', 'attachment', 'comment']),
+  url: z.string(),
+  title: z.string().nullable().optional(),
+});
+
+export const aiDelegationFeedbackEntitySchema = z.object({
+  id: z.string(),
+  delegation_id: z.string(),
+  content: z.string(),
+  remote_comment_id: z.string().nullable(),
+  created_at: datetimeSchema,
+});
+
+export const aiDelegationEntitySchema = z.object({
+  id: z.string(),
+  request_id: z.string(),
+  source_task_id: z.string().nullable(),
+  title: z.string(),
+  description: z.string(),
+  expected_deliverable: z.string(),
+  project_id: z.string().nullable(),
+  assignee_id: z.string().nullable(),
+  assignee_type: assigneeTypeSchema.nullable(),
+  status: aiDelegationStatusSchema,
+  remote_issue_id: z.string().nullable(),
+  remote_issue_identifier: z.string().nullable(),
+  remote_issue_url: z.string().nullable(),
+  remote_status: z.string().nullable(),
+  remote_status_category: z.string().nullable(),
+  remote_updated_at: z.string().nullable(),
+  last_synced_at: z.string().nullable(),
+  last_sync_error: z.string().nullable(),
+  latest_progress: z.string().nullable(),
+  blocking_reason: z.string().nullable(),
+  result_summary: z.string().nullable(),
+  result_refs: z.array(aiDelegationResultRefSchema),
+  has_result: z.boolean(),
+  error: z.string().nullable(),
+  attempts: z.number().int(),
+  accessible: z.boolean(),
+  archived_at: z.string().nullable(),
+  returned_to_self_at: z.string().nullable(),
+  dispatched_at: z.string().nullable(),
+  created_at: z.string(),
+  updated_at: z.string(),
+  feedbacks: z.array(aiDelegationFeedbackEntitySchema).optional(),
+});
+
+export type AiDelegationResultRef = z.infer<typeof aiDelegationResultRefSchema>;
+export type AiDelegationFeedback = z.infer<typeof aiDelegationFeedbackEntitySchema>;
+export type AiDelegation = z.infer<typeof aiDelegationEntitySchema>;
+
+export const aiDelegationPreviewSchema = z
+  .object({
+    source_task_id: idSchema.optional(),
+    title: z.string().trim().max(200).optional(),
+    text: z.string().trim().max(4000).optional(),
+  })
+  .strict();
+
+export const aiDelegationCreateSchema = z
+  .object({
+    request_id: idSchema.optional(),
+    source_task_id: idSchema.nullable().optional(),
+    title: titleSchema,
+    description: z.string().max(20000).optional(),
+    expected_deliverable: z.string().max(2000).optional(),
+    project_id: idSchema.nullable().optional(),
+    assignee_id: idSchema.nullable().optional(),
+    assignee_type: assigneeTypeSchema.nullable().optional(),
+  })
+  .strict();
+
+export const aiDelegationListQuerySchema = z
+  .object({
+    status: aiDelegationStatusSchema.optional(),
+    source_task_id: idSchema.optional(),
+    include_archived: boolQuerySchema.optional(),
+    limit: limitSchema,
+    offset: offsetSchema,
+  })
+  .strict();
+
+export const aiDelegationSyncSchema = z
+  .object({ ids: z.array(idSchema).min(1).max(100).optional() })
+  .strict();
+
+export const aiDelegationArchiveSchema = z
+  .object({ complete_source_task: z.boolean().optional() })
+  .strict();
+
+export const aiDelegationFeedbackCreateSchema = z
+  .object({
+    content: z.string().trim().min(1, '反馈内容不能为空').max(5000),
+    request_id: idSchema.optional(),
+  })
+  .strict();
+
+export interface AiDelegationPreview {
+  title: string;
+  description: string;
+  expected_deliverable: string;
+  project_options: Array<{ id: string; name: string }>;
+  assignee_options: Array<{ id: string; name: string; type: AssigneeType; capability: string }>;
+  suggested_project_id: string | null;
+  suggested_assignee_id: string | null;
+  suggested_assignee_type: AssigneeType | null;
+  assignee_confidence: 'high' | 'low';
+  requires_choice: boolean;
+  bridge: {
+    mode: 'api' | 'cli';
+    available: boolean;
+    error: string | null;
+    default_project_id: string | null;
+    default_assignee_id: string | null;
+    default_assignee_type: AssigneeType | null;
+  };
+}
+
+export interface AiDelegationStatusCounts {
+  awaiting_pickup: number;
+  running: number;
+  needs_user: number;
+  pending_acceptance: number;
+  archived: number;
+  failed: number;
+  cancelled: number;
+}
+
+export interface AiDelegationSyncResult {
+  synced: number;
+  changed: number;
+  skipped: number;
+  offline: boolean;
+  errors: Array<{ id: string; message: string }>;
+}
 
 // ---------- 搜索 / 仪表盘 / 健康检查 ----------
 

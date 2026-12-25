@@ -37,7 +37,7 @@ export function registerSearchRoutes(app: FastifyInstance, ctx: AppContext): voi
 
     const tasks = await db
       .prepare<TaskRow>(
-        `SELECT * FROM tasks WHERE title LIKE @like ESCAPE '\\' OR description LIKE @like ESCAPE '\\'
+        `SELECT * FROM tasks WHERE cancelled_at IS NULL AND (title LIKE @like ESCAPE '\\' OR description LIKE @like ESCAPE '\\')
          ORDER BY CASE WHEN title LIKE @prefix ESCAPE '\\' THEN 0 ELSE 1 END, updated_at DESC, id ASC LIMIT @limit`,
       )
       .all({ like, prefix, limit });

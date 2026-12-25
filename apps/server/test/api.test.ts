@@ -544,7 +544,7 @@ describe('高频导航', () => {
       const upgradedDb = await openDb(dbPath);
       try {
         const version = (await upgradedDb.prepare('PRAGMA user_version').get()) as { user_version: number };
-        expect(version.user_version).toBe(6);
+        expect(version.user_version).toBe(7);
 
         const groups = (await upgradedDb
           .prepare('SELECT id, name, sort_order FROM link_groups ORDER BY sort_order ASC, created_at ASC')

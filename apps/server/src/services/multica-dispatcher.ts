@@ -80,7 +80,7 @@ export function buildIssueDescription(input: IssueDispatchInput): string {
   ].join('\n');
 }
 
-function truncate(value: string, max: number): string {
+export function truncate(value: string, max: number): string {
   const trimmed = value.trim();
   return trimmed.length > max ? `${trimmed.slice(0, max)}…` : trimmed;
 }
@@ -114,13 +114,13 @@ function parseIssueOutput(stdout: string): ParsedIssue | null {
   return null;
 }
 
-interface ProcessResult {
+export interface ProcessResult {
   stdout: string;
   stderr: string;
   exitCode: number | null;
 }
 
-function runProcess(
+export function runProcess(
   cliPath: string,
   args: string[],
   cwd: string,
@@ -243,13 +243,30 @@ export function hasMulticaApiToken(): boolean {
   return Boolean(process.env.MULTICA_API_TOKEN?.trim());
 }
 
+export class MulticaApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+    this.name = 'MulticaApiError';
+  }
+}
+
+export class MulticaTransportError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MulticaTransportError';
+  }
+}
+
 type AssigneeType = 'member' | 'agent' | 'squad';
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function extractErrorMessage(json: unknown): string | null {
+export function extractErrorMessage(json: unknown): string | null {
   if (!isRecord(json)) return null;
   const error = json.error;
   if (typeof error === 'string' && error.trim()) return error.trim();
@@ -258,7 +275,7 @@ function extractErrorMessage(json: unknown): string | null {
   return null;
 }
 
-function apiHeaders(config: MulticaApiConfig, extra?: Record<string, string>): Record<string, string> {
+export function apiHeaders(config: MulticaApiConfig, extra?: Record<string, string>): Record<string, string> {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${config.apiToken}`,
     Accept: 'application/json',
@@ -269,7 +286,7 @@ function apiHeaders(config: MulticaApiConfig, extra?: Record<string, string>): R
   return headers;
 }
 
-async function requestMulticaJson(
+export async function requestMulticaJson(
   config: MulticaApiConfig,
   pathname: string,
   init: { method: string; headers?: Record<string, string>; body?: string | FormData },
@@ -283,9 +300,11 @@ async function requestMulticaJson(
     });
   } catch (error) {
     if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
-      throw new Error(`自动领取超时（${Math.round(DISPATCH_TIMEOUT_MS / 1000)} 秒未响应）`);
+      throw new MulticaTransportError(`自动领取超时（${Math.round(DISPATCH_TIMEOUT_MS / 1000)} 秒未响应）`);
     }
-    throw new Error(`无法连接 Multica API（${config.serverUrl}）：${error instanceof Error ? error.message : String(error)}`);
+    throw new MulticaTransportError(
+      `无法连接 Multica API（${config.serverUrl}）：${error instanceof Error ? error.message : String(error)}`,
+    );
   }
   let text = '';
   try {
@@ -303,7 +322,10 @@ async function requestMulticaJson(
   }
   if (!response.ok) {
     const detail = extractErrorMessage(json) ?? text ?? '';
-    throw new Error(`Multica API 请求失败（${response.status}）：${truncate(detail || response.statusText, MAX_ERROR_LENGTH)}`);
+    throw new MulticaApiError(
+      `Multica API 请求失败（${response.status}）：${truncate(detail || response.statusText, MAX_ERROR_LENGTH)}`,
+      response.status,
+    );
   }
   return json;
 }

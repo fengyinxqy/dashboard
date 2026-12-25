@@ -17,11 +17,11 @@ export function registerTaskRoutes(app: FastifyInstance, ctx: AppContext): void 
     const params: Record<string, string | number | null> = {};
 
     if (query.scope === 'today') {
-      where.push('status = @scope_status AND (due_date <= @date OR is_today_focus = 1)');
+      where.push('status = @scope_status AND cancelled_at IS NULL AND (due_date <= @date OR is_today_focus = 1)');
       params.scope_status = 'todo';
       params.date = date;
     } else if (query.scope === 'todo') {
-      where.push("status = 'todo'");
+      where.push("status = 'todo' AND cancelled_at IS NULL");
     } else if (query.scope === 'done') {
       where.push("status = 'done'");
     }
@@ -71,11 +71,12 @@ export function registerTaskRoutes(app: FastifyInstance, ctx: AppContext): void 
     const body = parseOrThrow(taskCreateSchema, request.body ?? {});
     const id = randomUUID();
     const now = nowIso();
-    const status = body.status ?? 'todo';
+    const requestedStatus = body.status ?? 'todo';
+    const status = requestedStatus === 'done' ? 'done' : 'todo';
     await db
       .prepare(
-        `INSERT INTO tasks (id, title, description, status, priority, is_today_focus, due_date, sort_order, completed_at, source_note_id, source_event_id, created_at, updated_at)
-         VALUES (@id, @title, @description, @status, @priority, @is_today_focus, @due_date, @sort_order, @completed_at, NULL, NULL, @created_at, @updated_at)`,
+        `INSERT INTO tasks (id, title, description, status, priority, is_today_focus, due_date, sort_order, estimated_minutes, completed_at, cancelled_at, source_note_id, source_event_id, created_at, updated_at)
+         VALUES (@id, @title, @description, @status, @priority, @is_today_focus, @due_date, @sort_order, @estimated_minutes, @completed_at, @cancelled_at, NULL, NULL, @created_at, @updated_at)`,
       )
       .run({
         id,
@@ -86,7 +87,9 @@ export function registerTaskRoutes(app: FastifyInstance, ctx: AppContext): void 
         is_today_focus: body.is_today_focus ? 1 : 0,
         due_date: body.due_date ?? null,
         sort_order: body.sort_order ?? 0,
-        completed_at: status === 'done' ? now : null,
+        estimated_minutes: body.estimated_minutes ?? null,
+        completed_at: requestedStatus === 'done' ? now : null,
+        cancelled_at: requestedStatus === 'cancelled' ? now : null,
         created_at: now,
         updated_at: now,
       });
@@ -128,14 +131,27 @@ export function registerTaskRoutes(app: FastifyInstance, ctx: AppContext): void 
       sets.push('sort_order = @sort_order');
       params.sort_order = body.sort_order;
     }
+    if (body.estimated_minutes !== undefined) {
+      sets.push('estimated_minutes = @estimated_minutes');
+      params.estimated_minutes = body.estimated_minutes;
+    }
     if (body.status !== undefined) {
-      sets.push('status = @status');
-      params.status = body.status;
-      if (body.status === 'done' && existing.status !== 'done') {
-        sets.push('completed_at = @completed_at');
-        params.completed_at = now;
-      } else if (body.status === 'todo' && existing.status === 'done') {
-        sets.push('completed_at = NULL');
+      if (body.status === 'cancelled') {
+        sets.push("status = 'todo'", 'completed_at = NULL');
+        if (!existing.cancelled_at) {
+          sets.push('cancelled_at = @cancelled_at');
+          params.cancelled_at = now;
+        }
+      } else {
+        sets.push('status = @status');
+        params.status = body.status;
+        sets.push('cancelled_at = NULL');
+        if (body.status === 'done' && existing.status !== 'done') {
+          sets.push('completed_at = @completed_at');
+          params.completed_at = now;
+        } else if (body.status === 'todo' && existing.status === 'done') {
+          sets.push('completed_at = NULL');
+        }
       }
     }
 

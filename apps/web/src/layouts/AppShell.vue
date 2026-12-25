@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {
+  Bot,
   Calendar,
   CheckSquare,
   Compass,
@@ -17,15 +18,17 @@ import {
   Sun,
   Timer,
 } from 'lucide-vue-next';
-import { NButton, NDrawer, NDrawerContent, NTooltip } from 'naive-ui';
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { NButton, NDrawer, NDrawerContent, NTooltip, useMessage } from 'naive-ui';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
+import AiDelegateModal from '@/components/AiDelegateModal.vue';
 import CommandPalette from '@/components/CommandPalette.vue';
 import DataBackupModal from '@/components/DataBackupModal.vue';
 import EventModal from '@/components/EventModal.vue';
 import FeatureRequestDrawer from '@/components/FeatureRequestDrawer.vue';
 import GlobalPointerGlow from '@/components/GlobalPointerGlow.vue';
 import TaskModal from '@/components/TaskModal.vue';
+import { useAiDelegationsStore } from '@/stores/aiDelegations';
 import { useDashboardStore } from '@/stores/dashboard';
 import { useFocusTimerStore } from '@/stores/focusTimer';
 import { useThemeStore } from '@/stores/theme';
@@ -42,9 +45,11 @@ function loadSavedCollapsed(): boolean | null {
 
 const route = useRoute();
 const router = useRouter();
+const message = useMessage();
 const themeStore = useThemeStore();
 const focusStore = useFocusTimerStore();
 const dashboardStore = useDashboardStore();
+const aiStore = useAiDelegationsStore();
 
 const savedCollapsed = ref<boolean | null>(loadSavedCollapsed());
 const isMediumViewport = ref(false);
@@ -60,10 +65,18 @@ const backupOpen = ref(false);
 const featureRequestOpen = ref(false);
 const quickTaskOpen = ref(false);
 const quickEventOpen = ref(false);
+const quickAiDelegateOpen = ref(false);
+
+const aiAttentionCount = computed(() => {
+  const s = dashboardStore.data?.ai_delegations_summary;
+  if (s) return s.needs_user + s.pending_acceptance;
+  return aiStore.counts.needs_user + aiStore.counts.pending_acceptance;
+});
 
 const navItems = [
   { to: '/', label: '今日工作台', icon: LayoutDashboard },
   { to: '/tasks', label: '任务与习惯', icon: CheckSquare },
+  { to: '/ai-tasks', label: 'AI 任务中心', icon: Bot },
   { to: '/calendar', label: '日程时间线', icon: Calendar },
   { to: '/notes', label: '闪念与便签', icon: FileText },
   { to: '/links', label: '高频导航', icon: Compass },
@@ -100,8 +113,22 @@ function handleQuickSaved(): void {
   void dashboardStore.fetchToday({ silent: true });
 }
 
+watch(
+  () => aiStore.newResultNotice,
+  (notice) => {
+    if (!notice) return;
+    if (notice.status === 'pending_acceptance') {
+      message.success(`AI 已交付「${notice.title}」，请在 AI 任务中心验收`);
+    } else if (notice.status === 'needs_user') {
+      message.warning(`AI 委派「${notice.title}」需要您处理`);
+    }
+    aiStore.clearNewResultNotice();
+  },
+);
+
 onMounted(() => {
   window.addEventListener('keydown', handleGlobalKeydown);
+  aiStore.startPolling();
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
     mediumMediaQuery = window.matchMedia('(max-width: 1180px)');
     handleMediumMediaChange();
@@ -111,6 +138,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', handleGlobalKeydown);
+  aiStore.stopPolling();
   mediumMediaQuery?.removeEventListener('change', handleMediumMediaChange);
 });
 </script>
@@ -197,6 +225,14 @@ onUnmounted(() => {
             >
               <component :is="item.icon" :size="17" class="nav-icon" aria-hidden="true" />
               <span class="nav-label" :class="{ 'sr-only': collapsed }">{{ item.label }}</span>
+              <span
+                v-if="item.to === '/ai-tasks' && aiAttentionCount > 0"
+                class="nav-badge tabular-nums"
+                :class="{ 'is-dot': collapsed }"
+                :aria-label="`${aiAttentionCount} 项 AI 任务待处理或待验收`"
+              >
+                {{ collapsed ? '' : aiAttentionCount }}
+              </span>
             </RouterLink>
           </template>
           {{ item.label }}
@@ -395,7 +431,9 @@ onUnmounted(() => {
       @quick-new-note="handleQuickNote"
       @quick-new-event="quickEventOpen = true"
       @quick-feature-request="featureRequestOpen = true"
+      @quick-ai-delegate="quickAiDelegateOpen = true"
     />
+    <AiDelegateModal v-model:show="quickAiDelegateOpen" @created="handleQuickSaved" />
     <FeatureRequestDrawer v-model:show="featureRequestOpen" />
     <DataBackupModal v-model:show="backupOpen" />
     <TaskModal v-model:show="quickTaskOpen" @saved="handleQuickSaved" />
@@ -636,6 +674,32 @@ onUnmounted(() => {
 
 .nav-icon {
   flex-shrink: 0;
+}
+
+.nav-badge {
+  margin-left: auto;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--warning);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.nav-badge.is-dot {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  margin-left: 0;
+  min-width: 7px;
+  width: 7px;
+  height: 7px;
+  padding: 0;
 }
 
 .sidebar-bottom {

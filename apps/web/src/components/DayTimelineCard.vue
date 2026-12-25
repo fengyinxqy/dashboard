@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Event } from '@dashboard/shared';
-import { CalendarClock, Plus } from 'lucide-vue-next';
+import { CalendarClock, Link2, Plus } from 'lucide-vue-next';
 import { NButton } from 'naive-ui';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
@@ -10,7 +10,7 @@ import {
   type TimelineEventDragResult,
   useTimelineEventDrag,
 } from '@/composables/useTimelineEventDrag';
-import { formatLocalDate, isPastDate, pad2 } from '@/utils/date';
+import { formatLocalDate, isPastDate, minutesToTime, pad2 } from '@/utils/date';
 import { isPastEvent } from '@/utils/eventEdit';
 import {
   computeTimelineOverlapLayout,
@@ -28,6 +28,7 @@ const emit = defineEmits<{
   'create-at': [startTime: string, endTime: string];
   'edit-event': [event: Event];
   'move-event': [payload: { event: Event; startTime: string; endTime: string }];
+  'drop-task': [payload: { taskId: string; title: string; startTime: string; endTime: string }];
 }>();
 
 const START_HOUR = 8;
@@ -36,9 +37,72 @@ const HOUR_HEIGHT = 34;
 const MIN_EVENT_HEIGHT = 24;
 
 const timelineScrollRef = ref<HTMLElement | null>(null);
+const timelineCanvasRef = ref<HTMLElement | null>(null);
 const hoveredHour = ref<number | null>(null);
+const taskDropPreview = ref<{ topPx: number; startTime: string } | null>(null);
 const nowTick = ref(Date.now());
 let clockTimer: number | null = null;
+
+function computeDropMinutes(clientY: number): number {
+  const el = timelineCanvasRef.value;
+  if (!el) return START_HOUR * 60;
+  const rect = el.getBoundingClientRect();
+  const offsetY = Math.max(0, Math.min(rect.height, clientY - rect.top));
+  const rawMinutes = START_HOUR * 60 + (offsetY / HOUR_HEIGHT) * 60;
+  const snapped = Math.round(rawMinutes / 15) * 15;
+  return Math.max(START_HOUR * 60, Math.min((END_HOUR + 1) * 60 - 15, snapped));
+}
+
+function handleTaskDragOver(e: DragEvent): void {
+  if (isPastDay.value) return;
+  const types = e.dataTransfer?.types ?? [];
+  if (!Array.from(types).includes('application/x-dashboard-task')) return;
+  e.preventDefault();
+  if (e.dataTransfer) {
+    e.dataTransfer.dropEffect = 'copy';
+  }
+  const mins = computeDropMinutes(e.clientY);
+  taskDropPreview.value = {
+    topPx: ((mins - START_HOUR * 60) / 60) * HOUR_HEIGHT,
+    startTime: minutesToTime(mins),
+  };
+}
+
+function handleTaskDragLeave(e: DragEvent): void {
+  const el = timelineCanvasRef.value;
+  if (el && e.relatedTarget instanceof Node && el.contains(e.relatedTarget)) return;
+  taskDropPreview.value = null;
+}
+
+function handleTaskDrop(e: DragEvent): void {
+  taskDropPreview.value = null;
+  if (isPastDay.value) return;
+  const raw = e.dataTransfer?.getData('application/x-dashboard-task');
+  if (!raw) return;
+  e.preventDefault();
+  try {
+    const parsed = JSON.parse(raw) as {
+      taskId?: string;
+      title?: string;
+      estimatedMinutes?: number | null;
+    };
+    if (!parsed.taskId || !parsed.title) return;
+    const startMins = computeDropMinutes(e.clientY);
+    const duration =
+      typeof parsed.estimatedMinutes === 'number' && parsed.estimatedMinutes >= 5
+        ? Math.min(480, Math.round(parsed.estimatedMinutes))
+        : 30;
+    const endMins = Math.min(23 * 60 + 55, startMins + duration);
+    emit('drop-task', {
+      taskId: parsed.taskId,
+      title: parsed.title,
+      startTime: minutesToTime(startMins),
+      endTime: minutesToTime(endMins),
+    });
+  } catch {
+    // ignore malformed drag payload
+  }
+}
 
 const todayStr = computed(() => formatLocalDate(new Date(nowTick.value)));
 const isPastDay = computed(() => isPastDate(props.date, todayStr.value));
@@ -268,12 +332,16 @@ onUnmounted(() => {
       @mouseleave="hoveredHour = null"
     >
       <div
+        ref="timelineCanvasRef"
         data-timeline-column
         data-no-drag
         class="timeline-canvas"
-        :class="{ 'is-past': isPastDay }"
+        :class="{ 'is-past': isPastDay, 'is-drop-target': Boolean(taskDropPreview) }"
         :style="{ height: `${hours.length * HOUR_HEIGHT}px` }"
         @pointerdown="handleColumnPointerDown($event, props.date)"
+        @dragover="handleTaskDragOver"
+        @dragleave="handleTaskDragLeave"
+        @drop="handleTaskDrop"
       >
         <div
           v-for="hour in hours"
@@ -305,6 +373,15 @@ onUnmounted(() => {
           :style="{ top: `${nowInfo.top}px` }"
         >
           <span class="now-pill tabular-nums">{{ nowInfo.label }}</span>
+        </div>
+
+        <div
+          v-if="taskDropPreview"
+          class="task-drop-line"
+          :style="{ top: `${taskDropPreview.topPx}px` }"
+          aria-hidden="true"
+        >
+          <span class="task-drop-pill tabular-nums">放入 {{ taskDropPreview.startTime }}</span>
         </div>
 
         <TimelineDragOverlay
@@ -355,6 +432,7 @@ onUnmounted(() => {
             {{ activeEventDrag.startTime }}–{{ activeEventDrag.endTime }}
           </span>
           <span class="event-time tabular-nums">{{ displayEventTime(item) }}</span>
+          <Link2 v-if="item.event.task_id" :size="10" class="event-link-icon" aria-hidden="true" />
           <span class="event-title">{{ item.event.title }}</span>
         </button>
       </div>
@@ -676,6 +754,40 @@ onUnmounted(() => {
   color: var(--ev-color);
   flex-shrink: 0;
   line-height: 1.25;
+}
+
+.event-link-icon {
+  color: var(--ev-color);
+  opacity: 0.8;
+  flex-shrink: 0;
+}
+
+.timeline-canvas.is-drop-target {
+  background: var(--accent-soft);
+  border-radius: var(--radius-sm);
+}
+
+.task-drop-line {
+  position: absolute;
+  left: 44px;
+  right: 0;
+  height: 2px;
+  background: var(--accent);
+  pointer-events: none;
+  z-index: 9;
+}
+
+.task-drop-pill {
+  position: absolute;
+  right: 4px;
+  top: -10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--accent);
+  color: var(--accent-contrast);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
 }
 
 .event-title {

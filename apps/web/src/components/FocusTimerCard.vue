@@ -3,6 +3,8 @@ import type { Task } from '@dashboard/shared';
 import { Check, Pause, Play, RotateCcw, Timer } from 'lucide-vue-next';
 import { NButton, NSelect, NTooltip, useMessage } from 'naive-ui';
 import { computed, watch } from 'vue';
+import { api } from '@/api/endpoints';
+import { useDashboardStore } from '@/stores/dashboard';
 import { type TimerMode, useFocusTimerStore } from '@/stores/focusTimer';
 
 const props = defineProps<{
@@ -13,6 +15,7 @@ const props = defineProps<{
 }>();
 
 const timer = useFocusTimerStore();
+const dashboard = useDashboardStore();
 const message = useMessage();
 
 const RING_RADIUS = 38;
@@ -69,6 +72,19 @@ async function handleFinishEarly(): Promise<void> {
 
 async function handleReset(): Promise<void> {
   await timer.reset(false);
+}
+
+async function handleCompleteLinkedTask(): Promise<void> {
+  const notice = timer.lastCompletedNotice;
+  if (!notice?.taskId) return;
+  try {
+    await api.updateTask(notice.taskId, { status: 'done' });
+    message.success(`已将「${notice.taskTitle || '关联任务'}」标记为完成`);
+    timer.dismissCompletedNotice();
+    void dashboard.fetchToday({ silent: true });
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '标记任务完成失败');
+  }
 }
 
 watch(
@@ -206,6 +222,21 @@ watch(
             重置计时
           </NTooltip>
         </div>
+      </div>
+    </div>
+
+    <div
+      v-if="timer.lastCompletedNotice && timer.lastCompletedNotice.mode === 'focus' && timer.lastCompletedNotice.taskId"
+      class="complete-task-banner"
+    >
+      <span class="complete-banner-text">
+        刚完成 {{ timer.lastCompletedNotice.actualMinutes }}m 专注，是否完成「{{ timer.lastCompletedNotice.taskTitle }}」？
+      </span>
+      <div class="complete-banner-ops">
+        <NButton size="tiny" type="primary" secondary @click="handleCompleteLinkedTask">
+          标记完成
+        </NButton>
+        <NButton size="tiny" quaternary @click="timer.dismissCompletedNotice()">稍后</NButton>
       </div>
     </div>
   </component>
@@ -360,6 +391,31 @@ watch(
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.complete-task-banner {
+  margin-top: 8px;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--success-soft);
+  border: 1px solid color-mix(in srgb, var(--success) 32%, transparent);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.complete-banner-text {
+  font-size: 11.5px;
+  color: var(--text-primary);
+  min-width: 0;
+}
+
+.complete-banner-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 @container (min-width: 440px) {

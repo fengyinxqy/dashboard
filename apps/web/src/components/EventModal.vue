@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { Event, Task } from '@dashboard/shared';
+import { Play } from 'lucide-vue-next';
 import {
   NAlert,
   NButton,
@@ -17,7 +18,8 @@ import {
 } from 'naive-ui';
 import { computed, reactive, ref, useId, watch } from 'vue';
 import { api } from '@/api/endpoints';
-import { formatLocalDate, isPastDate, timeToMinutes } from '@/utils/date';
+import { useFocusTimerStore } from '@/stores/focusTimer';
+import { formatLocalDate, isPastDate, minutesToTime, timeToMinutes } from '@/utils/date';
 import {
   buildEventUpdatePayload,
   hasLockedEventFieldChanges,
@@ -27,6 +29,8 @@ import {
 const props = defineProps<{
   show: boolean;
   event?: Event | null;
+  linkedTask?: Task | null;
+  existingEvents?: Event[];
   defaultDate?: string;
   defaultStartTime?: string;
   defaultEndTime?: string;
@@ -48,6 +52,7 @@ const COLOR_SWATCHES = [
 ];
 
 const message = useMessage();
+const focusTimer = useFocusTimerStore();
 const submitting = ref(false);
 const deleting = ref(false);
 const currentToday = ref(formatLocalDate());
@@ -78,6 +83,37 @@ const isPastEvent = computed(() =>
   Boolean(props.event && checkIsPastEvent(props.event, currentToday.value)),
 );
 const isTodayEvent = computed(() => form.date === currentToday.value);
+const effectiveLinkedTaskId = computed(() =>
+  props.event ? props.event.task_id : props.linkedTask?.id ?? null,
+);
+const overlappingEvents = computed(() => {
+  if (form.all_day || !form.date || !form.start_time || !form.end_time) return [];
+  const start = timeToMinutes(form.start_time);
+  const end = timeToMinutes(form.end_time);
+  if (end <= start) return [];
+  return (props.existingEvents ?? []).filter((ev) => {
+    if (props.event && ev.id === props.event.id) return false;
+    if (ev.date !== form.date || ev.all_day || !ev.start_time || !ev.end_time) return false;
+    const evStart = timeToMinutes(ev.start_time);
+    const evEnd = timeToMinutes(ev.end_time);
+    return start < evEnd && end > evStart;
+  });
+});
+
+function handleStartFocusFromEvent(): void {
+  if (!props.event?.task_id) return;
+  focusTimer.setLinkedTask(props.event.task_id, props.event.title);
+  if (focusTimer.mode !== 'focus' && !focusTimer.isRunning) {
+    focusTimer.setModeAndDuration('focus', 25);
+  }
+  if (!focusTimer.isRunning) {
+    focusTimer.start();
+    message.success(`已从关联日程启动专注「${props.event.title}」`);
+  } else {
+    message.info(`当前活跃专注已切换关联为「${props.event.title}」`);
+  }
+  emit('update:show', false);
+}
 const syncTaskLabel = computed(() =>
   isTodayEvent.value ? '同时添加到今日任务' : '同时添加到待办任务',
 );
@@ -93,8 +129,16 @@ function isDateDisabled(ts: number): boolean {
 }
 
 watch(
-  () => [props.show, props.event, props.defaultDate, props.defaultStartTime, props.defaultEndTime] as const,
-  ([visible, event, defaultDate, defaultStart, defaultEnd]) => {
+  () =>
+    [
+      props.show,
+      props.event,
+      props.linkedTask,
+      props.defaultDate,
+      props.defaultStartTime,
+      props.defaultEndTime,
+    ] as const,
+  ([visible, event, linkedTask, defaultDate, defaultStart, defaultEnd]) => {
     if (!visible) return;
     const today = formatLocalDate();
     currentToday.value = today;
@@ -108,12 +152,17 @@ watch(
       form.note = event.note;
       form.sync_to_task = false;
     } else {
-      form.title = '';
+      const startTime = defaultStart || '09:00';
+      const defaultDuration = linkedTask?.estimated_minutes ?? 30;
+      const computedEnd =
+        defaultEnd ||
+        minutesToTime(Math.min(23 * 60 + 45, timeToMinutes(startTime) + defaultDuration));
+      form.title = linkedTask?.title ?? '';
       form.date = defaultDate && !isPastDate(defaultDate, today) ? defaultDate : today;
       form.all_day = false;
-      form.start_time = defaultStart || '09:00';
-      form.end_time = defaultEnd || '10:00';
-      form.color = '#2563EB';
+      form.start_time = startTime;
+      form.end_time = computedEnd;
+      form.color = linkedTask ? '#059669' : '#2563EB';
       form.note = '';
       form.sync_to_task = false;
     }
@@ -197,9 +246,15 @@ async function handleSubmit(): Promise<void> {
         end_time: form.all_day ? null : form.end_time,
         color: form.color,
         note: form.note,
-        ...(form.sync_to_task ? { sync_to_task: true } : {}),
+        ...(props.linkedTask
+          ? { task_id: props.linkedTask.id }
+          : form.sync_to_task
+            ? { sync_to_task: true }
+            : {}),
       });
-      if (result.synced_task) {
+      if (props.linkedTask) {
+        message.success('已为该任务安排日程时间块');
+      } else if (result.synced_task) {
         message.success(
           isTodayEvent.value ? '日程已添加，并同步到今日任务' : '日程已添加，并同步到待办任务',
         );
@@ -251,6 +306,29 @@ async function handleDelete(): Promise<void> {
           class="past-event-alert"
         >
           今天之前的日程仅支持编辑色标和备注，标题、日期与时间已锁定。
+        </NAlert>
+
+        <div v-if="linkedTask && !isEdit" class="linked-task-banner">
+          <span>关联已有任务：<strong>{{ linkedTask.title }}</strong>（不重复创建任务，可分段安排）</span>
+        </div>
+
+        <div v-if="isEdit && effectiveLinkedTaskId" class="linked-task-banner">
+          <span>此日程已关联工作台任务，删除日程不会删除原任务。</span>
+          <NButton size="tiny" type="primary" secondary @click="handleStartFocusFromEvent">
+            <template #icon><Play :size="12" aria-hidden="true" /></template>
+            启动专注
+          </NButton>
+        </div>
+
+        <NAlert
+          v-if="overlappingEvents.length > 0 && !isPastEvent"
+          type="warning"
+          :bordered="false"
+          class="past-event-alert"
+        >
+          当前时间段与「{{ overlappingEvents[0]?.title }}」（{{ overlappingEvents[0]?.start_time }}–{{ overlappingEvents[0]?.end_time }}）
+          <template v-if="overlappingEvents.length > 1">等 {{ overlappingEvents.length }} 条日程</template>
+          重叠，保存后将在时间线上并排展示。
         </NAlert>
 
         <NFormItem label="日程标题" :required="!isPastEvent">
@@ -334,7 +412,7 @@ async function handleDelete(): Promise<void> {
         </NFormItem>
 
         <div
-          v-if="!isEdit"
+          v-if="!isEdit && !linkedTask"
           class="sync-task-row"
           :class="{ active: form.sync_to_task, disabled: submitting }"
         >
@@ -383,6 +461,20 @@ async function handleDelete(): Promise<void> {
 
 .past-event-alert {
   font-size: 12.5px;
+}
+
+.linked-task-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  font-size: 12px;
+  color: var(--text-primary);
 }
 
 .form-row-2 {

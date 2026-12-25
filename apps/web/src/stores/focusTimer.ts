@@ -1,3 +1,4 @@
+import type { FocusInterval } from '@dashboard/shared';
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 import { api } from '@/api/endpoints';
@@ -6,7 +7,92 @@ import { useDashboardStore } from './dashboard';
 
 export type TimerMode = 'focus' | 'break';
 
+export interface CompletedFocusNotice {
+  taskId: string | null;
+  taskTitle: string;
+  mode: TimerMode;
+  actualMinutes: number;
+  timestamp: number;
+}
+
+interface PersistedTimerState {
+  mode: TimerMode;
+  plannedMinutes: number;
+  remainingSeconds: number;
+  isRunning: boolean;
+  startedAt: string | null;
+  targetEndMs: number | null;
+  currentIntervalStart: string | null;
+  intervals: FocusInterval[];
+  linkedTaskId: string | null;
+  linkedTaskTitle: string;
+}
+
 const BASE_TITLE = '个人工作台 · Daily Cockpit';
+const STORAGE_KEY = 'daily-cockpit-focus-timer-v1';
+
+function loadPersistedTimer(): PersistedTimerState | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedTimerState>;
+    if (!parsed || (parsed.mode !== 'focus' && parsed.mode !== 'break')) return null;
+    const plannedMinutes =
+      typeof parsed.plannedMinutes === 'number' && parsed.plannedMinutes >= 1
+        ? Math.min(180, Math.round(parsed.plannedMinutes))
+        : 25;
+    const remainingSeconds =
+      typeof parsed.remainingSeconds === 'number' && parsed.remainingSeconds >= 0
+        ? Math.round(parsed.remainingSeconds)
+        : plannedMinutes * 60;
+    const intervals = Array.isArray(parsed.intervals)
+      ? parsed.intervals.filter(
+          (item): item is FocusInterval =>
+            typeof item === 'object' &&
+            item !== null &&
+            typeof item.start_at === 'string' &&
+            typeof item.end_at === 'string',
+        )
+      : [];
+    return {
+      mode: parsed.mode,
+      plannedMinutes,
+      remainingSeconds,
+      isRunning: Boolean(parsed.isRunning),
+      startedAt: typeof parsed.startedAt === 'string' ? parsed.startedAt : null,
+      targetEndMs: typeof parsed.targetEndMs === 'number' ? parsed.targetEndMs : null,
+      currentIntervalStart:
+        typeof parsed.currentIntervalStart === 'string' ? parsed.currentIntervalStart : null,
+      intervals,
+      linkedTaskId: typeof parsed.linkedTaskId === 'string' ? parsed.linkedTaskId : null,
+      linkedTaskTitle: typeof parsed.linkedTaskTitle === 'string' ? parsed.linkedTaskTitle : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function savePersistedTimer(state: PersistedTimerState): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // 忽略隐私模式或配额超限
+  }
+}
+
+function computeIntervalsMs(intervals: readonly FocusInterval[]): number {
+  let total = 0;
+  for (const item of intervals) {
+    const s = Date.parse(item.start_at);
+    const e = Date.parse(item.end_at);
+    if (Number.isFinite(s) && Number.isFinite(e) && e > s) {
+      total += e - s;
+    }
+  }
+  return total;
+}
 
 export const useFocusTimerStore = defineStore('focusTimer', () => {
   const mode = ref<TimerMode>('focus');
@@ -15,13 +101,17 @@ export const useFocusTimerStore = defineStore('focusTimer', () => {
   const isRunning = ref<boolean>(false);
   const startedAt = ref<string | null>(null);
   const targetEndMs = ref<number | null>(null);
+  const currentIntervalStart = ref<string | null>(null);
+  const intervals = ref<FocusInterval[]>([]);
   const linkedTaskId = ref<string | null>(null);
   const linkedTaskTitle = ref<string>('');
   const lastCompletedEvent = ref<number>(0);
+  const lastCompletedNotice = ref<CompletedFocusNotice | null>(null);
 
   let intervalHandle: number | null = null;
 
   const totalSeconds = computed(() => plannedMinutes.value * 60);
+  const hasActiveSession = computed(() => Boolean(startedAt.value));
   const progressPercent = computed(() => {
     const total = totalSeconds.value;
     if (total <= 0) return 0;
@@ -34,6 +124,21 @@ export const useFocusTimerStore = defineStore('focusTimer', () => {
     const s = secs % 60;
     return `${pad2(m)}:${pad2(s)}`;
   });
+
+  function persistLocal(): void {
+    savePersistedTimer({
+      mode: mode.value,
+      plannedMinutes: plannedMinutes.value,
+      remainingSeconds: remainingSeconds.value,
+      isRunning: isRunning.value,
+      startedAt: startedAt.value,
+      targetEndMs: targetEndMs.value,
+      currentIntervalStart: currentIntervalStart.value,
+      intervals: intervals.value,
+      linkedTaskId: linkedTaskId.value,
+      linkedTaskTitle: linkedTaskTitle.value,
+    });
+  }
 
   function syncDocumentTitle(): void {
     if (typeof document === 'undefined') return;
@@ -52,44 +157,95 @@ export const useFocusTimerStore = defineStore('focusTimer', () => {
     }
   }
 
-  async function persistSession(status: 'completed' | 'abandoned'): Promise<void> {
-    if (!startedAt.value) return;
+  function closeOpenInterval(endIso: string): void {
+    if (!currentIntervalStart.value) return;
+    const startMs = Date.parse(currentIntervalStart.value);
+    const endMs = Date.parse(endIso);
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+      intervals.value = [
+        ...intervals.value,
+        { start_at: currentIntervalStart.value, end_at: endIso },
+      ];
+    }
+    currentIntervalStart.value = null;
+  }
+
+  async function persistSession(
+    status: 'completed' | 'abandoned',
+    endIso: string = new Date().toISOString(),
+  ): Promise<number> {
+    if (!startedAt.value) return 0;
+    closeOpenInterval(endIso);
+
+    const sessionIntervals = intervals.value.filter(
+      (item) => Date.parse(item.end_at) > Date.parse(item.start_at),
+    );
+    const intervalMs = computeIntervalsMs(sessionIntervals);
     const elapsedSeconds = Math.max(0, totalSeconds.value - remainingSeconds.value);
     const actualMinutes =
-      status === 'completed' ? plannedMinutes.value : Math.max(1, Math.round(elapsedSeconds / 60));
+      intervalMs > 0
+        ? Math.max(1, Math.round(intervalMs / 60_000))
+        : status === 'completed'
+          ? plannedMinutes.value
+          : Math.max(1, Math.round(elapsedSeconds / 60));
+
+    const payloadMode = mode.value;
+    const payloadTaskId = payloadMode === 'focus' ? linkedTaskId.value : null;
 
     try {
       await api.createFocusSession({
-        task_id: mode.value === 'focus' ? linkedTaskId.value : null,
-        mode: mode.value,
+        task_id: payloadTaskId,
+        mode: payloadMode,
         planned_minutes: plannedMinutes.value,
         actual_minutes: actualMinutes,
         status,
         started_at: startedAt.value,
-        ended_at: new Date().toISOString(),
+        ended_at: endIso,
+        ...(sessionIntervals.length > 0 ? { intervals: sessionIntervals } : {}),
       });
       const dashboard = useDashboardStore();
       void dashboard.fetchToday({ silent: true });
     } catch {
       // keep timer responsive even if network fails
     }
+
+    return actualMinutes;
+  }
+
+  function finalizeCompleted(endIso: string): void {
+    const completedTaskId = mode.value === 'focus' ? linkedTaskId.value : null;
+    const completedTaskTitle = mode.value === 'focus' ? linkedTaskTitle.value : '';
+    const completedMode = mode.value;
+
+    void persistSession('completed', endIso).then((actualMinutes) => {
+      startedAt.value = null;
+      intervals.value = [];
+      currentIntervalStart.value = null;
+      remainingSeconds.value = plannedMinutes.value * 60;
+      const ts = Date.now();
+      lastCompletedEvent.value = ts;
+      lastCompletedNotice.value = {
+        taskId: completedTaskId,
+        taskTitle: completedTaskTitle,
+        mode: completedMode,
+        actualMinutes,
+        timestamp: ts,
+      };
+      persistLocal();
+    });
   }
 
   function tick(): void {
     if (!targetEndMs.value) return;
     const left = Math.ceil((targetEndMs.value - Date.now()) / 1000);
     if (left <= 0) {
+      const endIso = new Date(targetEndMs.value).toISOString();
       remainingSeconds.value = 0;
       isRunning.value = false;
       targetEndMs.value = null;
       clearTicker();
       syncDocumentTitle();
-      void persistSession('completed').finally(() => {
-        startedAt.value = null;
-        lastCompletedEvent.value = Date.now();
-        // Reset next countdown ready for another round
-        remainingSeconds.value = plannedMinutes.value * 60;
-      });
+      finalizeCompleted(endIso);
       return;
     }
     remainingSeconds.value = left;
@@ -101,12 +257,16 @@ export const useFocusTimerStore = defineStore('focusTimer', () => {
     if (remainingSeconds.value <= 0) {
       remainingSeconds.value = plannedMinutes.value * 60;
     }
+    const nowIso = new Date().toISOString();
     if (!startedAt.value) {
-      startedAt.value = new Date().toISOString();
+      startedAt.value = nowIso;
+      intervals.value = [];
     }
+    currentIntervalStart.value = nowIso;
     isRunning.value = true;
     targetEndMs.value = Date.now() + remainingSeconds.value * 1000;
     syncDocumentTitle();
+    persistLocal();
     clearTicker();
     intervalHandle = window.setInterval(tick, 500);
   }
@@ -114,10 +274,13 @@ export const useFocusTimerStore = defineStore('focusTimer', () => {
   function pause(): void {
     if (!isRunning.value) return;
     tick();
+    if (!isRunning.value) return;
+    closeOpenInterval(new Date().toISOString());
     isRunning.value = false;
     targetEndMs.value = null;
     clearTicker();
     syncDocumentTitle();
+    persistLocal();
   }
 
   function toggle(): void {
@@ -130,14 +293,30 @@ export const useFocusTimerStore = defineStore('focusTimer', () => {
 
   async function completeEarly(): Promise<void> {
     if (!startedAt.value) return;
+    const endIso = new Date().toISOString();
+    const completedTaskId = mode.value === 'focus' ? linkedTaskId.value : null;
+    const completedTaskTitle = mode.value === 'focus' ? linkedTaskTitle.value : '';
+    const completedMode = mode.value;
+
     clearTicker();
     isRunning.value = false;
     targetEndMs.value = null;
-    await persistSession('completed');
+    const actualMinutes = await persistSession('completed', endIso);
     startedAt.value = null;
+    intervals.value = [];
+    currentIntervalStart.value = null;
     remainingSeconds.value = plannedMinutes.value * 60;
-    lastCompletedEvent.value = Date.now();
+    const ts = Date.now();
+    lastCompletedEvent.value = ts;
+    lastCompletedNotice.value = {
+      taskId: completedTaskId,
+      taskTitle: completedTaskTitle,
+      mode: completedMode,
+      actualMinutes,
+      timestamp: ts,
+    };
     syncDocumentTitle();
+    persistLocal();
   }
 
   async function reset(recordAbandoned = false): Promise<void> {
@@ -146,11 +325,14 @@ export const useFocusTimerStore = defineStore('focusTimer', () => {
     isRunning.value = false;
     targetEndMs.value = null;
     if (recordAbandoned && hadSession) {
-      await persistSession('abandoned');
+      await persistSession('abandoned', new Date().toISOString());
     }
     startedAt.value = null;
+    intervals.value = [];
+    currentIntervalStart.value = null;
     remainingSeconds.value = plannedMinutes.value * 60;
     syncDocumentTitle();
+    persistLocal();
   }
 
   function setModeAndDuration(nextMode: TimerMode, minutes: number): void {
@@ -158,15 +340,61 @@ export const useFocusTimerStore = defineStore('focusTimer', () => {
     isRunning.value = false;
     targetEndMs.value = null;
     startedAt.value = null;
+    intervals.value = [];
+    currentIntervalStart.value = null;
     mode.value = nextMode;
     plannedMinutes.value = Math.max(1, Math.min(180, Math.round(minutes)));
     remainingSeconds.value = plannedMinutes.value * 60;
     syncDocumentTitle();
+    persistLocal();
   }
 
   function setLinkedTask(taskId: string | null, title = ''): void {
     linkedTaskId.value = taskId;
     linkedTaskTitle.value = title;
+    persistLocal();
+  }
+
+  function dismissCompletedNotice(): void {
+    lastCompletedNotice.value = null;
+  }
+
+  function hydrate(): void {
+    const saved = loadPersistedTimer();
+    if (!saved) return;
+    mode.value = saved.mode;
+    plannedMinutes.value = saved.plannedMinutes;
+    linkedTaskId.value = saved.linkedTaskId;
+    linkedTaskTitle.value = saved.linkedTaskTitle;
+    startedAt.value = saved.startedAt;
+    intervals.value = saved.intervals;
+    currentIntervalStart.value = saved.currentIntervalStart;
+
+    if (saved.isRunning && saved.targetEndMs) {
+      const left = Math.ceil((saved.targetEndMs - Date.now()) / 1000);
+      if (left <= 0) {
+        remainingSeconds.value = 0;
+        isRunning.value = false;
+        targetEndMs.value = null;
+        finalizeCompleted(new Date(saved.targetEndMs).toISOString());
+      } else {
+        remainingSeconds.value = left;
+        targetEndMs.value = saved.targetEndMs;
+        isRunning.value = true;
+        syncDocumentTitle();
+        clearTicker();
+        intervalHandle = window.setInterval(tick, 500);
+      }
+    } else {
+      remainingSeconds.value = saved.remainingSeconds;
+      isRunning.value = false;
+      targetEndMs.value = null;
+      syncDocumentTitle();
+    }
+  }
+
+  if (typeof window !== 'undefined') {
+    hydrate();
   }
 
   return {
@@ -175,9 +403,12 @@ export const useFocusTimerStore = defineStore('focusTimer', () => {
     remainingSeconds,
     isRunning,
     startedAt,
+    intervals,
+    hasActiveSession,
     linkedTaskId,
     linkedTaskTitle,
     lastCompletedEvent,
+    lastCompletedNotice,
     totalSeconds,
     progressPercent,
     formattedRemaining,
@@ -188,5 +419,6 @@ export const useFocusTimerStore = defineStore('focusTimer', () => {
     reset,
     setModeAndDuration,
     setLinkedTask,
+    dismissCompletedNotice,
   };
 });

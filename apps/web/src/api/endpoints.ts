@@ -1,12 +1,24 @@
 import type {
+  AiDelegation,
+  AiDelegationFeedback,
+  AiDelegationPreview,
+  AiDelegationStatus,
+  AiDelegationStatusCounts,
+  AiDelegationSyncResult,
+  AssigneeType,
+  CarryoverAction,
   Countdown,
   CountdownWithDays,
+  DailyPlanResponse,
+  DailyReviewResponse,
+  DailyReviewStatus,
   DashboardToday,
   Event,
   ExportPayload,
   FeatureRequest,
   FeatureRequestAttachmentInput,
   FeatureRequestStatus,
+  FocusInterval,
   FocusSession,
   Habit,
   HabitCheckinResult,
@@ -15,6 +27,8 @@ import type {
   LinkGroup,
   LinkGroupWithLinks,
   Note,
+  ScheduleSuggestionConfirmResponse,
+  ScheduleSuggestionPreviewResponse,
   SearchResult,
   Task,
   TaskPriority,
@@ -30,6 +44,7 @@ export interface TaskCreateInput {
   is_today_focus?: boolean;
   due_date?: string | null;
   sort_order?: number;
+  estimated_minutes?: number | null;
 }
 
 export type TaskUpdateInput = Partial<TaskCreateInput>;
@@ -67,6 +82,7 @@ export interface FocusSessionCreateInput {
   status?: 'completed' | 'abandoned';
   started_at: string;
   ended_at?: string | null;
+  intervals?: FocusInterval[];
 }
 
 export interface NoteCreateInput {
@@ -95,9 +111,10 @@ export interface EventCreateInput {
   color?: string;
   note?: string;
   sync_to_task?: boolean;
+  task_id?: string | null;
 }
 
-export type EventUpdateInput = Partial<Omit<EventCreateInput, 'sync_to_task'>>;
+export type EventUpdateInput = Partial<Omit<EventCreateInput, 'sync_to_task' | 'task_id'>>;
 
 export interface EventCreateResult {
   event: Event;
@@ -138,6 +155,65 @@ export interface FeatureRequestCreateInput {
 
 export interface FeatureRequestListParams {
   status?: FeatureRequestStatus;
+  limit?: number;
+  offset?: number;
+}
+
+export interface DailyPlanUpdateInput {
+  work_start?: string;
+  work_end?: string;
+  focus_task_ids?: string[] | null;
+  skipped?: boolean;
+}
+
+export interface CarryoverItemInput {
+  task_id: string;
+  action: CarryoverAction;
+  target_date?: string | null;
+}
+
+export interface ScheduleSuggestionCreateInput {
+  focus_task_ids?: string[];
+  work_start?: string;
+  work_end?: string;
+}
+
+export interface ScheduleSuggestionConfirmInput {
+  items?: Array<{
+    task_id: string;
+    date?: string;
+    start_time: string;
+    end_time: string;
+  }>;
+}
+
+export interface DailyReviewUpdateInput {
+  reflection?: string;
+  status?: DailyReviewStatus;
+  skipped?: boolean;
+}
+
+export interface AiDelegationPreviewInput {
+  source_task_id?: string;
+  title?: string;
+  text?: string;
+}
+
+export interface AiDelegationCreateInput {
+  request_id?: string;
+  source_task_id?: string | null;
+  title: string;
+  description?: string;
+  expected_deliverable?: string;
+  project_id?: string | null;
+  assignee_id?: string | null;
+  assignee_type?: AssigneeType | null;
+}
+
+export interface AiDelegationListParams {
+  status?: AiDelegationStatus;
+  source_task_id?: string;
+  include_archived?: boolean;
   limit?: number;
   offset?: number;
 }
@@ -402,6 +478,156 @@ export const api = {
     return request<void>(`/api/feature-requests/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
+  },
+
+  // Daily Plans & Carryover
+  getDailyPlan(date: string): Promise<DailyPlanResponse> {
+    return request<DailyPlanResponse>(`/api/daily-plans/${encodeURIComponent(date)}`);
+  },
+  updateDailyPlan(date: string, input: DailyPlanUpdateInput): Promise<DailyPlanResponse> {
+    return request<DailyPlanResponse>(`/api/daily-plans/${encodeURIComponent(date)}`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    });
+  },
+  applyCarryover(date: string, items: CarryoverItemInput[]): Promise<DailyPlanResponse> {
+    return request<DailyPlanResponse>(`/api/daily-plans/${encodeURIComponent(date)}/carryover`, {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+    });
+  },
+  undoCarryover(date: string, taskId: string): Promise<DailyPlanResponse> {
+    return request<DailyPlanResponse>(
+      `/api/daily-plans/${encodeURIComponent(date)}/carryover/${encodeURIComponent(taskId)}`,
+      { method: 'DELETE' },
+    );
+  },
+  createScheduleSuggestion(
+    date: string,
+    input?: ScheduleSuggestionCreateInput,
+  ): Promise<ScheduleSuggestionPreviewResponse> {
+    return request<ScheduleSuggestionPreviewResponse>(
+      `/api/daily-plans/${encodeURIComponent(date)}/suggestions`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input ?? {}),
+      },
+    );
+  },
+  confirmScheduleSuggestion(
+    date: string,
+    suggestionId: string,
+    input?: ScheduleSuggestionConfirmInput,
+  ): Promise<ScheduleSuggestionConfirmResponse> {
+    return request<ScheduleSuggestionConfirmResponse>(
+      `/api/daily-plans/${encodeURIComponent(date)}/suggestions/${encodeURIComponent(suggestionId)}/confirm`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input ?? {}),
+      },
+    );
+  },
+
+  // Daily Reviews
+  getDailyReview(date: string): Promise<DailyReviewResponse> {
+    return request<DailyReviewResponse>(`/api/daily-reviews/${encodeURIComponent(date)}`);
+  },
+  updateDailyReview(date: string, input: DailyReviewUpdateInput): Promise<DailyReviewResponse> {
+    return request<DailyReviewResponse>(`/api/daily-reviews/${encodeURIComponent(date)}`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    });
+  },
+
+  // AI Delegations
+  previewAiDelegation(input: AiDelegationPreviewInput): Promise<AiDelegationPreview> {
+    return request<AiDelegationPreview>('/api/ai-delegations/preview', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  },
+  async createAiDelegation(
+    input: AiDelegationCreateInput,
+  ): Promise<{ data: AiDelegation; created: boolean }> {
+    const res = await requestEnvelope<AiDelegation, { created?: boolean }>('/api/ai-delegations', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    return {
+      data: res.data,
+      created: res.meta?.created ?? true,
+    };
+  },
+  async listAiDelegations(params?: AiDelegationListParams): Promise<{
+    data: AiDelegation[];
+    total: number;
+    counts: AiDelegationStatusCounts;
+  }> {
+    const res = await requestEnvelope<
+      AiDelegation[],
+      { total?: number; counts?: AiDelegationStatusCounts }
+    >(
+      `/api/ai-delegations${buildQuery(params as Record<string, string | number | boolean | undefined>)}`,
+    );
+    return {
+      data: res.data,
+      total: res.meta?.total ?? res.data.length,
+      counts: res.meta?.counts ?? {
+        awaiting_pickup: 0,
+        running: 0,
+        needs_user: 0,
+        pending_acceptance: 0,
+        archived: 0,
+        failed: 0,
+        cancelled: 0,
+      },
+    };
+  },
+  getAiDelegation(id: string): Promise<AiDelegation> {
+    return request<AiDelegation>(`/api/ai-delegations/${encodeURIComponent(id)}`);
+  },
+  syncAiDelegations(ids?: string[]): Promise<AiDelegationSyncResult> {
+    return request<AiDelegationSyncResult>('/api/ai-delegations/sync', {
+      method: 'POST',
+      body: JSON.stringify(ids && ids.length > 0 ? { ids } : {}),
+    });
+  },
+  archiveAiDelegation(
+    id: string,
+    input?: { complete_source_task?: boolean },
+  ): Promise<AiDelegation> {
+    return request<AiDelegation>(`/api/ai-delegations/${encodeURIComponent(id)}/archive`, {
+      method: 'POST',
+      body: JSON.stringify(input ?? {}),
+    });
+  },
+  returnAiDelegation(id: string): Promise<AiDelegation> {
+    return request<AiDelegation>(`/api/ai-delegations/${encodeURIComponent(id)}/return`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+  retryAiDelegation(id: string): Promise<AiDelegation> {
+    return request<AiDelegation>(`/api/ai-delegations/${encodeURIComponent(id)}/retry`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+  async addAiDelegationFeedback(
+    id: string,
+    input: { content: string; request_id?: string },
+  ): Promise<{ data: AiDelegationFeedback; created: boolean }> {
+    const res = await requestEnvelope<AiDelegationFeedback, { created?: boolean }>(
+      `/api/ai-delegations/${encodeURIComponent(id)}/feedback`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+    return {
+      data: res.data,
+      created: res.meta?.created ?? true,
+    };
   },
 
   // Search & System

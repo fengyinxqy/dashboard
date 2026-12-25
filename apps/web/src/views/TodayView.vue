@@ -1,17 +1,22 @@
 <script setup lang="ts">
-import type { Event, HabitWithStats, Link, Task } from '@dashboard/shared';
+import type { AiDelegation, Event, HabitWithStats, Link, Task } from '@dashboard/shared';
 import { GridItem, GridLayout, type Layout } from 'grid-layout-plus';
 import {
   ArrowUpRight,
+  Bot,
   CalendarClock,
   CalendarPlus,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Circle,
+  ClipboardCheck,
   Compass,
   ExternalLink,
   Flame,
   Hourglass,
+  ListChecks,
   ListTodo,
   Pencil,
   Play,
@@ -22,6 +27,7 @@ import {
   Sparkles,
   Star,
   Timer,
+  WifiOff,
 } from 'lucide-vue-next';
 import type { InputInst } from 'naive-ui';
 import {
@@ -37,7 +43,11 @@ import {
 import { type ComponentPublicInstance, computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { api } from '@/api/endpoints';
+import AiDelegateModal from '@/components/AiDelegateModal.vue';
+import AiDelegationDetailDrawer from '@/components/AiDelegationDetailDrawer.vue';
 import CountdownModal from '@/components/CountdownModal.vue';
+import DailyPlanModal from '@/components/DailyPlanModal.vue';
+import DailyReviewModal from '@/components/DailyReviewModal.vue';
 import DayTimelineCard from '@/components/DayTimelineCard.vue';
 import EventModal from '@/components/EventModal.vue';
 import FocusTimerCard from '@/components/FocusTimerCard.vue';
@@ -46,6 +56,7 @@ import LinkBadge from '@/components/LinkBadge.vue';
 import LinkModal from '@/components/LinkModal.vue';
 import TaskModal from '@/components/TaskModal.vue';
 import TodayWidgetFrame from '@/components/TodayWidgetFrame.vue';
+import { getAiStatusMeta, useAiDelegationsStore } from '@/stores/aiDelegations';
 import { useDashboardStore } from '@/stores/dashboard';
 import { useFocusTimerStore } from '@/stores/focusTimer';
 import { useThemeStore } from '@/stores/theme';
@@ -57,6 +68,7 @@ import {
   formatShortDate,
   getGreeting,
   isPastDate,
+  timeToMinutes,
 } from '@/utils/date';
 import { isPastEvent } from '@/utils/eventEdit';
 import { extractNotePreview } from '@/utils/markdown';
@@ -75,8 +87,21 @@ const dashboard = useDashboardStore();
 const layoutStore = useTodayLayoutStore();
 const focusTimer = useFocusTimerStore();
 const themeStore = useThemeStore();
+const aiStore = useAiDelegationsStore();
 const router = useRouter();
 const message = useMessage();
+
+const AI_CARD_COLLAPSED_KEY = 'daily-cockpit-ai-card-collapsed';
+const aiCardCollapsed = ref<boolean>(
+  typeof window !== 'undefined' && window.localStorage.getItem(AI_CARD_COLLAPSED_KEY) === 'true',
+);
+
+function toggleAiCardCollapsed(): void {
+  aiCardCollapsed.value = !aiCardCollapsed.value;
+  if (typeof window !== 'undefined') {
+    window.localStorage.setItem(AI_CARD_COLLAPSED_KEY, String(aiCardCollapsed.value));
+  }
+}
 
 // Direct drag & fine-grain resize layout (grid-layout-plus)
 const COMPACT_BREAKPOINT_QUERY = '(max-width: 1024px)';
@@ -244,9 +269,18 @@ const defaultTaskFocus = ref(false);
 
 const eventModalOpen = ref(false);
 const editingEvent = ref<Event | null>(null);
+const schedulingTask = ref<Task | null>(null);
 const defaultEventStart = ref('09:00');
 const defaultEventEnd = ref('10:00');
 const savingEventIds = ref<Set<string>>(new Set());
+
+const dailyPlanModalOpen = ref(false);
+const dailyReviewModalOpen = ref(false);
+const aiDelegateModalOpen = ref(false);
+const delegatingTask = ref<Task | null>(null);
+const aiDetailDrawerOpen = ref(false);
+const activeDelegationId = ref<string | null>(null);
+const skippingPlanBanner = ref(false);
 
 const countdownModalOpen = ref(false);
 const habitModalOpen = ref(false);
@@ -259,6 +293,37 @@ const greeting = computed(() => getGreeting());
 const fullDateLabel = computed(() => formatChineseDateFull(todayStr.value));
 
 const topFocusTasks = computed(() => (dashboard.data?.focus_tasks ?? []).slice(0, 3));
+const focusTaskIdSet = computed(() => new Set(topFocusTasks.value.map((t) => t.id)));
+
+const showPlanPromptBanner = computed(() => {
+  const dp = dashboard.data?.daily_plan;
+  if (!dp) return false;
+  return !dp.focus_configured && !dp.skipped_at;
+});
+
+const aiDelegations = computed(() => dashboard.data?.ai_delegations ?? []);
+const aiSummary = computed(
+  () =>
+    dashboard.data?.ai_delegations_summary ?? {
+      needs_user: 0,
+      pending_acceptance: 0,
+      running: 0,
+      awaiting_pickup: 0,
+      failed: 0,
+      cancelled: 0,
+      total: 0,
+    },
+);
+
+const delegationByTaskId = computed(() => {
+  const map = new Map<string, AiDelegation>();
+  for (const d of aiDelegations.value) {
+    if (d.source_task_id && !map.has(d.source_task_id)) {
+      map.set(d.source_task_id, d);
+    }
+  }
+  return map;
+});
 
 const completedTodayCount = computed(() => dashboard.data?.today_completed.length ?? 0);
 const pendingTodayCount = computed(() => dashboard.data?.today_tasks.length ?? 0);
@@ -392,11 +457,117 @@ async function toggleTaskStatus(task: Task): Promise<void> {
 }
 
 async function toggleTaskFocus(task: Task): Promise<void> {
+  if (!task.is_today_focus && topFocusTasks.value.length >= 3 && !focusTaskIdSet.value.has(task.id)) {
+    message.info('今日重点最多 3 件，请在「安排今天」中选择要替换的重点任务');
+    dailyPlanModalOpen.value = true;
+    return;
+  }
   try {
     await api.updateTask(task.id, { is_today_focus: !task.is_today_focus });
     await refresh();
   } catch (err) {
     message.error(err instanceof Error ? err.message : '更新焦点状态失败');
+  }
+}
+
+async function handleSkipPlanBanner(): Promise<void> {
+  if (skippingPlanBanner.value) return;
+  skippingPlanBanner.value = true;
+  try {
+    await api.updateDailyPlan(todayStr.value, { skipped: true });
+    await refresh();
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '跳过计划失败');
+  } finally {
+    skippingPlanBanner.value = false;
+  }
+}
+
+function openScheduleTask(task: Task): void {
+  editingEvent.value = null;
+  schedulingTask.value = task;
+  defaultEventStart.value = '09:00';
+  defaultEventEnd.value = '';
+  eventModalOpen.value = true;
+}
+
+function openDelegateTask(task: Task | null): void {
+  if (task) {
+    const existing = delegationByTaskId.value.get(task.id);
+    if (existing) {
+      activeDelegationId.value = existing.id;
+      aiDetailDrawerOpen.value = true;
+      return;
+    }
+  }
+  delegatingTask.value = task;
+  aiDelegateModalOpen.value = true;
+}
+
+function openDelegationDetail(delegation: AiDelegation): void {
+  activeDelegationId.value = delegation.id;
+  aiDetailDrawerOpen.value = true;
+}
+
+function handleTaskDragStart(e: DragEvent, task: Task): void {
+  if (!e.dataTransfer) return;
+  e.dataTransfer.effectAllowed = 'copy';
+  e.dataTransfer.setData(
+    'application/x-dashboard-task',
+    JSON.stringify({
+      taskId: task.id,
+      title: task.title,
+      estimatedMinutes: task.estimated_minutes,
+    }),
+  );
+}
+
+async function handleDropTaskOnTimeline(payload: {
+  taskId: string;
+  title: string;
+  startTime: string;
+  endTime: string;
+}): Promise<void> {
+  if (isPastToday.value) return;
+  const startM = timeToMinutes(payload.startTime);
+  const endM = timeToMinutes(payload.endTime);
+  const overlapped = (dashboard.data?.events ?? []).find((ev) => {
+    if (ev.all_day || !ev.start_time || !ev.end_time) return false;
+    return startM < timeToMinutes(ev.end_time) && endM > timeToMinutes(ev.start_time);
+  });
+
+  try {
+    await api.createEvent({
+      title: payload.title,
+      date: todayStr.value,
+      start_time: payload.startTime,
+      end_time: payload.endTime,
+      all_day: false,
+      color: '#059669',
+      task_id: payload.taskId,
+    });
+    if (overlapped) {
+      message.warning(
+        `已排入 ${payload.startTime}–${payload.endTime}（与「${overlapped.title}」重叠，已并排展示）`,
+      );
+    } else {
+      message.success(`已将「${payload.title}」排入 ${payload.startTime}–${payload.endTime}`);
+    }
+    await refresh();
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '拖入时间线排期失败');
+  }
+}
+
+async function handleSyncAi(): Promise<void> {
+  const res = await aiStore.syncNow({ refreshDashboard: true });
+  if (!res) return;
+  if (res.offline) {
+    message.warning('当前远端不可达，已保留本地上次可信状态');
+  } else if (res.changed > 0) {
+    message.success(`已同步 ${res.changed} 项 AI 任务进展`);
+  } else {
+    message.info('AI 任务状态已是最新');
   }
 }
 
@@ -473,6 +644,7 @@ function openEditTask(task: Task): void {
 
 function openCreateEventAt(start: string, end: string): void {
   editingEvent.value = null;
+  schedulingTask.value = null;
   defaultEventStart.value = start;
   defaultEventEnd.value = end;
   eventModalOpen.value = true;
@@ -480,6 +652,7 @@ function openCreateEventAt(start: string, end: string): void {
 
 function openEditEvent(ev: Event): void {
   editingEvent.value = ev;
+  schedulingTask.value = null;
   eventModalOpen.value = true;
 }
 
@@ -613,6 +786,20 @@ onUnmounted(() => {
             将各模块位置与大小重置为默认 7:5 布局
           </NTooltip>
 
+          <NButton size="small" secondary @click="dailyPlanModalOpen = true">
+            <template #icon><ListChecks :size="14" aria-hidden="true" /></template>
+            安排今天
+            <span
+              v-if="dashboard.data && dashboard.data.daily_plan.carryover_count > 0"
+              class="header-count-dot tabular-nums"
+            >
+              {{ dashboard.data.daily_plan.carryover_count }}
+            </span>
+          </NButton>
+          <NButton size="small" secondary @click="dailyReviewModalOpen = true">
+            <template #icon><ClipboardCheck :size="14" aria-hidden="true" /></template>
+            结束今天
+          </NButton>
           <NButton size="small" secondary @click="openCreateEventAt('09:00', '10:00')">
             <template #icon><CalendarPlus :size="14" aria-hidden="true" /></template>
             排日程
@@ -658,6 +845,35 @@ onUnmounted(() => {
 
       <!-- Loaded Daily Cockpit -->
       <template v-else>
+        <!-- Lightweight Morning Plan Prompt -->
+        <section v-if="showPlanPromptBanner" class="surface-card plan-prompt-bar" aria-label="今日计划入口">
+          <div class="plan-prompt-copy">
+            <ListChecks :size="16" class="plan-prompt-icon" aria-hidden="true" />
+            <span class="plan-prompt-text">
+              <strong>安排今天</strong>：今日剩余可排
+              <span class="tabular-nums">{{ dashboard.data.daily_plan.remaining_minutes }} 分钟</span>
+              <template v-if="dashboard.data.daily_plan.carryover_count > 0">
+                ，另有
+                <strong class="tabular-nums">{{ dashboard.data.daily_plan.carryover_count }}</strong>
+                项此前未完成任务待结转
+              </template>
+            </span>
+          </div>
+          <div class="plan-prompt-ops">
+            <NButton size="tiny" type="primary" @click="dailyPlanModalOpen = true">
+              开始安排
+            </NButton>
+            <NButton
+              size="tiny"
+              quaternary
+              :loading="skippingPlanBanner"
+              @click="handleSkipPlanBanner"
+            >
+              先跳过
+            </NButton>
+          </div>
+        </section>
+
         <!-- 4-Tile Compact HUD Strip -->
         <section class="hud-grid" aria-label="今日关键指标">
         <!-- Tile 1: Today Task Progress -->
@@ -795,6 +1011,94 @@ onUnmounted(() => {
             <button type="button" class="hud-link-btn" @click="countdownModalOpen = true">
               + 添加重要节点倒计时
             </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Collapsible "AI 正在为我工作" Card -->
+      <section class="surface-card ai-home-card" aria-label="AI 正在为我工作">
+        <div class="ai-home-head">
+          <button
+            type="button"
+            class="ai-home-toggle"
+            :aria-expanded="!aiCardCollapsed"
+            @click="toggleAiCardCollapsed"
+          >
+            <Bot :size="15" class="ai-home-icon" aria-hidden="true" />
+            <span class="ai-home-title">AI 正在为我工作</span>
+            <ChevronDown v-if="aiCardCollapsed" :size="14" aria-hidden="true" />
+            <ChevronUp v-else :size="14" aria-hidden="true" />
+          </button>
+
+          <div class="ai-home-counts tabular-nums">
+            <NTag v-if="aiSummary.needs_user > 0" size="tiny" type="error" :bordered="false">
+              需要我处理 {{ aiSummary.needs_user }}
+            </NTag>
+            <NTag v-if="aiSummary.pending_acceptance > 0" size="tiny" type="warning" :bordered="false">
+              待验收 {{ aiSummary.pending_acceptance }}
+            </NTag>
+            <NTag v-if="aiSummary.running > 0" size="tiny" type="info" :bordered="false">
+              执行中 {{ aiSummary.running }}
+            </NTag>
+            <NTag v-if="aiSummary.awaiting_pickup > 0" size="tiny" :bordered="false">
+              待领取 {{ aiSummary.awaiting_pickup }}
+            </NTag>
+            <NTag v-if="aiStore.offline || aiStore.lastSyncError" size="tiny" type="warning" :bordered="false">
+              <template #icon><WifiOff :size="11" aria-hidden="true" /></template>
+              同步延迟
+            </NTag>
+            <span v-if="aiSummary.total === 0" class="ai-idle-meta">当前无进行中的 AI 任务</span>
+          </div>
+
+          <div class="ai-home-actions">
+            <NButton size="tiny" quaternary :loading="aiStore.syncing" @click="handleSyncAi">
+              <template #icon><RefreshCw :size="12" aria-hidden="true" /></template>
+              同步
+            </NButton>
+            <NButton size="tiny" secondary type="primary" @click="openDelegateTask(null)">
+              <template #icon><Bot :size="12" aria-hidden="true" /></template>
+              交给 AI
+            </NButton>
+            <RouterLink to="/ai-tasks" class="more-link">查看全部 →</RouterLink>
+          </div>
+        </div>
+
+        <div v-if="!aiCardCollapsed" class="ai-home-body">
+          <div v-if="aiDelegations.length > 0" class="ai-home-list">
+            <button
+              v-for="item in aiDelegations.slice(0, 5)"
+              :key="item.id"
+              type="button"
+              class="ai-home-row"
+              :class="`status-${item.status}`"
+              @click="openDelegationDetail(item)"
+            >
+              <NTag
+                size="tiny"
+                :type="getAiStatusMeta(item.status).tagType"
+                :bordered="false"
+                style="flex-shrink: 0"
+              >
+                {{ getAiStatusMeta(item.status).label }}
+              </NTag>
+              <span class="ai-row-title">{{ item.title }}</span>
+              <span class="ai-row-snippet">
+                {{
+                  item.blocking_reason ||
+                  item.result_summary ||
+                  item.latest_progress ||
+                  item.error ||
+                  item.expected_deliverable ||
+                  '等待远端更新'
+                }}
+              </span>
+              <span v-if="item.remote_issue_identifier" class="ai-row-id tabular-nums">
+                {{ item.remote_issue_identifier }}
+              </span>
+            </button>
+          </div>
+          <div v-else class="ai-home-empty">
+            <span>把调研、整理或代码任务交给 AI 执行，结果将自动汇总到此处待您验收。</span>
           </div>
         </div>
       </section>
@@ -956,7 +1260,12 @@ onUnmounted(() => {
                   v-for="task in dashboard.data.today_tasks"
                   :key="task.id"
                   class="task-row"
-                  :class="`prio-${task.priority}`"
+                  :class="[
+                    `prio-${task.priority}`,
+                    { 'is-focus-highlight': focusTaskIdSet.has(task.id) },
+                  ]"
+                  :draggable="!isCompactViewport"
+                  @dragstart="handleTaskDragStart($event, task)"
                 >
                   <button
                     type="button"
@@ -971,6 +1280,21 @@ onUnmounted(() => {
                   <button type="button" class="task-body" @click="openEditTask(task)">
                     <span class="task-title">{{ task.title }}</span>
                     <span class="task-meta">
+                      <NTag
+                        v-if="delegationByTaskId.get(task.id)"
+                        size="tiny"
+                        :type="getAiStatusMeta(delegationByTaskId.get(task.id)!.status).tagType"
+                        :bordered="false"
+                        @click.stop="openDelegateTask(task)"
+                      >
+                        AI·{{ getAiStatusMeta(delegationByTaskId.get(task.id)!.status).label }}
+                      </NTag>
+                      <span
+                        v-if="task.estimated_minutes"
+                        class="due-text tabular-nums"
+                      >
+                        {{ task.estimated_minutes }}m
+                      </span>
                       <span
                         v-if="task.due_date"
                         class="due-text tabular-nums"
@@ -982,6 +1306,39 @@ onUnmounted(() => {
                   </button>
 
                   <div class="task-row-ops">
+                    <NTooltip trigger="hover">
+                      <template #trigger>
+                        <button
+                          type="button"
+                          class="row-action-btn"
+                          :aria-label="`为「${task.title}」安排日程时间`"
+                          @click="openScheduleTask(task)"
+                        >
+                          <CalendarPlus :size="12" aria-hidden="true" />
+                        </button>
+                      </template>
+                      安排时间（或拖到时间线）
+                    </NTooltip>
+
+                    <NTooltip trigger="hover">
+                      <template #trigger>
+                        <button
+                          type="button"
+                          class="row-action-btn"
+                          :class="{ active: Boolean(delegationByTaskId.get(task.id)) }"
+                          :aria-label="
+                            delegationByTaskId.get(task.id)
+                              ? `查看「${task.title}」AI 委派详情`
+                              : `将「${task.title}」交给 AI`
+                          "
+                          @click="openDelegateTask(task)"
+                        >
+                          <Bot :size="12" aria-hidden="true" />
+                        </button>
+                      </template>
+                      {{ delegationByTaskId.get(task.id) ? '查看 AI 委派进度' : '交给 AI' }}
+                    </NTooltip>
+
                     <NTooltip trigger="hover">
                       <template #trigger>
                         <button
@@ -1000,15 +1357,15 @@ onUnmounted(() => {
                     <button
                       type="button"
                       class="row-action-btn"
-                      :class="{ starred: task.is_today_focus }"
-                      :aria-pressed="task.is_today_focus"
+                      :class="{ starred: task.is_today_focus || focusTaskIdSet.has(task.id) }"
+                      :aria-pressed="task.is_today_focus || focusTaskIdSet.has(task.id)"
                       :aria-label="task.is_today_focus ? '移出今日焦点' : '设为今日焦点'"
                       :title="task.is_today_focus ? '移出今日焦点' : '设为今日焦点'"
                       @click="toggleTaskFocus(task)"
                     >
                       <Star
                         :size="13"
-                        :fill="task.is_today_focus ? 'currentColor' : 'none'"
+                        :fill="task.is_today_focus || focusTaskIdSet.has(task.id) ? 'currentColor' : 'none'"
                         aria-hidden="true"
                       />
                     </button>
@@ -1177,6 +1534,7 @@ onUnmounted(() => {
                 @create-at="openCreateEventAt"
                 @edit-event="openEditEvent"
                 @move-event="handleMoveEvent"
+                @drop-task="handleDropTaskOnTimeline"
               />
             </template>
 
@@ -1273,11 +1631,34 @@ onUnmounted(() => {
     <EventModal
       v-model:show="eventModalOpen"
       :event="editingEvent"
+      :linked-task="schedulingTask"
+      :existing-events="dashboard.data?.events ?? []"
       :default-date="todayStr"
       :default-start-time="defaultEventStart"
       :default-end-time="defaultEventEnd"
       @saved="refresh"
       @deleted="refresh"
+    />
+    <DailyPlanModal
+      v-model:show="dailyPlanModalOpen"
+      :date="todayStr"
+      @updated="refresh"
+    />
+    <DailyReviewModal
+      v-model:show="dailyReviewModalOpen"
+      :date="todayStr"
+      @updated="refresh"
+      @open-delegation="openDelegationDetail"
+    />
+    <AiDelegateModal
+      v-model:show="aiDelegateModalOpen"
+      :source-task="delegatingTask"
+      @created="refresh"
+    />
+    <AiDelegationDetailDrawer
+      v-model:show="aiDetailDrawerOpen"
+      :delegation-id="activeDelegationId"
+      @updated="refresh"
     />
     <CountdownModal v-model:show="countdownModalOpen" @saved="refresh" />
     <HabitModal v-model:show="habitModalOpen" @saved="refresh" />
@@ -1376,6 +1757,191 @@ onUnmounted(() => {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.header-count-dot {
+  margin-left: 4px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--warning);
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.plan-prompt-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  margin-bottom: var(--section-gap);
+  border-color: var(--accent-border);
+  background: linear-gradient(90deg, var(--accent-soft), var(--bg-surface) 60%);
+}
+
+.plan-prompt-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.plan-prompt-icon {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.plan-prompt-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ai-home-card {
+  padding: 10px 14px;
+  margin-bottom: var(--section-gap);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ai-home-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.ai-home-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--text-primary);
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ai-home-icon {
+  color: var(--accent);
+}
+
+.ai-home-counts {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ai-idle-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ai-home-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ai-home-body {
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.ai-home-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ai-home-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.ai-home-row:hover {
+  border-color: var(--accent-border);
+  background: var(--bg-surface);
+}
+
+.ai-home-row.status-needs_user {
+  border-left: 3px solid var(--danger);
+}
+
+.ai-home-row.status-pending_acceptance {
+  border-left: 3px solid var(--warning);
+}
+
+.ai-row-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 260px;
+  flex-shrink: 0;
+}
+
+.ai-row-snippet {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ai-row-id {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.ai-home-empty {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.task-row.is-focus-highlight {
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--bg-surface));
+  border-color: var(--accent-border);
+}
+
+@media (max-width: 640px) {
+  .ai-row-snippet {
+    display: none;
+  }
+
+  .ai-row-title {
+    max-width: none;
+    flex: 1;
+  }
 }
 
 /* 4-Tile HUD Strip */
@@ -1942,6 +2508,14 @@ onUnmounted(() => {
 
 .row-action-btn.starred {
   color: var(--warning);
+}
+
+@media (max-width: 767px), (hover: none) {
+  .row-action-btn {
+    opacity: 1;
+    min-width: 28px;
+    min-height: 28px;
+  }
 }
 
 .completed-section {

@@ -346,24 +346,32 @@ function ratioPercent(numerator: number, denominator: number, digits = 0): Insig
   return rate(numerator, denominator, digits);
 }
 
-function isAccessible(row: Pick<AiDelegationRow, 'accessible'>): boolean {
-  return Number(row.accessible) === 1;
+const UNKNOWN_REASON = 'no_recorded_days' as const;
+
+function unknownRate(): InsightsRate {
+  return {
+    numerator: null,
+    denominator: null,
+    value: null,
+    unit: 'percent',
+    null_reason: UNKNOWN_REASON,
+  };
 }
 
 function emptyAi(): InsightsAiWindow {
   return {
     archived_deliveries: 0,
     archived_ids: [],
-    excluded_inaccessible: 0,
     cycle_samples: [],
     cycle_median_minutes: null,
     returned_events: 0,
     returned_ids: [],
+    unknown_reason: null,
   };
 }
 
 function emptyHabitQuota(): InsightsHabitQuota {
-  return { done: 0, expected: 0, rate: rate(0, 0), weeks: [] };
+  return { done: 0, expected: 0, rate: rate(0, 0), weeks: [], unknown_reason: null };
 }
 
 function emptyDeferred(): DeferredAndCancelled {
@@ -769,18 +777,22 @@ export class InsightsEngine {
         });
       }
     }
-    return { done: totalDone, expected: totalExpected, rate: rate(totalDone, totalExpected), weeks };
+    return {
+      done: totalDone,
+      expected: totalExpected,
+      rate: rate(totalDone, totalExpected),
+      weeks,
+      unknown_reason: null,
+    };
   }
 
   private computeAiWindow(start: string, end: string): InsightsAiWindow {
     const archived: AiDelegationRow[] = [];
-    let excludedInaccessible = 0;
     for (const row of this.source.aiDelegations) {
       if (row.status !== 'archived' || !row.archived_at) continue;
       const date = localDate(row.archived_at, this.offsetMinutes);
       if (!date || date < start || date > end) continue;
-      if (isAccessible(row)) archived.push(row);
-      else excludedInaccessible += 1;
+      archived.push(row);
     }
     const cycles: number[] = [];
     for (const row of archived) {
@@ -792,7 +804,7 @@ export class InsightsEngine {
     cycles.sort((a, b) => a - b);
     const returned: AiDelegationRow[] = [];
     for (const row of this.source.aiDelegations) {
-      if (!isAccessible(row) || !row.returned_to_self_at) continue;
+      if (!row.returned_to_self_at) continue;
       const date = localDate(row.returned_to_self_at, this.offsetMinutes);
       if (!date || date < start || date > end) continue;
       returned.push(row);
@@ -801,11 +813,11 @@ export class InsightsEngine {
     return {
       archived_deliveries: archived.length,
       archived_ids: archived.map((row) => row.id).sort(),
-      excluded_inaccessible: excludedInaccessible,
       cycle_samples: cycles,
       cycle_median_minutes: medianValue === null ? null : roundTo(medianValue, 1),
       returned_events: returned.length,
       returned_ids: returned.map((row) => row.id).sort(),
+      unknown_reason: null,
     };
   }
 
@@ -855,6 +867,7 @@ export class InsightsEngine {
       no_review_days: counts.no_review,
       final_rate: rate(counts.final, recordedDates.length),
       any_rate: rate(anyRecorded, recordedDates.length),
+      unknown_reason: null,
     };
   }
 
@@ -901,6 +914,64 @@ export class InsightsEngine {
       };
     });
 
+    // 窗口内没有任何已记录日：该区间是“未知”，不是“全为零”。
+    // 所有累计指标返回 null + unknown_reason，比率返回 null_reason='no_recorded_days'；
+    // 已记录但实际为零的日期仍走下方正常路径并保留 0。
+    if (recordedDates.length === 0) {
+      return {
+        facts: {
+          recorded_days: 0,
+          unknown_reason: UNKNOWN_REASON,
+          tasks_planned_days: null,
+          tasks_completed_days: null,
+          task_completion_rate: unknownRate(),
+          unique_tasks_planned: null,
+          unique_tasks_completed: null,
+          unique_task_completion_rate: unknownRate(),
+          planned_task_minutes: null,
+          task_focus_minutes: null,
+          standalone_focus_minutes: null,
+          focus_minutes_total: null,
+          focus_ratio: unknownRate(),
+          tasks_without_time: null,
+          time_recorded_rate: unknownRate(),
+          habit_checkins: null,
+          habit_quota: { done: null, expected: null, rate: unknownRate(), weeks: [], unknown_reason: UNKNOWN_REASON },
+          ai: {
+            archived_deliveries: null,
+            archived_ids: [],
+            cycle_samples: [],
+            cycle_median_minutes: null,
+            returned_events: null,
+            returned_ids: [],
+            unknown_reason: UNKNOWN_REASON,
+          },
+          deferred_task_days: null,
+          cancelled_task_days: null,
+          review: {
+            recorded_days: 0,
+            final_days: null,
+            draft_days: null,
+            skipped_days: null,
+            no_review_days: null,
+            final_rate: unknownRate(),
+            any_rate: unknownRate(),
+            unknown_reason: UNKNOWN_REASON,
+          },
+        },
+        days,
+        details: {
+          deferred_ids: [],
+          cancelled_pairs: [],
+          carryover_cancel_pairs: [],
+          direct_cancel_pairs: [],
+          unique_planned_task_ids: [],
+          unique_completed_task_ids: [],
+          unknown_reason: UNKNOWN_REASON,
+        },
+      };
+    }
+
     let tasksPlannedDays = 0;
     let tasksCompletedDays = 0;
     let plannedTaskMinutes = 0;
@@ -933,6 +1004,7 @@ export class InsightsEngine {
 
     const facts: InsightsPeriodFacts = {
       recorded_days: recordedDates.length,
+      unknown_reason: null,
       tasks_planned_days: tasksPlannedDays,
       tasks_completed_days: tasksCompletedDays,
       task_completion_rate: rate(tasksCompletedDays, tasksPlannedDays),
@@ -961,6 +1033,7 @@ export class InsightsEngine {
       direct_cancel_pairs: deferredAndCancelled.direct_cancel_pairs,
       unique_planned_task_ids: [...uniquePlanned].sort(),
       unique_completed_task_ids: [...uniqueCompleted].sort(),
+      unknown_reason: null,
     };
 
     return { facts, days, details };
@@ -1068,8 +1141,10 @@ export class InsightsEngine {
     this.pushReason(reasons, 'previous_before_coverage', prevDates.filter((d) => this.dayState(d) === 'before_coverage'));
     this.pushReason(reasons, 'previous_unrecorded', prevDates.filter((d) => this.dayState(d) === 'unrecorded'));
     this.pushReason(reasons, 'previous_future', prevDates.filter((d) => this.dayState(d) === 'future'));
-    const eligible = reasons.length === 0;
     const prevWindow = this.buildWindow(prevDates);
+    if (currentFacts.unknown_reason) reasons.push({ code: 'current_no_recorded_days', dates: [] });
+    if (prevWindow.facts.unknown_reason) reasons.push({ code: 'previous_no_recorded_days', dates: [] });
+    const eligible = reasons.length === 0;
     const previous: InsightsPreviousWindow = {
       start: prevStart,
       end: prevEnd,

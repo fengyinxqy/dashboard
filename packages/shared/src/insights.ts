@@ -63,14 +63,20 @@ export type InsightsPeriodQuery = z.infer<typeof insightsPeriodQuerySchema>;
 
 export type InsightsDayState = 'future' | 'before_coverage' | 'unrecorded' | 'recorded';
 export type InsightsReviewStatus = 'final' | 'draft' | 'skipped' | 'no_review';
+/** 窗口内无任何已记录日：该窗口是“未知”，不是“全为零” */
+export type InsightsUnknownReason = 'no_recorded_days';
 
-/** 比率：分母为 0 时 value=null 且 null_reason=zero_denominator，不输出 0% */
+/**
+ * 比率：
+ * - 分母为 0 时 value=null 且 null_reason=zero_denominator，不输出 0%
+ * - 窗口无已记录日时 numerator/denominator/value 均为 null 且 null_reason=no_recorded_days
+ */
 export interface InsightsRate {
-  numerator: number;
-  denominator: number;
+  numerator: number | null;
+  denominator: number | null;
   value: number | null;
   unit: 'percent';
-  null_reason?: 'zero_denominator';
+  null_reason?: 'zero_denominator' | InsightsUnknownReason;
 }
 
 export interface InsightsDelta {
@@ -128,53 +134,55 @@ export interface InsightsHabitQuotaWeek {
 }
 
 export interface InsightsHabitQuota {
-  done: number;
-  expected: number;
+  done: number | null;
+  expected: number | null;
   rate: InsightsRate;
   weeks: InsightsHabitQuotaWeek[];
+  unknown_reason: InsightsUnknownReason | null;
 }
 
 export interface InsightsAiWindow {
-  archived_deliveries: number;
+  archived_deliveries: number | null;
   archived_ids: string[];
-  /** 不可访问（accessible=0）的归档计数，仅单列，不返回任何 ID/详情、不参与效率指标 */
-  excluded_inaccessible: number;
   cycle_samples: number[];
   cycle_median_minutes: number | null;
-  returned_events: number;
+  returned_events: number | null;
   returned_ids: string[];
+  unknown_reason: InsightsUnknownReason | null;
 }
 
 export interface InsightsReviewStats {
   recorded_days: number;
-  final_days: number;
-  draft_days: number;
-  skipped_days: number;
-  no_review_days: number;
+  final_days: number | null;
+  draft_days: number | null;
+  skipped_days: number | null;
+  no_review_days: number | null;
   final_rate: InsightsRate;
   any_rate: InsightsRate;
+  unknown_reason: InsightsUnknownReason | null;
 }
 
 export interface InsightsPeriodFacts {
   recorded_days: number;
-  tasks_planned_days: number;
-  tasks_completed_days: number;
+  unknown_reason: InsightsUnknownReason | null;
+  tasks_planned_days: number | null;
+  tasks_completed_days: number | null;
   task_completion_rate: InsightsRate;
-  unique_tasks_planned: number;
-  unique_tasks_completed: number;
+  unique_tasks_planned: number | null;
+  unique_tasks_completed: number | null;
   unique_task_completion_rate: InsightsRate;
-  planned_task_minutes: number;
-  task_focus_minutes: number;
-  standalone_focus_minutes: number;
-  focus_minutes_total: number;
+  planned_task_minutes: number | null;
+  task_focus_minutes: number | null;
+  standalone_focus_minutes: number | null;
+  focus_minutes_total: number | null;
   focus_ratio: InsightsRate;
-  tasks_without_time: number;
+  tasks_without_time: number | null;
   time_recorded_rate: InsightsRate;
-  habit_checkins: number;
+  habit_checkins: number | null;
   habit_quota: InsightsHabitQuota;
   ai: InsightsAiWindow;
-  deferred_task_days: number;
-  cancelled_task_days: number;
+  deferred_task_days: number | null;
+  cancelled_task_days: number | null;
   review: InsightsReviewStats;
 }
 
@@ -185,6 +193,7 @@ export interface InsightsPeriodDetails {
   direct_cancel_pairs: string[];
   unique_planned_task_ids: string[];
   unique_completed_task_ids: string[];
+  unknown_reason: InsightsUnknownReason | null;
 }
 
 export interface InsightsPeriodDeltas {
@@ -217,7 +226,9 @@ export type InsightsComparisonReasonCode =
   | 'current_unrecorded'
   | 'previous_before_coverage'
   | 'previous_unrecorded'
-  | 'previous_future';
+  | 'previous_future'
+  | 'current_no_recorded_days'
+  | 'previous_no_recorded_days';
 
 export interface InsightsComparisonReason {
   code: InsightsComparisonReasonCode;

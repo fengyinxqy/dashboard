@@ -87,6 +87,99 @@ function expectRate(rate: InsightsRate, numerator: number, denominator: number, 
   expect(rate.value).toBe(roundTo((numerator / denominator) * 100, digits));
 }
 
+function expectUnknownRate(rate: InsightsRate): void {
+  expect(rate).toEqual({
+    numerator: null,
+    denominator: null,
+    value: null,
+    unit: 'percent',
+    null_reason: 'no_recorded_days',
+  });
+}
+
+/** 无已记录日窗口：全部计数/时长为 null、比率为 no_recorded_days、各详情块未知 */
+function expectUnknownWindow(input: {
+  facts: InsightsPeriodFacts;
+  details: InsightsPeriodDetails;
+}): void {
+  const { facts, details } = input;
+  expect(facts.recorded_days).toBe(0);
+  expect(facts.unknown_reason).toBe('no_recorded_days');
+  for (const key of [
+    'tasks_planned_days',
+    'tasks_completed_days',
+    'unique_tasks_planned',
+    'unique_tasks_completed',
+    'planned_task_minutes',
+    'task_focus_minutes',
+    'standalone_focus_minutes',
+    'focus_minutes_total',
+    'tasks_without_time',
+    'habit_checkins',
+    'deferred_task_days',
+    'cancelled_task_days',
+  ] as const) {
+    expect(facts[key], key).toBeNull();
+  }
+  expectUnknownRate(facts.task_completion_rate);
+  expectUnknownRate(facts.unique_task_completion_rate);
+  expectUnknownRate(facts.focus_ratio);
+  expectUnknownRate(facts.time_recorded_rate);
+  expect(facts.habit_quota).toEqual({
+    done: null,
+    expected: null,
+    rate: {
+      numerator: null,
+      denominator: null,
+      value: null,
+      unit: 'percent',
+      null_reason: 'no_recorded_days',
+    },
+    weeks: [],
+    unknown_reason: 'no_recorded_days',
+  });
+  expect(facts.ai).toEqual({
+    archived_deliveries: null,
+    archived_ids: [],
+    cycle_samples: [],
+    cycle_median_minutes: null,
+    returned_events: null,
+    returned_ids: [],
+    unknown_reason: 'no_recorded_days',
+  });
+  expect(facts.review).toEqual({
+    recorded_days: 0,
+    final_days: null,
+    draft_days: null,
+    skipped_days: null,
+    no_review_days: null,
+    final_rate: {
+      numerator: null,
+      denominator: null,
+      value: null,
+      unit: 'percent',
+      null_reason: 'no_recorded_days',
+    },
+    any_rate: {
+      numerator: null,
+      denominator: null,
+      value: null,
+      unit: 'percent',
+      null_reason: 'no_recorded_days',
+    },
+    unknown_reason: 'no_recorded_days',
+  });
+  expect(details).toEqual({
+    deferred_ids: [],
+    cancelled_pairs: [],
+    carryover_cancel_pairs: [],
+    direct_cancel_pairs: [],
+    unique_planned_task_ids: [],
+    unique_completed_task_ids: [],
+    unknown_reason: 'no_recorded_days',
+  });
+}
+
 function getDay(days: InsightsDayFact[], date: string): InsightsDayFact {
   const day = days.find((item) => item.date === date);
   if (!day) throw new Error(`fixture day not found: ${date}`);
@@ -126,6 +219,17 @@ function checkWindow(input: {
   }
   expect([...recorded.map((item) => item.date)]).toEqual(coverage.recorded_days);
 
+  if (facts.unknown_reason === 'no_recorded_days') {
+    expect(recorded).toHaveLength(0);
+    expectUnknownWindow({ facts, details });
+    return;
+  }
+  expect(facts.unknown_reason).toBeNull();
+  expect(details.unknown_reason).toBeNull();
+  expect(facts.habit_quota.unknown_reason).toBeNull();
+  expect(facts.ai.unknown_reason).toBeNull();
+  expect(facts.review.unknown_reason).toBeNull();
+
   const sum = (key: NumericDayKey): number => recorded.reduce((acc, day) => acc + (day[key] ?? 0), 0);
 
   expect(facts.recorded_days).toBe(recorded.length);
@@ -135,17 +239,17 @@ function checkWindow(input: {
   expect(facts.task_focus_minutes).toBe(sum('task_focus_minutes'));
   expect(facts.standalone_focus_minutes).toBe(sum('standalone_focus_minutes'));
   expect(facts.focus_minutes_total).toBe(sum('focus_minutes_total'));
-  expect(facts.focus_minutes_total).toBe(facts.task_focus_minutes + facts.standalone_focus_minutes);
+  expect(facts.focus_minutes_total).toBe(facts.task_focus_minutes! + facts.standalone_focus_minutes!);
   expect(facts.tasks_without_time).toBe(sum('tasks_without_time'));
   expect(facts.habit_checkins).toBe(sum('habit_checkins_raw'));
 
-  expectRate(facts.task_completion_rate, facts.tasks_completed_days, facts.tasks_planned_days);
-  expectRate(facts.unique_task_completion_rate, facts.unique_tasks_completed, facts.unique_tasks_planned);
-  expectRate(facts.focus_ratio, facts.focus_minutes_total, facts.planned_task_minutes, 0);
+  expectRate(facts.task_completion_rate, facts.tasks_completed_days!, facts.tasks_planned_days!);
+  expectRate(facts.unique_task_completion_rate, facts.unique_tasks_completed!, facts.unique_tasks_planned!);
+  expectRate(facts.focus_ratio, facts.focus_minutes_total!, facts.planned_task_minutes!, 0);
   expectRate(
     facts.time_recorded_rate,
-    facts.tasks_planned_days - facts.tasks_without_time,
-    facts.tasks_planned_days,
+    facts.tasks_planned_days! - facts.tasks_without_time!,
+    facts.tasks_planned_days!,
   );
 
   expect([...details.unique_planned_task_ids].sort()).toEqual(details.unique_planned_task_ids);
@@ -205,16 +309,16 @@ function checkWindow(input: {
   expect(facts.habit_quota.done).toBe(quotaDone);
   expect(facts.habit_quota.expected).toBe(quotaExpected);
   expectRate(facts.habit_quota.rate, quotaDone, quotaExpected);
-  expect(facts.habit_checkins).toBeGreaterThanOrEqual(quotaDone);
+  expect(facts.habit_checkins!).toBeGreaterThanOrEqual(quotaDone);
 
   const { ai } = facts;
-  expect(ai.archived_ids.length).toBe(ai.archived_deliveries);
+  expect(ai.archived_ids.length).toBe(ai.archived_deliveries!);
   expect([...ai.archived_ids].sort()).toEqual(ai.archived_ids);
   expect(new Set(ai.archived_ids).size).toBe(ai.archived_ids.length);
-  expect(ai.returned_ids.length).toBe(ai.returned_events);
+  expect(ai.returned_ids.length).toBe(ai.returned_events!);
   expect([...ai.returned_ids].sort()).toEqual(ai.returned_ids);
   expect(new Set(ai.returned_ids).size).toBe(ai.returned_ids.length);
-  expect(ai.cycle_samples.length).toBeLessThanOrEqual(ai.archived_deliveries);
+  expect(ai.cycle_samples.length).toBeLessThanOrEqual(ai.archived_deliveries!);
   expect([...ai.cycle_samples].sort((a, b) => a - b)).toEqual(ai.cycle_samples);
   if (ai.cycle_samples.length === 0) {
     expect(ai.cycle_median_minutes).toBeNull();
@@ -427,19 +531,21 @@ describe('洞察周期查询（跨年固定测试数据）', () => {
           ],
         },
       ],
+      unknown_reason: null,
     });
-    // 越权（accessible=0）的归档与退回只计数，不暴露 ID、不参与归档数/周期样本/退回数
+    // 不可访问（accessible=0）的委派与反馈在加载阶段过滤，不计数、不暴露 ID
     expect(period.facts.ai).toEqual({
       archived_deliveries: 3,
       archived_ids: ['a1', 'a2', 'a7'],
-      excluded_inaccessible: 1,
       cycle_samples: [20, 22],
       cycle_median_minutes: 21,
       returned_events: 1,
       returned_ids: ['a5'],
+      unknown_reason: null,
     });
     expect(JSON.stringify(res)).not.toContain('a3-secret');
     expect(JSON.stringify(res)).not.toContain('a6-secret');
+    expect(JSON.stringify(res)).not.toContain('fb-secret');
     expect(period.facts.review).toMatchObject({
       recorded_days: 4,
       final_days: 1,
@@ -456,6 +562,7 @@ describe('洞察周期查询（跨年固定测试数据）', () => {
       direct_cancel_pairs: ['t8|2025-01-02', 't9|2025-01-02'],
       unique_planned_task_ids: ['t1', 't2', 't3', 't4'],
       unique_completed_task_ids: ['t1', 't2'],
+      unknown_reason: null,
     });
 
     expect(period.comparison).toMatchObject({ eligible: true, rule: 'previous_same_weekdays', reasons: [] });
@@ -514,11 +621,11 @@ describe('洞察周期查询（跨年固定测试数据）', () => {
       ai: {
         archived_deliveries: 1,
         archived_ids: ['a4'],
-        excluded_inaccessible: 0,
         cycle_samples: [16],
         cycle_median_minutes: 16,
         returned_events: 0,
         returned_ids: [],
+        unknown_reason: null,
       },
       review: {
         recorded_days: 4,
@@ -537,6 +644,7 @@ describe('洞察周期查询（跨年固定测试数据）', () => {
       direct_cancel_pairs: [],
       unique_planned_task_ids: ['t5', 't6', 't7'],
       unique_completed_task_ids: ['t5'],
+      unknown_reason: null,
     });
 
     const deltas = period.comparison.deltas!;
@@ -603,10 +711,10 @@ describe('洞察周期查询（跨年固定测试数据）', () => {
     });
     expect(period.facts.ai).toMatchObject({
       archived_deliveries: 3,
-      excluded_inaccessible: 1,
       cycle_samples: [20, 22],
       cycle_median_minutes: 21,
       returned_events: 1,
+      unknown_reason: null,
     });
     expect(period.facts.review).toMatchObject({
       recorded_days: 7,
@@ -726,11 +834,11 @@ describe('洞察周期查询（跨年固定测试数据）', () => {
       ai: {
         archived_deliveries: 4,
         archived_ids: ['a1', 'a2', 'a4', 'a7'],
-        excluded_inaccessible: 1,
         cycle_samples: [16, 20, 22],
         cycle_median_minutes: 20,
         returned_events: 1,
         returned_ids: ['a5'],
+        unknown_reason: null,
       },
       review: {
         recorded_days: 19,
@@ -756,6 +864,7 @@ describe('洞察周期查询（跨年固定测试数据）', () => {
       'current_before_coverage',
       'current_unrecorded',
       'previous_before_coverage',
+      'previous_no_recorded_days',
     ]);
     const reasons = Object.fromEntries(period.comparison.reasons.map((item) => [item.code, item.dates]));
     expect(reasons.current_before_coverage).toHaveLength(10);
@@ -768,53 +877,8 @@ describe('洞察周期查询（跨年固定测试数据）', () => {
     expect(previous).toMatchObject({ start: '2024-11-04', end: '2024-12-03' });
     expect(previous.coverage.total_days).toBe(30);
     expect(previous.coverage.recorded_days).toEqual([]);
-    expect(previous.facts).toMatchObject({
-      recorded_days: 0,
-      tasks_planned_days: 0,
-      tasks_completed_days: 0,
-      unique_tasks_planned: 0,
-      unique_tasks_completed: 0,
-      planned_task_minutes: 0,
-      focus_minutes_total: 0,
-      tasks_without_time: 0,
-      habit_checkins: 0,
-      deferred_task_days: 0,
-      cancelled_task_days: 0,
-      task_completion_rate: { numerator: 0, denominator: 0, value: null, unit: 'percent', null_reason: 'zero_denominator' },
-      unique_task_completion_rate: {
-        numerator: 0,
-        denominator: 0,
-        value: null,
-        unit: 'percent',
-        null_reason: 'zero_denominator',
-      },
-      focus_ratio: { numerator: 0, denominator: 0, value: null, unit: 'percent', null_reason: 'zero_denominator' },
-      time_recorded_rate: { numerator: 0, denominator: 0, value: null, unit: 'percent', null_reason: 'zero_denominator' },
-      habit_quota: {
-        done: 0,
-        expected: 0,
-        rate: { numerator: 0, denominator: 0, value: null, unit: 'percent', null_reason: 'zero_denominator' },
-        weeks: [],
-      },
-      ai: {
-        archived_deliveries: 0,
-        archived_ids: [],
-        excluded_inaccessible: 0,
-        cycle_samples: [],
-        cycle_median_minutes: null,
-        returned_events: 0,
-        returned_ids: [],
-      },
-      review: {
-        recorded_days: 0,
-        final_days: 0,
-        draft_days: 0,
-        skipped_days: 0,
-        no_review_days: 0,
-        final_rate: { numerator: 0, denominator: 0, value: null, unit: 'percent', null_reason: 'zero_denominator' },
-        any_rate: { numerator: 0, denominator: 0, value: null, unit: 'percent', null_reason: 'zero_denominator' },
-      },
-    });
+    // 上期窗口完全早于覆盖起点、没有任何已记录日：未知，不是全零
+    expectUnknownWindow({ facts: previous.facts, details: previous.details });
     expect(previous.days).toHaveLength(30);
     expect(previous.days.every((day) => day.state === 'before_coverage')).toBe(true);
     checkWindow({ facts: period.facts, days: period.days, details: period.details, coverage: period.coverage });
@@ -860,11 +924,11 @@ describe('洞察周期查询（跨年固定测试数据）', () => {
       ai: {
         archived_deliveries: 2,
         archived_ids: ['a2', 'a7'],
-        excluded_inaccessible: 1,
         cycle_samples: [22],
         cycle_median_minutes: 22,
         returned_events: 1,
         returned_ids: ['a5'],
+        unknown_reason: null,
       },
       deferred_task_days: 1,
       cancelled_task_days: 2,
@@ -885,6 +949,7 @@ describe('洞察周期查询（跨年固定测试数据）', () => {
       direct_cancel_pairs: ['t8|2025-01-02', 't9|2025-01-02'],
       unique_planned_task_ids: ['t2', 't3', 't4'],
       unique_completed_task_ids: ['t2'],
+      unknown_reason: null,
     });
 
     expect(period.comparison).toMatchObject({
@@ -914,11 +979,11 @@ describe('洞察周期查询（跨年固定测试数据）', () => {
       ai: {
         archived_deliveries: 1,
         archived_ids: ['a1'],
-        excluded_inaccessible: 0,
         cycle_samples: [20],
         cycle_median_minutes: 20,
         returned_events: 0,
         returned_ids: [],
+        unknown_reason: null,
       },
       review: {
         recorded_days: 3,
@@ -990,7 +1055,7 @@ describe('洞察周期查询（跨年固定测试数据）', () => {
     }
   });
 
-  it('缺失与零分开：未记录/覆盖前为 null，记录日为 0，零分母为 null', async () => {
+  it('缺失与零分开：未记录/覆盖前为 null，记录日为 0，上期无已记录日为未知', async () => {
     const res = await query({ period: 'last_30d' });
     const period = res.period;
     const unrecorded = getDay(period.days, '2024-12-15');
@@ -1005,14 +1070,257 @@ describe('洞察周期查询（跨年固定测试数据）', () => {
     for (const key of NUMERIC_DAY_KEYS) expect(typeof recordedZero[key]).toBe('number');
     expect(recordedZero.review_status).toBe('no_review');
 
+    // 上期窗口（11-04~12-03）完全早于覆盖起点：没有任何已记录日 → 未知，计数为 null 而非 0
     const previous = period.comparison.previous!;
-    expect(previous.facts.tasks_completed_days).toBe(0);
-    expect(previous.facts.task_completion_rate).toEqual({
-      numerator: 0,
-      denominator: 0,
-      value: null,
-      unit: 'percent',
-      null_reason: 'zero_denominator',
+    expect(previous.facts.unknown_reason).toBe('no_recorded_days');
+    expect(previous.facts.tasks_completed_days).toBeNull();
+    expectUnknownRate(previous.facts.task_completion_rate);
+  });
+
+  it('纯编辑时间不产生已记录日：仅改旧日程 updated_at 到未记录日，结果不变', async () => {
+    const before = await query({ period: 'last_30d' });
+    expect(before.coverage_start).toBe('2024-12-14');
+    expect(before.period.coverage.unrecorded_days).toEqual(['2024-12-15']);
+    expect(getDay(before.period.days, '2024-12-15').state).toBe('unrecorded');
+
+    // e1 日程日期为 2024-12-30、创建于 2024-12-16；仅把纯编辑时间 updated_at 改到未记录日 12-15
+    const updated = await env.db
+      .prepare('UPDATE events SET updated_at = ? WHERE id = ?')
+      .run('2024-12-15T04:00:00Z', 'e1');
+    expect(updated.changes).toBe(1);
+
+    const after = await query({ period: 'last_30d' });
+    expect(after).toEqual(before);
+    expect(after.coverage_start).toBe('2024-12-14');
+    expect(after.period.coverage.unrecorded_days).toEqual(['2024-12-15']);
+    expect(getDay(after.period.days, '2024-12-15').state).toBe('unrecorded');
+  });
+
+  it('不可访问 AI 委派及反馈前置过滤：移到未记录日不改变覆盖与结果，输出不含其 ID 或数量', async () => {
+    const before = await query({ period: 'last_30d' });
+    expect(before.coverage_start).toBe('2024-12-14');
+    expect(before.period.coverage.unrecorded_days).toEqual(['2024-12-15']);
+
+    // 把不可访问（accessible=0）的归档/退回委派及其反馈移到原本未记录的 2024-12-15
+    await env.db
+      .prepare(
+        'UPDATE ai_delegations SET created_at = ?, dispatched_at = ?, archived_at = ?, updated_at = ? WHERE id = ?',
+      )
+      .run(
+        '2024-12-15T01:00:00Z',
+        '2024-12-15T01:00:00Z',
+        '2024-12-15T01:15:00Z',
+        '2024-12-15T01:15:00Z',
+        'a3-secret',
+      );
+    await env.db
+      .prepare('UPDATE ai_delegations SET created_at = ?, returned_to_self_at = ?, updated_at = ? WHERE id = ?')
+      .run('2024-12-15T02:00:00Z', '2024-12-15T02:30:00Z', '2024-12-15T02:30:00Z', 'a6-secret');
+    await env.db
+      .prepare('UPDATE ai_delegation_feedback SET created_at = ? WHERE id = ?')
+      .run('2024-12-15T04:00:00Z', 'fb-secret');
+
+    const after = await query({ period: 'last_30d' });
+    expect(after).toEqual(before);
+    expect(after.coverage_start).toBe('2024-12-14');
+    expect(after.period.coverage.unrecorded_days).toEqual(['2024-12-15']);
+    expect(getDay(after.period.days, '2024-12-15').state).toBe('unrecorded');
+
+    const serialized = JSON.stringify(after);
+    expect(serialized).not.toContain('a3-secret');
+    expect(serialized).not.toContain('a6-secret');
+    expect(serialized).not.toContain('fb-secret');
+    expect(serialized).not.toContain('excluded_inaccessible');
+  });
+
+  it('完全早于覆盖起点的自定义区间：未知而非全零', async () => {
+    const res = await query({ period: 'custom', start: '2024-12-01', end: '2024-12-07' });
+    expect(res.coverage_start).toBe('2024-12-14');
+    const period = res.period;
+    const dates = [
+      '2024-12-01',
+      '2024-12-02',
+      '2024-12-03',
+      '2024-12-04',
+      '2024-12-05',
+      '2024-12-06',
+      '2024-12-07',
+    ];
+    expect(period.days.map((day) => day.date)).toEqual(dates);
+    expect(period.coverage.recorded_days).toEqual([]);
+    expect(period.coverage.before_coverage_days).toEqual(dates);
+    expect(period.coverage.unrecorded_days).toEqual([]);
+    for (const day of period.days) {
+      expect(day.state).toBe('before_coverage');
+      for (const key of NUMERIC_DAY_KEYS) expect(day[key]).toBeNull();
+    }
+    expectUnknownWindow({ facts: period.facts, details: period.details });
+
+    expect(period.comparison.eligible).toBe(false);
+    expect(period.comparison.rule).toBe('previous_equal_length_window');
+    expect(period.comparison.deltas).toBeNull();
+    expect(period.comparison.reasons).toEqual([
+      { code: 'current_before_coverage', dates },
+      {
+        code: 'previous_before_coverage',
+        dates: [
+          '2024-11-24',
+          '2024-11-25',
+          '2024-11-26',
+          '2024-11-27',
+          '2024-11-28',
+          '2024-11-29',
+          '2024-11-30',
+        ],
+      },
+      { code: 'current_no_recorded_days', dates: [] },
+      { code: 'previous_no_recorded_days', dates: [] },
+    ]);
+    const previous = period.comparison.previous!;
+    expect(previous).toMatchObject({ start: '2024-11-24', end: '2024-11-30' });
+    expectUnknownWindow({ facts: previous.facts, details: previous.details });
+    checkWindow({ facts: period.facts, days: period.days, details: period.details, coverage: period.coverage });
+    checkWindow({
+      facts: previous.facts,
+      days: previous.days,
+      details: previous.details,
+      coverage: previous.coverage,
+    });
+  });
+
+  it('单个已记录零值日保留 0：零分母比率为 null，配额与复盘分母为 1', async () => {
+    const res = await query({ period: 'custom', start: '2024-12-16', end: '2024-12-16' });
+    const period = res.period;
+    expect(period.coverage.recorded_days).toEqual(['2024-12-16']);
+    expect(getDay(period.days, '2024-12-16')).toEqual({
+      date: '2024-12-16',
+      state: 'recorded',
+      review_status: 'no_review',
+      tasks_planned: 0,
+      tasks_completed: 0,
+      planned_minutes_total: 0,
+      task_focus_minutes: 0,
+      standalone_focus_minutes: 0,
+      focus_minutes_total: 0,
+      tasks_without_time: 0,
+      habit_checkins_raw: 0,
+    });
+    expect(period.facts.unknown_reason).toBeNull();
+    expect(period.facts.recorded_days).toBe(1);
+    expect(period.facts).toMatchObject({
+      tasks_planned_days: 0,
+      tasks_completed_days: 0,
+      unique_tasks_planned: 0,
+      unique_tasks_completed: 0,
+      planned_task_minutes: 0,
+      task_focus_minutes: 0,
+      standalone_focus_minutes: 0,
+      focus_minutes_total: 0,
+      tasks_without_time: 0,
+      habit_checkins: 0,
+      deferred_task_days: 0,
+      cancelled_task_days: 0,
+      task_completion_rate: {
+        numerator: 0,
+        denominator: 0,
+        value: null,
+        unit: 'percent',
+        null_reason: 'zero_denominator',
+      },
+      unique_task_completion_rate: {
+        numerator: 0,
+        denominator: 0,
+        value: null,
+        unit: 'percent',
+        null_reason: 'zero_denominator',
+      },
+      focus_ratio: {
+        numerator: 0,
+        denominator: 0,
+        value: null,
+        unit: 'percent',
+        null_reason: 'zero_denominator',
+      },
+      time_recorded_rate: {
+        numerator: 0,
+        denominator: 0,
+        value: null,
+        unit: 'percent',
+        null_reason: 'zero_denominator',
+      },
+      habit_quota: {
+        done: 0,
+        expected: 1,
+        rate: { numerator: 0, denominator: 1, value: 0, unit: 'percent' },
+        weeks: [
+          {
+            week_start: '2024-12-16',
+            week_end: '2024-12-22',
+            segment_start: '2024-12-16',
+            segment_end: '2024-12-16',
+            active_recorded_days: ['2024-12-16'],
+            expected: 1,
+            done: 0,
+            habits: [
+              {
+                habit_id: 'h1',
+                target_days_per_week: 3,
+                active_days: 1,
+                expected: 1,
+                raw_done: 0,
+                counted: 0,
+              },
+            ],
+          },
+        ],
+        unknown_reason: null,
+      },
+      ai: {
+        archived_deliveries: 0,
+        archived_ids: [],
+        cycle_samples: [],
+        cycle_median_minutes: null,
+        returned_events: 0,
+        returned_ids: [],
+        unknown_reason: null,
+      },
+      review: {
+        recorded_days: 1,
+        final_days: 0,
+        draft_days: 0,
+        skipped_days: 0,
+        no_review_days: 1,
+        final_rate: { numerator: 0, denominator: 1, value: 0, unit: 'percent' },
+        any_rate: { numerator: 0, denominator: 1, value: 0, unit: 'percent' },
+        unknown_reason: null,
+      },
+    });
+    expect(period.details).toEqual({
+      deferred_ids: [],
+      cancelled_pairs: [],
+      carryover_cancel_pairs: [],
+      direct_cancel_pairs: [],
+      unique_planned_task_ids: [],
+      unique_completed_task_ids: [],
+      unknown_reason: null,
+    });
+
+    // 上期 2024-12-15 未记录 → 无已记录日，不可比
+    expect(period.comparison.eligible).toBe(false);
+    expect(period.comparison.deltas).toBeNull();
+    expect(period.comparison.reasons).toEqual([
+      { code: 'previous_unrecorded', dates: ['2024-12-15'] },
+      { code: 'previous_no_recorded_days', dates: [] },
+    ]);
+    const previous = period.comparison.previous!;
+    expect(previous).toMatchObject({ start: '2024-12-15', end: '2024-12-15' });
+    expectUnknownWindow({ facts: previous.facts, details: previous.details });
+    checkWindow({ facts: period.facts, days: period.days, details: period.details, coverage: period.coverage });
+    checkWindow({
+      facts: previous.facts,
+      days: previous.days,
+      details: previous.details,
+      coverage: previous.coverage,
     });
   });
 });
@@ -1088,11 +1396,11 @@ describe('洞察周期查询（闰日固定测试数据）', () => {
       ai: {
         archived_deliveries: 1,
         archived_ids: ['al1'],
-        excluded_inaccessible: 0,
         cycle_samples: [10],
         cycle_median_minutes: 10,
         returned_events: 0,
         returned_ids: [],
+        unknown_reason: null,
       },
       review: {
         recorded_days: 5,
@@ -1112,11 +1420,11 @@ describe('洞察周期查询（闰日固定测试数据）', () => {
         code: 'previous_before_coverage',
         dates: ['2024-02-19', '2024-02-20', '2024-02-21', '2024-02-22', '2024-02-23'],
       },
+      { code: 'previous_no_recorded_days', dates: [] },
     ]);
     const previous = period.comparison.previous!;
     expect(previous).toMatchObject({ start: '2024-02-19', end: '2024-02-23' });
-    expect(previous.facts.recorded_days).toBe(0);
-    expect(previous.facts.task_completion_rate.value).toBeNull();
+    expectUnknownWindow({ facts: previous.facts, details: previous.details });
     checkWindow({ facts: period.facts, days: period.days, details: period.details, coverage: period.coverage });
     checkWindow({
       facts: previous.facts,
@@ -1277,8 +1585,15 @@ describe('洞察周期查询（闰日固定测试数据）', () => {
     expect(period.comparison.reasons.map((item) => item.code)).toEqual([
       'current_before_coverage',
       'previous_before_coverage',
+      'previous_no_recorded_days',
     ]);
     checkWindow({ facts: period.facts, days: period.days, details: period.details, coverage: period.coverage });
+    checkWindow({
+      facts: period.comparison.previous!.facts,
+      days: period.comparison.previous!.days,
+      details: period.comparison.previous!.details,
+      coverage: period.comparison.previous!.coverage,
+    });
   });
 });
 
@@ -1337,11 +1652,11 @@ describe('洞察周期查询（固定 UTC+8 业务日）', () => {
       ai: {
         archived_deliveries: 0,
         archived_ids: [],
-        excluded_inaccessible: 0,
         cycle_samples: [],
         cycle_median_minutes: null,
         returned_events: 0,
         returned_ids: [],
+        unknown_reason: null,
       },
     });
     expect(period.comparison.eligible).toBe(false);
@@ -1351,6 +1666,7 @@ describe('洞察周期查询（固定 UTC+8 业务日）', () => {
         code: 'previous_before_coverage',
         dates: ['2024-12-23', '2024-12-24', '2024-12-25'],
       },
+      { code: 'previous_no_recorded_days', dates: [] },
     ]);
     checkWindow({ facts: period.facts, days: period.days, details: period.details, coverage: period.coverage });
   });
@@ -1442,14 +1758,15 @@ describe('GET /api/insights/period', () => {
     expect(data.period.facts.ai).toEqual({
       archived_deliveries: 2,
       archived_ids: ['a2', 'a7'],
-      excluded_inaccessible: 1,
       cycle_samples: [22],
       cycle_median_minutes: 22,
       returned_events: 1,
       returned_ids: ['a5'],
+      unknown_reason: null,
     });
     expect(JSON.stringify(res.body)).not.toContain('a3-secret');
     expect(JSON.stringify(res.body)).not.toContain('a6-secret');
+    expect(JSON.stringify(res.body)).not.toContain('fb-secret');
     expect(data.period.comparison).toMatchObject({
       eligible: true,
       rule: 'previous_equal_length_window',

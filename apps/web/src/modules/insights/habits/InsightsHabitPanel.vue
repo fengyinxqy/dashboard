@@ -215,14 +215,35 @@ const visibleItems = computed<HabitInsightItem[]>(() => {
 });
 
 watch(
-  visibleItems,
-  (items) => {
+  [computedResult, visibleItems, isLoading, () => props.selectedHabitId],
+  ([result, items, loading, propId]) => {
+    // 等待数据就绪或切换查询加载中时，保留已传入/已选中的 selectedHabitId，避免清空导致回退首项
+    if (!result || loading) return;
+
     if (items.length === 0) {
-      selectedHabitId.value = null;
+      if (selectedHabitId.value !== null) {
+        selectedHabitId.value = null;
+        emit('update:selectedHabitId', null);
+      } else if (propId !== undefined && propId !== null) {
+        emit('update:selectedHabitId', null);
+      }
       return;
     }
-    if (!selectedHabitId.value || !items.some((item) => item.id === selectedHabitId.value)) {
-      selectedHabitId.value = items[0]!.id;
+
+    const preferredId = selectedHabitId.value ?? propId ?? null;
+    if (preferredId && items.some((item) => item.id === preferredId)) {
+      if (selectedHabitId.value !== preferredId) {
+        selectedHabitId.value = preferredId;
+      }
+      return;
+    }
+
+    const fallbackId = items[0]!.id;
+    if (selectedHabitId.value !== fallbackId) {
+      selectedHabitId.value = fallbackId;
+    }
+    if (propId !== undefined && propId !== fallbackId) {
+      emit('update:selectedHabitId', fallbackId);
     }
   },
   { immediate: true },

@@ -75,7 +75,7 @@ const activeFocusDate = computed<string>(() => {
 
 function scrollCellIntoHorizontalView(date: string, behavior: ScrollBehavior = 'auto'): void {
   const container = scrollContainerRef.value;
-  if (!container) return;
+  if (!container || container.scrollWidth <= container.clientWidth) return;
   const btn = container.querySelector<HTMLElement>(`[data-date="${date}"]`);
   if (!btn) return;
   const containerRect = container.getBoundingClientRect();
@@ -503,13 +503,14 @@ function handleJumpLeapDay(): void {
 .heatmap-scroll {
   width: 100%;
   overflow-x: auto;
-  padding-bottom: 6px;
+  overflow-y: hidden;
   -webkit-overflow-scrolling: touch;
   touch-action: pan-x pan-y;
 }
 
 .heatmap-inner {
-  min-width: 720px;
+  min-width: calc(30px + var(--hm-weeks-count, 53) * 13px + 8px);
+  padding: 2px 8px 8px 0;
 }
 
 .hm-months {
@@ -635,7 +636,7 @@ function handleJumpLeapDay(): void {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
-  margin-top: 10px;
+  margin-top: 8px;
   font-size: 11.5px;
   color: var(--text-muted);
 }
@@ -748,12 +749,20 @@ function handleJumpLeapDay(): void {
   }
 
   .heatmap-inner {
-    min-width: 860px;
+    min-width: calc(30px + var(--hm-weeks-count, 53) * 16px + 8px);
+  }
+
+  .hm-months {
+    grid-template-columns: 26px repeat(var(--hm-weeks-count, 53), minmax(13px, 1fr));
   }
 
   .hm-weekdays {
     grid-template-rows: repeat(7, 14px);
     line-height: 14px;
+  }
+
+  .hm-weeks {
+    grid-template-columns: repeat(var(--hm-weeks-count, 53), minmax(13px, 1fr));
   }
 
   .hm-col {

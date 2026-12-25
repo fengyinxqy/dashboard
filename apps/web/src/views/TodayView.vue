@@ -34,7 +34,7 @@ import {
   NTooltip,
   useMessage,
 } from 'naive-ui';
-import { type ComponentPublicInstance, computed, nextTick, onMounted, onUnmounted, ref } from 'vue';
+import { type ComponentPublicInstance, computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { api } from '@/api/endpoints';
 import CountdownModal from '@/components/CountdownModal.vue';
@@ -61,9 +61,14 @@ import {
 import { isPastEvent } from '@/utils/eventEdit';
 import { extractNotePreview } from '@/utils/markdown';
 import {
+  computeTodayGridHeightPx,
+  computeWidgetFrameCss,
   TODAY_GRID_COLS,
   TODAY_GRID_MARGIN,
   TODAY_GRID_ROW_HEIGHT,
+  TODAY_WIDGET_CONSTRAINTS,
+  type TodayWidgetId,
+  type TodayWidgetLayoutItem,
 } from '@/utils/todayLayout';
 
 const dashboard = useDashboardStore();
@@ -74,8 +79,27 @@ const router = useRouter();
 const message = useMessage();
 
 // Direct drag & fine-grain resize layout (grid-layout-plus)
-const isCompactViewport = ref(false);
+const COMPACT_BREAKPOINT_QUERY = '(max-width: 1024px)';
+const isCompactViewport = ref(
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia(COMPACT_BREAKPOINT_QUERY).matches
+    : false,
+);
 let compactMediaQuery: MediaQueryList | null = null;
+
+const isGridReady = ref(false);
+const isGridAnimated = ref(false);
+let gridReadyToken = 0;
+let gridAnimFrame1: number | null = null;
+let gridAnimFrame2: number | null = null;
+
+const SKELETON_LINE_COUNTS: Record<TodayWidgetId, number> = {
+  tasks: 6,
+  focus: 3,
+  timeline: 5,
+  links: 4,
+  notes: 4,
+};
 
 const GRID_RESIZE_OPTION = {
   edges: {
@@ -88,6 +112,90 @@ const GRID_RESIZE_OPTION = {
 
 const renderedWidgets = computed(() =>
   isCompactViewport.value ? layoutStore.orderedItems : layoutStore.items,
+);
+
+const gridHeightPx = computed(() => computeTodayGridHeightPx(layoutStore.items));
+
+const skeletonGridStyle = computed(() =>
+  isCompactViewport.value ? undefined : { height: `${gridHeightPx.value}px` },
+);
+
+const gridBootstrapStyle = computed(() =>
+  !isGridReady.value && !isCompactViewport.value
+    ? { minHeight: `${gridHeightPx.value}px` }
+    : undefined,
+);
+
+function widgetBootstrapVars(item: TodayWidgetLayoutItem): Record<string, string> {
+  const frame = computeWidgetFrameCss(item);
+  return {
+    '--today-init-left': frame.left,
+    '--today-init-top': frame.top,
+    '--today-init-width': frame.width,
+    '--today-init-height': frame.height,
+  };
+}
+
+function widgetSkeletonCardStyle(item: TodayWidgetLayoutItem): Record<string, string> {
+  if (isCompactViewport.value) {
+    return { minHeight: `${TODAY_WIDGET_CONSTRAINTS[item.i].minHeightPx}px` };
+  }
+  const frame = computeWidgetFrameCss(item);
+  return {
+    left: frame.left,
+    top: frame.top,
+    width: frame.width,
+    height: frame.height,
+  };
+}
+
+function cancelGridAnimFrames(): void {
+  if (typeof window === 'undefined') return;
+  if (gridAnimFrame1 !== null) {
+    window.cancelAnimationFrame(gridAnimFrame1);
+    gridAnimFrame1 = null;
+  }
+  if (gridAnimFrame2 !== null) {
+    window.cancelAnimationFrame(gridAnimFrame2);
+    gridAnimFrame2 = null;
+  }
+}
+
+async function handleLayoutReady(): Promise<void> {
+  const token = ++gridReadyToken;
+  // grid-layout-plus 在 GridItem 的 nextTickOnce(createStyle) 写回真实宽度样式前 1 个 tick 触发 layout-ready，
+  // 等待两个 nextTick 确保 DOM 已写入最终 transform/width 后再平滑移交控制权，避免首帧位移或飞入动画。
+  await nextTick();
+  await nextTick();
+  if (token !== gridReadyToken || !dashboard.data) return;
+
+  isGridReady.value = true;
+  cancelGridAnimFrames();
+  if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+    gridAnimFrame1 = window.requestAnimationFrame(() => {
+      gridAnimFrame1 = null;
+      gridAnimFrame2 = window.requestAnimationFrame(() => {
+        gridAnimFrame2 = null;
+        if (token === gridReadyToken && isGridReady.value) {
+          isGridAnimated.value = true;
+        }
+      });
+    });
+  } else {
+    isGridAnimated.value = true;
+  }
+}
+
+watch(
+  () => Boolean(dashboard.data),
+  (hasData) => {
+    if (!hasData) {
+      gridReadyToken += 1;
+      cancelGridAnimFrames();
+      isGridReady.value = false;
+      isGridAnimated.value = false;
+    }
+  },
 );
 
 function handleCompactMediaChange(ev?: MediaQueryListEvent): void {
@@ -434,43 +542,26 @@ function openEditLink(link: Link): void {
 }
 
 onMounted(() => {
-  void dashboard.fetchToday();
+  void dashboard.fetchToday({ silent: Boolean(dashboard.data) });
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-    compactMediaQuery = window.matchMedia('(max-width: 1024px)');
+    compactMediaQuery = window.matchMedia(COMPACT_BREAKPOINT_QUERY);
     handleCompactMediaChange();
     compactMediaQuery.addEventListener('change', handleCompactMediaChange);
   }
 });
 
 onUnmounted(() => {
+  gridReadyToken += 1;
+  cancelGridAnimFrames();
   compactMediaQuery?.removeEventListener('change', handleCompactMediaChange);
 });
 </script>
 
 <template>
   <div class="page-container">
-    <!-- Loading Skeleton -->
-    <div v-if="dashboard.loading && !dashboard.data" class="skeleton-layout">
-      <div class="hud-grid">
-        <div v-for="n in 4" :key="n" class="surface-card hud-tile">
-          <NSkeleton text :repeat="2" />
-        </div>
-      </div>
-      <div class="bento-grid">
-        <div class="bento-col">
-          <div class="surface-card" style="padding: 18px"><NSkeleton text :repeat="6" /></div>
-          <div class="surface-card" style="padding: 18px"><NSkeleton text :repeat="4" /></div>
-        </div>
-        <div class="bento-col">
-          <div class="surface-card" style="padding: 18px"><NSkeleton text :repeat="4" /></div>
-          <div class="surface-card" style="padding: 18px"><NSkeleton text :repeat="5" /></div>
-        </div>
-      </div>
-    </div>
-
     <!-- Error State -->
     <NAlert
-      v-else-if="dashboard.error && !dashboard.data"
+      v-if="dashboard.error && !dashboard.data"
       type="error"
       title="无法连接到本地工作台服务"
     >
@@ -481,8 +572,8 @@ onUnmounted(() => {
       </NButton>
     </NAlert>
 
-    <!-- Main Daily Cockpit -->
-    <template v-else-if="dashboard.data">
+    <!-- Main Daily Cockpit (Header stays mounted; Skeleton mirrors exact 24-col geometry) -->
+    <template v-else>
       <!-- Compact Command Header -->
       <header class="cockpit-header">
         <div class="cockpit-title-row">
@@ -533,8 +624,42 @@ onUnmounted(() => {
         </div>
       </header>
 
-      <!-- 4-Tile Compact HUD Strip -->
-      <section class="hud-grid" aria-label="今日关键指标">
+      <!-- Loading Skeleton (exact 4-tile HUD + 24-col grid footprint) -->
+      <div v-if="!dashboard.data" class="skeleton-layout" aria-busy="true">
+        <section class="hud-grid" aria-label="正在加载今日关键指标">
+          <div v-for="n in 4" :key="n" class="surface-card hud-tile hud-tile-skeleton">
+            <NSkeleton text :repeat="3" />
+          </div>
+        </section>
+
+        <div
+          class="today-skeleton-grid"
+          :class="{ 'is-compact-viewport': isCompactViewport }"
+          :style="skeletonGridStyle"
+          aria-label="正在加载今日工作台模块"
+        >
+          <section
+            v-for="widgetItem in renderedWidgets"
+            :key="widgetItem.i"
+            class="surface-card today-skeleton-card"
+            :data-skeleton-widget-id="widgetItem.i"
+            :style="widgetSkeletonCardStyle(widgetItem)"
+          >
+            <div class="today-skeleton-head">
+              <NSkeleton text style="width: 36%; height: 16px" />
+              <NSkeleton text style="width: 18%; height: 14px" />
+            </div>
+            <div class="today-skeleton-body">
+              <NSkeleton text :repeat="SKELETON_LINE_COUNTS[widgetItem.i]" />
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <!-- Loaded Daily Cockpit -->
+      <template v-else>
+        <!-- 4-Tile Compact HUD Strip -->
+        <section class="hud-grid" aria-label="今日关键指标">
         <!-- Tile 1: Today Task Progress -->
         <div class="surface-card hud-tile">
           <div class="hud-head">
@@ -678,7 +803,12 @@ onUnmounted(() => {
       <GridLayout
         v-model:layout="layoutStore.items"
         class="today-grid-layout"
-        :class="{ 'is-compact-viewport': isCompactViewport }"
+        :class="{
+          'is-compact-viewport': isCompactViewport,
+          'is-grid-ready': isGridReady,
+          'is-grid-animated': isGridAnimated,
+        }"
+        :style="gridBootstrapStyle"
         :col-num="TODAY_GRID_COLS"
         :row-height="TODAY_GRID_ROW_HEIGHT"
         :margin="[TODAY_GRID_MARGIN, TODAY_GRID_MARGIN]"
@@ -687,6 +817,7 @@ onUnmounted(() => {
         :vertical-compact="true"
         :use-css-transforms="true"
         :use-style-cursor="true"
+        @layout-ready="handleLayoutReady"
         @layout-updated="handleLayoutUpdated"
       >
         <GridItem
@@ -701,6 +832,7 @@ onUnmounted(() => {
           :max-w="widgetItem.maxW"
           :min-h="widgetItem.minH"
           :max-h="widgetItem.maxH"
+          :style="widgetBootstrapVars(widgetItem)"
           drag-allow-from=".widget-drag-handle"
           drag-ignore-from="a, button, input, textarea, select, [data-no-drag]"
           resize-ignore-from="a, button, input, textarea, select"
@@ -1127,6 +1259,7 @@ onUnmounted(() => {
           </TodayWidgetFrame>
         </GridItem>
       </GridLayout>
+      </template>
     </template>
 
     <!-- Modals -->
@@ -1161,7 +1294,51 @@ onUnmounted(() => {
 .skeleton-layout {
   display: flex;
   flex-direction: column;
+}
+
+.hud-tile-skeleton {
+  min-height: 94px;
+}
+
+.today-skeleton-grid {
+  position: relative;
+  margin: -14px -14px 0;
+}
+
+.today-skeleton-card {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: var(--card-pad-y) var(--card-pad-x);
+  overflow: hidden;
+}
+
+.today-skeleton-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.today-skeleton-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.today-skeleton-grid.is-compact-viewport {
+  margin: 0;
+  height: auto;
+  display: flex;
+  flex-direction: column;
   gap: var(--section-gap);
+}
+
+.today-skeleton-grid.is-compact-viewport .today-skeleton-card {
+  position: static;
+  width: 100%;
+  height: auto;
 }
 
 /* Compact Command Header */
@@ -1410,21 +1587,7 @@ onUnmounted(() => {
   padding: 4px 0;
 }
 
-/* Bento Grid (Loading Skeleton + GridLayout Integration) */
-.bento-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
-  gap: var(--section-gap);
-  align-items: start;
-}
-
-.bento-col {
-  display: flex;
-  flex-direction: column;
-  gap: var(--section-gap);
-  min-width: 0;
-}
-
+/* GridLayout Integration */
 .today-grid-layout {
   margin: -14px -14px 0;
   --vgl-placeholder-bg: var(--accent);
@@ -1439,7 +1602,27 @@ onUnmounted(() => {
   --vgl-resizer-border-width: 2px;
 }
 
-.today-grid-layout :deep(.vgl-item) {
+.today-grid-layout:not(.is-grid-animated) {
+  transition: none;
+}
+
+.today-grid-layout:not(.is-grid-animated) :deep(.vgl-item) {
+  transition: none;
+}
+
+.today-grid-layout:not(.is-grid-ready):not(.is-compact-viewport)
+  :deep(.vgl-item:not(.vgl-item--placeholder)) {
+  position: absolute !important;
+  top: var(--today-init-top) !important;
+  left: var(--today-init-left) !important;
+  width: var(--today-init-width) !important;
+  height: var(--today-init-height) !important;
+  transform: none !important;
+  transition: none !important;
+}
+
+.today-grid-layout.is-grid-animated
+  :deep(.vgl-item:not(.vgl-item--dragging):not(.vgl-item--resizing)) {
   transition:
     transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
     width 160ms ease,
@@ -1553,7 +1736,8 @@ onUnmounted(() => {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .today-grid-layout :deep(.vgl-item),
+  .today-grid-layout.is-grid-animated
+    :deep(.vgl-item:not(.vgl-item--dragging):not(.vgl-item--resizing)),
   .today-grid-layout :deep(.vgl-item--placeholder) {
     transition: none;
   }
@@ -2140,12 +2324,6 @@ onUnmounted(() => {
 @media (max-width: 1120px) {
   .hud-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 1024px) {
-  .bento-grid {
-    grid-template-columns: 1fr;
   }
 }
 

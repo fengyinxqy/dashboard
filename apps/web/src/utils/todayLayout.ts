@@ -55,6 +55,53 @@ export function rowsToPx(rows: number): number {
   return safeRows * TODAY_GRID_ROW_HEIGHT + (safeRows - 1) * TODAY_GRID_MARGIN;
 }
 
+export interface TodayWidgetFrameCss {
+  left: string;
+  top: string;
+  width: string;
+  height: string;
+}
+
+/**
+ * 计算 24 列工作台网格的确定性容器高度（与 grid-layout-plus containerHeight 保持一致），
+ * 用于骨架态与首帧渲染时即锁定容器高度与滚动条占位，避免首帧高度塌陷引发宽度二次重算。
+ */
+export function computeTodayGridHeightPx(
+  items: readonly Pick<TodayWidgetLayoutItem, 'y' | 'h'>[],
+): number {
+  const maxBottom = items.reduce(
+    (acc, item) => Math.max(acc, Math.max(0, Math.round(item.y)) + Math.max(1, Math.round(item.h))),
+    0,
+  );
+  return maxBottom * (TODAY_GRID_ROW_HEIGHT + TODAY_GRID_MARGIN) + TODAY_GRID_MARGIN;
+}
+
+/**
+ * 按 24 列布局坐标生成与 grid-layout-plus 像素对齐的纯 CSS 几何位置，
+ * 用于慢速加载骨架占位与 GridLayout 初始化完成前的首帧零抖动定位。
+ */
+export function computeWidgetFrameCss(
+  item: Pick<TodayWidgetLayoutItem, 'x' | 'y' | 'w' | 'h'>,
+): TodayWidgetFrameCss {
+  const safeX = Math.max(0, Math.round(item.x));
+  const safeY = Math.max(0, Math.round(item.y));
+  const safeW = Math.max(1, Math.min(TODAY_GRID_COLS, Math.round(item.w)));
+  const safeH = Math.max(1, Math.round(item.h));
+  const totalHorizontalMargins = TODAY_GRID_MARGIN * (TODAY_GRID_COLS + 1);
+  const colWidthExpr = `((100% - ${totalHorizontalMargins}px) / ${TODAY_GRID_COLS})`;
+  const leftOffsetPx = (safeX + 1) * TODAY_GRID_MARGIN;
+  const widthGapPx = Math.max(0, safeW - 1) * TODAY_GRID_MARGIN;
+  const topPx = safeY * TODAY_GRID_ROW_HEIGHT + (safeY + 1) * TODAY_GRID_MARGIN;
+  const heightPx = rowsToPx(safeH);
+
+  return {
+    left: safeX === 0 ? `${leftOffsetPx}px` : `calc(${colWidthExpr} * ${safeX} + ${leftOffsetPx}px)`,
+    top: `${topPx}px`,
+    width: `calc(${colWidthExpr} * ${safeW} + ${widthGapPx}px)`,
+    height: `${heightPx}px`,
+  };
+}
+
 export const TODAY_WIDGET_IDS: readonly TodayWidgetId[] = [
   'tasks',
   'focus',

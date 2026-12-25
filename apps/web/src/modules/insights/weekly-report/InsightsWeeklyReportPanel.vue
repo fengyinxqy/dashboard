@@ -67,6 +67,7 @@ const emit = defineEmits<{
 
 const controller = createWeeklyReportController({
   initialData: props.initialData,
+  initialWeekStart: props.weekStart,
 });
 
 const allEvidenceExpanded = ref<boolean | null>(null);
@@ -213,10 +214,30 @@ function handleJumpCoverageWeek(): void {
 }
 
 watch(
-  () => controller.activeWeekStart.value,
+  () => controller.report.value,
+  (loaded) => {
+    if (!loaded) return;
+    const nextValue = loaded.week.is_current_week ? null : loaded.week.week_start;
+    const propNormalized = props.weekStart ? mondayOfYmd(props.weekStart) : null;
+    if (nextValue !== propNormalized) {
+      emit('update:weekStart', nextValue);
+    }
+  },
+);
+
+watch(
+  () => props.weekStart,
   (nextWeek) => {
-    if (nextWeek && nextWeek !== props.weekStart) {
-      emit('update:weekStart', nextWeek);
+    if (!props.autoFetch || props.initialData) return;
+    const normalized = nextWeek ? mondayOfYmd(nextWeek) : null;
+    if (normalized === null) {
+      if (controller.report.value && !controller.report.value.week.is_current_week) {
+        void controller.goCurrentWeek();
+      }
+      return;
+    }
+    if (normalized !== controller.activeWeekStart.value) {
+      void controller.loadWeek(normalized);
     }
   },
 );

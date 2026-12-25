@@ -33,6 +33,14 @@ const route = useRoute();
 const router = useRouter();
 const store = useInsightsStore();
 
+// 在子组件挂载前同步恢复路由 query 状态，避免子组件（如自然周周报面板）首请求读到未恢复的默认值
+const hasInitialUrlParams = Object.keys(route.query).length > 0;
+const isReturningVisit = store.hasVisited;
+if (hasInitialUrlParams) {
+  store.hydrateFromRouteQuery(route.query as Record<string, unknown>);
+}
+store.hasVisited = true;
+
 const draftStart = ref(store.customStart);
 const draftEnd = ref(store.customEnd);
 const deepDiveRef = ref<HTMLElement | null>(null);
@@ -218,7 +226,10 @@ function buildSyncedQuery(): Record<string, string> {
     q.start = store.customStart;
     q.end = store.customEnd;
   }
-  q.year = String(store.heatmapYear);
+  const defaultYear = Number(store.serverToday.slice(0, 4)) || new Date().getFullYear();
+  if (store.heatmapYear !== defaultYear) {
+    q.year = String(store.heatmapYear);
+  }
   if (store.detailsExpanded) {
     q.details = '1';
     q.tab = store.activeDetailTab;
@@ -279,17 +290,11 @@ onBeforeUnmount(() => {
 });
 
 onMounted(async () => {
-  const hasUrlParams = Object.keys(route.query).length > 0;
-  if (!store.hasVisited && hasUrlParams) {
-    store.hydrateFromRouteQuery(route.query as Record<string, unknown>);
-  }
-  const returning = store.hasVisited;
-  store.hasVisited = true;
   draftStart.value = store.customStart;
   draftEnd.value = store.customEnd;
   syncUrlQuery();
   await store.init();
-  if (returning && store.lastScrollY > 0 && typeof window !== 'undefined') {
+  if (isReturningVisit && store.lastScrollY > 0 && typeof window !== 'undefined') {
     await nextTick();
     window.scrollTo({ top: store.lastScrollY, behavior: 'auto' });
   }

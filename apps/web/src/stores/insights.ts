@@ -11,8 +11,10 @@ import {
   buildInsightsRequestKey,
   computeVerifiableMilestones,
   getAvailableHeatmapYears,
+  getUtcWeekdayIndex,
   type HeatmapMetric,
   isLeapYear,
+  isValidYmd,
   validateCustomDateRange,
 } from '@/utils/insights';
 
@@ -305,8 +307,9 @@ export const useInsightsStore = defineStore('insights', () => {
     }
 
     const rawWeek = typeof query.week === 'string' ? query.week : null;
-    if (rawWeek && /^\d{4}-\d{2}-\d{2}$/.test(rawWeek)) {
-      weeklyReportWeekStart.value = rawWeek;
+    if (rawWeek && isValidYmd(rawWeek)) {
+      const mondayOffset = (getUtcWeekdayIndex(rawWeek) + 6) % 7;
+      weeklyReportWeekStart.value = addUtcDays(rawWeek, -mondayOffset);
     }
   }
 

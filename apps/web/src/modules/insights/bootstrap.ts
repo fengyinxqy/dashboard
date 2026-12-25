@@ -1,5 +1,5 @@
 import InsightsDetailTabFallback from '@/components/insights/InsightsDetailTabFallback.vue';
-import InsightsWeeklyReportFallback from '@/components/insights/InsightsWeeklyReportFallback.vue';
+import { InsightsWeeklyReportPanel } from '@/modules/insights/weekly-report';
 import {
   getInsightsDetailTab,
   getInsightsReportModule,
@@ -55,10 +55,10 @@ export function ensureInsightsModulesBootstrapped(): void {
   if (!getInsightsReportModule()) {
     registerInsightsReportModule({
       id: 'weekly-report',
-      title: '自动周报与 AI 解读',
+      title: '自动周报与可核实 AI 建议',
       ownerIssue: 'ARIE-47',
-      component: InsightsWeeklyReportFallback,
-      isPlaceholder: true,
+      component: InsightsWeeklyReportPanel,
+      isPlaceholder: false,
     });
   }
 }

@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from './app';
 import { openConfiguredDb } from './db';
+import { basicDashboardUserId, DASHBOARD_USER_HEADER } from './services/insights/weekly-report';
 import { hasMulticaApiToken, MulticaApiDispatcher, resolveMulticaApiConfig } from './services/multica-dispatcher';
 
 // Vercel 函数默认 UTC；业务日期按本地日期计算，未显式配置时默认使用东八区
@@ -76,6 +77,15 @@ function isAuthorized(req: IncomingMessage): boolean {
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
+/** 用户隔离标识只能由受信入口写入：开启 Basic Auth 时以登录用户覆盖客户端伪造值 */
+export function applyDashboardUserScope(req: Pick<IncomingMessage, 'headers'>): void {
+  if (basicAuthEnabled()) {
+    req.headers[DASHBOARD_USER_HEADER] = basicDashboardUserId(process.env.DASHBOARD_BASIC_USER!.trim());
+  } else {
+    delete req.headers[DASHBOARD_USER_HEADER];
+  }
+}
+
 export default async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
   if (!isAuthorized(req)) {
     res.statusCode = 401;
@@ -84,6 +94,8 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     res.end(JSON.stringify({ error: { code: 'UNAUTHORIZED', message: '需要登录访问' } }));
     return;
   }
+
+  applyDashboardUserScope(req);
 
   try {
     const app = await getApp();

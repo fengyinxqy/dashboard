@@ -150,6 +150,7 @@ export function registerSystemRoutes(app: FastifyInstance, ctx: AppContext): voi
 
         if (query.mode === 'replace') {
           for (const table of [
+            'weekly_reports',
             'ai_delegation_feedback',
             'ai_delegations',
             'schedule_suggestions',

@@ -133,7 +133,7 @@ const rawEvidenceSchema = z
 const rawSuggestionSchema = z
   .object({
     title: z.string().trim().min(1, '建议标题不能为空').max(80, '建议标题不能超过 80 字'),
-    text: z.string().trim().min(1, '建议内容不能为空').max(600, '建议内容不能超过 600 字'),
+    action: z.string().trim().min(1, '行动建议不能为空').max(600, '行动建议不能超过 600 字'),
     evidence: z
       .array(rawEvidenceSchema)
       .min(1, '每条建议至少需要 1 项证据')
@@ -154,8 +154,10 @@ const NUMBER_TOLERANCE = 0.05;
 const MAX_VALIDATION_ISSUES = 10;
 const DEFAULT_PROVIDER_TIMEOUT_MS = 15_000;
 
+// 模型只能输出行动建议，不得自带数字或因果归因；事实与数值由服务端按证据模板填入。
+const UNBOUND_DIGIT_PATTERN = /[0-9０-９]/;
 const CAUSAL_PATTERN =
-  /(导致|造成|引起|因为|由于|归因|促使|使得|证明|必然|一定会|根源|带来|因此|所以|推动|影响|决定)/g;
+  /(导致|造成|引起|因为|由于|归因|促使|使得|证明|必然|一定会|根源|带来|因此|所以|推动|影响|决定|全靠|都靠|多亏|归功|得益于|是因为|之所以|源于|致使|起因|功劳|原因|取决于|靠(?!近|谱))/g;
 
 // ---------- 指标目录 ----------
 
@@ -579,40 +581,32 @@ export interface WeeklySuggestionValidation {
   suggestions: WeeklyReportSuggestion[];
 }
 
-function stripDatesAndTimes(text: string): string {
-  return text
-    .replace(/\d{4}年\d{1,2}月\d{1,2}日/g, ' ')
-    .replace(/\d{4}-\d{2}-\d{2}/g, ' ')
-    .replace(/\d{4}\/\d{1,2}\/\d{1,2}/g, ' ')
-    .replace(/\d{1,2}月\d{1,2}日/g, ' ')
-    .replace(/\d{4}-W\d{1,2}/g, ' ')
-    .replace(/\b\d{1,2}:\d{2}\b/g, ' ');
+interface ResolvedEvidenceRef {
+  snapshot: WeeklyReportMetricSnapshot;
+  scope: 'current' | 'previous' | 'comparison';
 }
 
-function extractNumbers(text: string): number[] {
-  const cleaned = stripDatesAndTimes(text);
-  const matches = cleaned.match(/-?\d+(?:\.\d+)?/g) ?? [];
-  return matches.map((token) => Number(token)).filter((value) => Number.isFinite(value));
+function formatInterval(interval: WeeklyReportInterval): string {
+  return `${interval.start} 至 ${interval.end}`;
 }
 
-function collectAllowedNumbers(snapshots: WeeklyReportMetricSnapshot[]): number[] {
-  const allowed: number[] = [];
-  for (const snapshot of snapshots) {
-    for (const value of [
-      snapshot.value,
-      snapshot.previous_value,
-      snapshot.delta,
-      snapshot.numerator,
-      snapshot.denominator,
-    ]) {
-      if (value !== null) allowed.push(value);
-    }
+/** 由服务端按证据的指标、区间与单位生成事实描述，模型不参与数值排版 */
+function describeEvidenceRef(ref: ResolvedEvidenceRef): string {
+  const { snapshot, scope } = ref;
+  if (scope === 'current') {
+    return `${snapshot.label}本期（${formatInterval(snapshot.current_interval)}）为 ${formatValue(snapshot.value, snapshot.unit)}`;
   }
-  return allowed;
+  const previousInterval = snapshot.previous_interval
+    ? formatInterval(snapshot.previous_interval)
+    : '上期';
+  if (scope === 'previous') {
+    return `${snapshot.label}上期（${previousInterval}）为 ${formatValue(snapshot.previous_value, snapshot.unit)}`;
+  }
+  return `${snapshot.label}本期（${formatInterval(snapshot.current_interval)}）较上期（${previousInterval}）变化 ${formatDelta(snapshot)}`;
 }
 
-function hasSupportingNumber(value: number, allowed: number[]): boolean {
-  return allowed.some((candidate) => Math.abs(candidate - value) <= NUMBER_TOLERANCE);
+function hasUnboundDigits(text: string): boolean {
+  return UNBOUND_DIGIT_PATTERN.test(text);
 }
 
 function findCausalWords(text: string): string[] {
@@ -620,9 +614,14 @@ function findCausalWords(text: string): string[] {
   return [...new Set(matches)];
 }
 
+function endSentence(text: string): string {
+  return /[。！？.!?]$/.test(text) ? text : `${text}。`;
+}
+
 /**
- * 校验模型输出：结构 1–3 条、证据指标与数值必须与聚合目录一致、
- * 建议文本中的每个数字都能在证据中找到、且不把相关性写成因果。
+ * 校验模型输出：1–3 条结构化行动建议 + 证据引用。
+ * 模型只提交 title / action / evidence（指标 + 范围），不得自带数字或因果归因；
+ * 事实描述与数值完全由服务端按证据快照的指标、区间与单位填入，因此本周/上周数值对调无法通过。
  */
 export function validateWeeklySuggestions(input: {
   raw: unknown;
@@ -646,6 +645,7 @@ export function validateWeeklySuggestions(input: {
   parsed.data.suggestions.forEach((rawSuggestion, index) => {
     const prefix = `第 ${index + 1} 条建议`;
     const evidenceByMetric = new Map<WeeklyMetricKey, WeeklyReportMetricSnapshot>();
+    const resolvedByRef = new Map<string, ResolvedEvidenceRef>();
     let hasEvidenceIssue = false;
 
     for (const ref of rawSuggestion.evidence) {
@@ -684,6 +684,8 @@ export function validateWeeklySuggestions(input: {
         hasEvidenceIssue = true;
       }
       if (!evidenceByMetric.has(snapshot.metric)) evidenceByMetric.set(snapshot.metric, snapshot);
+      const refKey = `${snapshot.metric}:${scope}`;
+      if (!resolvedByRef.has(refKey)) resolvedByRef.set(refKey, { snapshot, scope });
     }
 
     const evidence = [...evidenceByMetric.values()];
@@ -691,25 +693,21 @@ export function validateWeeklySuggestions(input: {
       issues.push(`${prefix}缺少有效证据`);
     }
 
-    const combinedText = `${rawSuggestion.title} ${rawSuggestion.text}`;
-    const causalWords = findCausalWords(combinedText);
+    const modelText = `${rawSuggestion.title} ${rawSuggestion.action}`;
+    if (hasUnboundDigits(rawSuggestion.title) || hasUnboundDigits(rawSuggestion.action)) {
+      issues.push(`${prefix}标题或行动建议含未绑定数字，数值须由服务端按证据生成`);
+    }
+    const causalWords = findCausalWords(modelText);
     if (causalWords.length > 0) {
-      issues.push(`${prefix}含因果归因词「${causalWords.join('、')}」，请改为事实或相关表述`);
+      issues.push(`${prefix}含因果归因词「${causalWords.join('、')}」，请改为事实或行动建议`);
     }
 
-    const allowedNumbers = collectAllowedNumbers(evidence);
-    const numbers = extractNumbers(combinedText);
-    for (const value of numbers) {
-      if (!hasSupportingNumber(value, allowedNumbers)) {
-        issues.push(`${prefix}中的数字 ${value} 缺少证据支持`);
-      }
-    }
-
-    if (evidence.length > 0) {
+    if (evidence.length > 0 && resolvedByRef.size > 0) {
+      const facts = [...resolvedByRef.values()].map(describeEvidenceRef).join('；');
       suggestions.push({
         id: `weekly-${input.weekStart}-s${index + 1}`,
         title: rawSuggestion.title,
-        text: rawSuggestion.text,
+        text: `${facts}。可尝试：${endSentence(rawSuggestion.action)}`,
         evidence,
       });
     }

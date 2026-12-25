@@ -81,7 +81,7 @@ function defaultSuggestion(input: WeeklyAiInput, callIndex: number): unknown {
     suggestions: [
       {
         title: titles[(callIndex - 1) % titles.length],
-        text: `本周完成任务日次为 ${snapshot.value}，建议下周延续当前节奏。`,
+        action: '下周延续当前完成节奏，优先安排高价值任务。',
         evidence: [{ metric: 'tasks_completed_days', scope: 'current', value: snapshot.value }],
       },
     ],
@@ -466,7 +466,7 @@ describe('周报 AI 解读：授权、样本、离线与校验', () => {
       suggestions: [
         {
           title: '保持任务完成节奏',
-          text: '本周完成任务日次为 2，较上周同期 1 提升 1，建议下周延续当前节奏。',
+          action: '下周延续当前节奏，优先安排高价值任务。',
           evidence: [
             { metric: 'tasks_completed_days', scope: 'current', value: 2 },
             { metric: 'tasks_completed_days', scope: 'previous', value: 1 },
@@ -475,12 +475,12 @@ describe('周报 AI 解读：授权、样本、离线与校验', () => {
         },
         {
           title: '关注专注时长',
-          text: '总专注时长为 62 分钟，较上周同期 40 分钟增加 22 分钟，可继续保留整段专注时间。',
+          action: '继续保留整段专注时间，减少碎片切换。',
           evidence: [{ metric: 'focus_minutes_total', scope: 'current', value: 62 }],
         },
         {
           title: '补齐复盘遗留',
-          text: '待处理复盘 2 天，建议在周末前完成草稿复盘。',
+          action: '在周末前集中完成草稿复盘。',
           evidence: [{ metric: 'review_pending_days', scope: 'current', value: 2 }],
         },
       ],
@@ -514,6 +514,12 @@ describe('周报 AI 解读：授权、样本、离线与校验', () => {
       current_interval: { start: '2024-12-30', end: '2025-01-02' },
       previous_interval: { start: '2024-12-23', end: '2024-12-26' },
     });
+    // 事实描述由服务端按证据的指标、区间与单位生成，行动建议单独标注
+    expect(first.text).toContain('完成任务日次本期（2024-12-30 至 2025-01-02）为 2');
+    expect(first.text).toContain('完成任务日次上期（2024-12-23 至 2024-12-26）为 1');
+    expect(first.text).toContain('较上期（2024-12-23 至 2024-12-26）变化 +1');
+    expect(first.text).toContain('可尝试：下周延续当前节奏，优先安排高价值任务。');
+    expect(report.ai.suggestions[1]!.text).toContain('总专注时长本期（2024-12-30 至 2025-01-02）为 62 分钟');
     expect(report.ai.suggestions[1]!.evidence[0]).toMatchObject({ metric: 'focus_minutes_total', value: 62 });
     expect(report.ai.suggestions[2]!.evidence[0]).toMatchObject({ metric: 'review_pending_days', value: 2 });
 
@@ -541,7 +547,7 @@ describe('周报 AI 解读：授权、样本、离线与校验', () => {
       suggestions: [
         {
           title: '完成率大幅提升',
-          text: '本周完成任务日次为 2。',
+          action: '继续保持当前安排。',
           evidence: [{ metric: 'tasks_completed_days', scope: 'current', value: 99 }],
         },
       ],
@@ -562,13 +568,146 @@ describe('周报 AI 解读：授权、样本、离线与校验', () => {
     expect(await cachedRows(env.db)).toHaveLength(0);
   });
 
+  it('拒绝本周与上周数值对调的建议，保留基础周报且不写缓存', async () => {
+    const mock = createMockChannel();
+    // 反例 1：模型自带与聚合值对调的数字，且未绑定到具体证据区间
+    mock.setGenerate(() => ({
+      suggestions: [
+        {
+          title: '节奏稳定',
+          action: '本周完成任务日次为 1，上周为 2。',
+          evidence: [{ metric: 'tasks_completed_days', scope: 'current', value: 2 }],
+        },
+      ],
+    }));
+    const swappedText = await generateWeeklyReportAi(env.db, {
+      userId: 'alice',
+      query: {},
+      channel: mock.channel,
+      today: TODAY,
+    });
+    expect(swappedText.ai.status).toBe('validation_failed');
+    expect(swappedText.ai.message).toContain('已保留基础周报');
+    expect(swappedText.ai.suggestions).toEqual([]);
+    expect(swappedText.ai.validation?.passed).toBe(false);
+    expect(swappedText.ai.validation?.issues.join('\n')).toContain('未绑定数字');
+    expect(swappedText.sections.achievements.length).toBe(9);
+    expect(await cachedRows(env.db)).toHaveLength(0);
+
+    // 反例 1b：模型把上期证据值写成本期值（2 对调 1），与聚合结果不一致
+    mock.setGenerate(() => ({
+      suggestions: [
+        {
+          title: '节奏稳定',
+          action: '下周延续当前节奏。',
+          evidence: [
+            { metric: 'tasks_completed_days', scope: 'current', value: 1 },
+            { metric: 'tasks_completed_days', scope: 'previous', value: 2 },
+          ],
+        },
+      ],
+    }));
+    const swappedEvidence = await generateWeeklyReportAi(env.db, {
+      userId: 'alice',
+      query: {},
+      channel: mock.channel,
+      today: TODAY,
+    });
+    expect(swappedEvidence.ai.status).toBe('validation_failed');
+    expect(swappedEvidence.ai.suggestions).toEqual([]);
+    expect(swappedEvidence.ai.validation?.issues.join('\n')).toContain('与聚合结果 2 不一致');
+    expect(swappedEvidence.ai.validation?.issues.join('\n')).toContain('与聚合结果 1 不一致');
+    expect(await cachedRows(env.db)).toHaveLength(0);
+  });
+
+  it('拒绝无依据因果归因，保留基础周报且不写缓存', async () => {
+    const mock = createMockChannel();
+    // 反例 2：相同证据下把完成归因于「早起」
+    mock.setGenerate(() => ({
+      suggestions: [
+        {
+          title: '完成任务日次保持稳定',
+          action: '本周完成任务日次为 2，全靠早起。',
+          evidence: [{ metric: 'tasks_completed_days', scope: 'current', value: 2 }],
+        },
+      ],
+    }));
+    const attributed = await generateWeeklyReportAi(env.db, {
+      userId: 'alice',
+      query: {},
+      channel: mock.channel,
+      today: TODAY,
+    });
+    expect(attributed.ai.status).toBe('validation_failed');
+    expect(attributed.ai.message).toContain('已保留基础周报');
+    expect(attributed.ai.suggestions).toEqual([]);
+    expect(attributed.ai.validation?.passed).toBe(false);
+    const issues = attributed.ai.validation?.issues.join('\n') ?? '';
+    expect(issues).toContain('因果归因词');
+    expect(issues).toContain('未绑定数字');
+    expect(attributed.sections.achievements.length).toBe(9);
+    expect(await cachedRows(env.db)).toHaveLength(0);
+
+    // 反例 2b：无数字的纯归因断言同样拒绝
+    mock.setGenerate(() => ({
+      suggestions: [
+        {
+          title: '任务完成节奏稳定',
+          action: '全靠早起。',
+          evidence: [{ metric: 'tasks_completed_days', scope: 'current', value: 2 }],
+        },
+      ],
+    }));
+    const pureAttribution = await generateWeeklyReportAi(env.db, {
+      userId: 'alice',
+      query: {},
+      channel: mock.channel,
+      today: TODAY,
+    });
+    expect(pureAttribution.ai.status).toBe('validation_failed');
+    expect(pureAttribution.ai.suggestions).toEqual([]);
+    expect(pureAttribution.ai.validation?.issues.join('\n')).toContain('因果归因词');
+    expect(await cachedRows(env.db)).toHaveLength(0);
+  });
+
+  it('旧版自由文本输出（含退回评论中的两个反例）一律 validation_failed 且不写缓存', async () => {
+    const mock = createMockChannel();
+    const legacyCases = [
+      '本周完成任务日次为 1，上周为 2。',
+      '本周完成任务日次为 2，全靠早起。',
+    ];
+    for (const [index, text] of legacyCases.entries()) {
+      mock.setGenerate(() => ({
+        suggestions: [
+          {
+            title: '节奏稳定',
+            text,
+            evidence: [{ metric: 'tasks_completed_days', scope: 'current', value: 2 }],
+          },
+        ],
+      }));
+      const report = await generateWeeklyReportAi(env.db, {
+        userId: `legacy-${index}`,
+        query: {},
+        channel: mock.channel,
+        today: TODAY,
+      });
+      expect(report.ai.status).toBe('validation_failed');
+      expect(report.ai.message).toContain('已保留基础周报');
+      expect(report.ai.suggestions).toEqual([]);
+      expect(report.ai.validation?.passed).toBe(false);
+      expect(report.sections.achievements.length).toBe(9);
+      expect(await cachedRows(env.db)).toHaveLength(0);
+    }
+  });
+
   it('把相关性写成因果或建议数量越界时校验失败', async () => {
     const mock = createMockChannel();
     mock.setGenerate(() => ({
       suggestions: [
         {
           title: '专注时长增加导致完成率上升',
-          text: '总专注时长为 62 分钟。',
+          action: '继续安排整段专注，带来稳定提升。',
           evidence: [{ metric: 'focus_minutes_total', scope: 'current', value: 62 }],
         },
       ],
@@ -585,7 +724,7 @@ describe('周报 AI 解读：授权、样本、离线与校验', () => {
 
     const oneSuggestion = {
       title: '保持当前任务完成节奏',
-      text: '本周完成任务日次为 2。',
+      action: '下周延续当前节奏。',
       evidence: [{ metric: 'tasks_completed_days', scope: 'current', value: 2 }],
     };
     mock.setGenerate(() => ({ suggestions: [oneSuggestion, oneSuggestion, oneSuggestion, oneSuggestion] }));
@@ -866,7 +1005,7 @@ describe('周报建议校验 validateWeeklySuggestions', () => {
   const catalog = [tasksSnapshot, nullRateSnapshot, noPreviousSnapshot];
 
   function validate(
-    suggestions: Array<{ title: string; text: string; evidence: Array<Record<string, unknown>> }>,
+    suggestions: Array<{ title: string; action: string; evidence: Array<Record<string, unknown>> }>,
     comparisonEligible = true,
   ) {
     return validateWeeklySuggestions({
@@ -877,11 +1016,11 @@ describe('周报建议校验 validateWeeklySuggestions', () => {
     });
   }
 
-  it('通过并补全证据快照，同指标多范围引用合并为一项', () => {
+  it('通过并补全证据快照，同指标多范围引用合并为一项，事实由服务端按区间生成', () => {
     const result = validate([
       {
         title: '保持当前任务完成节奏',
-        text: '本周完成任务日次为 2，较上周同期 1 提升 1，建议延续当前节奏。',
+        action: '建议延续当前节奏。',
         evidence: [
           { metric: 'tasks_completed_days', scope: 'current', value: 2 },
           { metric: 'tasks_completed_days', scope: 'previous', value: 1 },
@@ -895,28 +1034,35 @@ describe('周报建议校验 validateWeeklySuggestions', () => {
     expect(result.suggestions[0]).toEqual({
       id: 'weekly-2024-12-30-s1',
       title: '保持当前任务完成节奏',
-      text: '本周完成任务日次为 2，较上周同期 1 提升 1，建议延续当前节奏。',
+      text:
+        '完成任务日次本期（2024-12-30 至 2025-01-02）为 2；' +
+        '完成任务日次上期（2024-12-23 至 2024-12-26）为 1；' +
+        '完成任务日次本期（2024-12-30 至 2025-01-02）较上期（2024-12-23 至 2024-12-26）变化 +1。' +
+        '可尝试：建议延续当前节奏。',
       evidence: [tasksSnapshot],
     });
   });
 
-  it('未提供数值时以服务端聚合值为准，日期里的数字不计入证据校验', () => {
+  it('未提供数值时由服务端按证据范围填入数值与区间', () => {
     const result = validate([
       {
         title: '周度回顾',
-        text: '2024-12-30 至 2025-01-05 完成任务日次为 2。',
+        action: '继续安排固定时段回顾。',
         evidence: [{ metric: 'tasks_completed_days' }],
       },
     ]);
     expect(result.passed).toBe(true);
     expect(result.suggestions[0]!.evidence[0]!.value).toBe(2);
+    expect(result.suggestions[0]!.text).toBe(
+      '完成任务日次本期（2024-12-30 至 2025-01-02）为 2。可尝试：继续安排固定时段回顾。',
+    );
   });
 
   it('证据数值超出容差或引用未知指标时失败', () => {
     const wrongValue = validate([
       {
         title: '节奏稳定',
-        text: '本周完成任务日次为 2。',
+        action: '保持当前节奏。',
         evidence: [{ metric: 'tasks_completed_days', scope: 'current', value: 9 }],
       },
     ]);
@@ -927,7 +1073,7 @@ describe('周报建议校验 validateWeeklySuggestions', () => {
     const withinTolerance = validate([
       {
         title: '节奏稳定',
-        text: '本周完成任务日次为 2。',
+        action: '保持当前节奏。',
         evidence: [{ metric: 'tasks_completed_days', scope: 'current', value: 2.04 }],
       },
     ]);
@@ -936,7 +1082,7 @@ describe('周报建议校验 validateWeeklySuggestions', () => {
     const unknownMetric = validate([
       {
         title: '节奏稳定',
-        text: '本周完成任务日次为 2。',
+        action: '保持当前节奏。',
         evidence: [{ metric: 'not_a_metric', scope: 'current', value: 2 }],
       },
     ]);
@@ -948,7 +1094,7 @@ describe('周报建议校验 validateWeeklySuggestions', () => {
     const unknownCurrent = validate([
       {
         title: '习惯保持',
-        text: '习惯配额达成率保持稳定。',
+        action: '保持当前习惯安排。',
         evidence: [{ metric: 'habit_quota_rate', scope: 'current' }],
       },
     ]);
@@ -958,7 +1104,7 @@ describe('周报建议校验 validateWeeklySuggestions', () => {
     const missingPrevious = validate([
       {
         title: '专注保持',
-        text: '总专注时长保持稳定。',
+        action: '保持当前专注安排。',
         evidence: [{ metric: 'focus_minutes_total', scope: 'previous', value: 62 }],
       },
     ]);
@@ -969,7 +1115,7 @@ describe('周报建议校验 validateWeeklySuggestions', () => {
       [
         {
           title: '保持节奏',
-          text: '本周完成任务日次为 2。',
+          action: '保持当前节奏。',
           evidence: [{ metric: 'tasks_completed_days', scope: 'comparison', value: 1 }],
         },
       ],
@@ -979,24 +1125,52 @@ describe('周报建议校验 validateWeeklySuggestions', () => {
     expect(ineligible.issues.join('\n')).toContain('当前不可环比');
   });
 
-  it('文本中的数字必须能由证据支持', () => {
-    const result = validate([
+  it('拒绝模型自带未绑定数字，包括本周与上周数值对调', () => {
+    // 反例 1：本周 2、上周 1、变化 +1，证据声明 current=2，但正文把两期数值对调
+    const swapped = validate([
       {
         title: '节奏稳定',
-        text: '本周完成任务日次为 2，下周目标 5 次。',
+        action: '本周完成任务日次为 1，上周为 2。',
         evidence: [{ metric: 'tasks_completed_days', scope: 'current', value: 2 }],
       },
     ]);
-    expect(result.passed).toBe(false);
-    expect(result.suggestions).toEqual([]);
-    expect(result.issues.join('\n')).toContain('数字 5 缺少证据支持');
+    expect(swapped.passed).toBe(false);
+    expect(swapped.suggestions).toEqual([]);
+    expect(swapped.issues.join('\n')).toContain('未绑定数字');
+
+    // 即使数字与某项证据恰好相同，也不允许模型自由排版数值
+    const extraNumber = validate([
+      {
+        title: '节奏稳定',
+        action: '继续保持节奏，下周目标 5 次。',
+        evidence: [{ metric: 'tasks_completed_days', scope: 'current', value: 2 }],
+      },
+    ]);
+    expect(extraNumber.passed).toBe(false);
+    expect(extraNumber.issues.join('\n')).toContain('未绑定数字');
+
+    // 证据值本身对调时同样按区间绑定校验失败
+    const swappedEvidence = validate([
+      {
+        title: '节奏稳定',
+        action: '保持当前节奏。',
+        evidence: [
+          { metric: 'tasks_completed_days', scope: 'current', value: 1 },
+          { metric: 'tasks_completed_days', scope: 'previous', value: 2 },
+        ],
+      },
+    ]);
+    expect(swappedEvidence.passed).toBe(false);
+    const evidenceIssues = swappedEvidence.issues.join('\n');
+    expect(evidenceIssues).toContain('数值 1 与聚合结果 2 不一致');
+    expect(evidenceIssues).toContain('数值 2 与聚合结果 1 不一致');
   });
 
-  it('拒绝把相关性写成因果的表述', () => {
+  it('拒绝把相关性写成因果或无依据归因的表述', () => {
     const result = validate([
       {
         title: '专注时长增加导致完成率上升',
-        text: '总专注时长为 2 项任务带来提升。',
+        action: '继续安排整段专注，带来稳定提升。',
         evidence: [{ metric: 'tasks_completed_days', scope: 'current', value: 2 }],
       },
     ]);
@@ -1006,12 +1180,35 @@ describe('周报建议校验 validateWeeklySuggestions', () => {
     expect(issues).toContain('因果归因词');
     expect(issues).toContain('导致');
     expect(issues).toContain('带来');
+
+    // 反例 2：相同证据下「本周完成任务日次为 2，全靠早起。」
+    const attributed = validate([
+      {
+        title: '完成任务日次保持稳定',
+        action: '本周完成任务日次为 2，全靠早起。',
+        evidence: [{ metric: 'tasks_completed_days', scope: 'current', value: 2 }],
+      },
+    ]);
+    expect(attributed.passed).toBe(false);
+    expect(attributed.suggestions).toEqual([]);
+    expect(attributed.issues.join('\n')).toContain('因果归因词');
+
+    // 无数字的纯归因断言同样拒绝
+    const pureAttribution = validate([
+      {
+        title: '完成任务日次保持稳定',
+        action: '全靠早起。',
+        evidence: [{ metric: 'tasks_completed_days', scope: 'current', value: 2 }],
+      },
+    ]);
+    expect(pureAttribution.passed).toBe(false);
+    expect(pureAttribution.issues.join('\n')).toContain('因果归因词');
   });
 
   it('结构校验：必须 1–3 条、证据 1–6 项、不允许额外字段，任一失败整批丢弃', () => {
     const valid = {
       title: '节奏稳定',
-      text: '本周完成任务日次为 2。',
+      action: '保持当前节奏。',
       evidence: [{ metric: 'tasks_completed_days', scope: 'current', value: 2 }],
     };
 
@@ -1023,7 +1220,7 @@ describe('周报建议校验 validateWeeklySuggestions', () => {
     expect(tooMany.passed).toBe(false);
     expect(tooMany.issues.join('\n')).toContain('1–3');
 
-    const noEvidence = validate([{ title: '节奏稳定', text: '本周完成任务日次为 2。', evidence: [] }]);
+    const noEvidence = validate([{ title: '节奏稳定', action: '保持当前节奏。', evidence: [] }]);
     expect(noEvidence.passed).toBe(false);
 
     const extraField = validate([
@@ -1038,12 +1235,30 @@ describe('周报建议校验 validateWeeklySuggestions', () => {
       valid,
       {
         title: '第二条有问题',
-        text: '下周目标 5 次。',
+        action: '下周目标 5 次。',
         evidence: [{ metric: 'tasks_completed_days', scope: 'current', value: 2 }],
       },
     ]);
     expect(partiallyInvalid.passed).toBe(false);
     expect(partiallyInvalid.suggestions).toEqual([]);
+
+    // 旧的自由文本字段不再接受，避免模型直接写事实叙述
+    const legacyShape = validateWeeklySuggestions({
+      raw: {
+        suggestions: [
+          {
+            title: '节奏稳定',
+            text: '本周完成任务日次为 2。',
+            evidence: [{ metric: 'tasks_completed_days', scope: 'current', value: 2 }],
+          },
+        ],
+      },
+      catalog,
+      comparisonEligible: true,
+      weekStart: '2024-12-30',
+    });
+    expect(legacyShape.passed).toBe(false);
+    expect(legacyShape.suggestions).toEqual([]);
   });
 
   it('完全不合法的结构返回可读问题列表', () => {
@@ -1312,7 +1527,7 @@ describe('周报 HTTP 接口', () => {
       suggestions: [
         {
           title: '完成率大幅提升',
-          text: '本周完成任务日次为 2。',
+          action: '继续保持当前安排。',
           evidence: [{ metric: 'tasks_completed_days', scope: 'current', value: 99 }],
         },
       ],

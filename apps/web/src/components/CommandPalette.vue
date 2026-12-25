@@ -182,6 +182,17 @@ const quickItems = computed<PaletteItem[]>(() => [
     },
   },
   {
+    id: 'nav-insights',
+    group: '页面导航',
+    label: '洞察',
+    sublabel: '/insights',
+    icon: 'nav',
+    run: () => {
+      close();
+      void router.push('/insights');
+    },
+  },
+  {
     id: 'nav-tasks',
     group: '页面导航',
     label: '任务与习惯',

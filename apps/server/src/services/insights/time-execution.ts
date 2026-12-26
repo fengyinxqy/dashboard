@@ -868,6 +868,7 @@ export function buildInsightsTimeExecutionFromSource(
   }
 
   const tasks: InsightsTaskExecutionRow[] = [];
+  let untimedTasks = 0;
   let untimedPlannedTasks = 0;
   let timedTasksCount = 0;
 
@@ -875,7 +876,11 @@ export function buildInsightsTimeExecutionFromSource(
     const plannedMinutes = acc.planned_minutes;
     const focusMinutes = acc.focus_minutes;
     const untimed = focusMinutes === null;
-    if (!untimed) timedTasksCount += 1;
+    if (untimed) {
+      untimedTasks += 1;
+    } else {
+      timedTasksCount += 1;
+    }
     if (untimed && ((plannedMinutes !== null && plannedMinutes > 0) || acc.completed_in_window)) {
       untimedPlannedTasks += 1;
     }
@@ -1066,6 +1071,7 @@ export function buildInsightsTimeExecutionFromSource(
       unique_tasks_completed: period.facts.unique_tasks_completed,
       unique_task_completion_rate: period.facts.unique_task_completion_rate,
       tasks_without_time: period.facts.tasks_without_time,
+      untimed_tasks: isUnknownWindow ? null : untimedTasks,
       untimed_planned_tasks: isUnknownWindow ? null : untimedPlannedTasks,
       time_recorded_rate: period.facts.time_recorded_rate,
       focus_timing_coverage_rate: focusTimingCoverageRate,
@@ -1113,6 +1119,7 @@ export function buildInsightsTimeExecutionFromSource(
       time_recorded_rate: period.facts.time_recorded_rate,
       focus_timing_coverage_rate: focusTimingCoverageRate,
       tasks_without_time: period.facts.tasks_without_time,
+      untimed_tasks: isUnknownWindow ? null : untimedTasks,
       untimed_planned_tasks: isUnknownWindow ? null : untimedPlannedTasks,
       rules_notes: METHODOLOGY_NOTES,
     },

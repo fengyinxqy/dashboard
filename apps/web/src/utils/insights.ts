@@ -536,12 +536,14 @@ export function computeVerifiableMilestones(
   if (!yearResponse || yearResponse.period.facts.unknown_reason === 'no_recorded_days') {
     return [];
   }
-  const recordedDays = yearResponse.period.days.filter((day) => day.state === 'recorded');
+  const recordedDays = yearResponse.period.days
+    .filter((day) => day.state === 'recorded')
+    .sort((a, b) => a.date.localeCompare(b.date));
   if (recordedDays.length === 0) return [];
 
   const milestones: VerifiableMilestone[] = [];
 
-  // 1. Single-day highest personal effective focus (excludes AI)
+  // 1. Single-day highest personal effective focus (excludes AI; ties take earliest date)
   let bestFocusDay: InsightsDayFact | null = null;
   for (const day of recordedDays) {
     const focus = day.focus_minutes_total ?? 0;
@@ -549,7 +551,7 @@ export function computeVerifiableMilestones(
     if (
       !bestFocusDay ||
       focus > (bestFocusDay.focus_minutes_total ?? 0) ||
-      (focus === (bestFocusDay.focus_minutes_total ?? 0) && day.date > bestFocusDay.date)
+      (focus === (bestFocusDay.focus_minutes_total ?? 0) && day.date < bestFocusDay.date)
     ) {
       bestFocusDay = day;
     }
@@ -569,7 +571,7 @@ export function computeVerifiableMilestones(
     });
   }
 
-  // 2. Single-day most tasks completed
+  // 2. Single-day most tasks completed (ties take earliest date, never focus duration or later date)
   let bestTasksDay: InsightsDayFact | null = null;
   for (const day of recordedDays) {
     const done = day.tasks_completed ?? 0;
@@ -578,10 +580,7 @@ export function computeVerifiableMilestones(
     if (
       !bestTasksDay ||
       done > bestDone ||
-      (done === bestDone &&
-        ((day.focus_minutes_total ?? 0) > (bestTasksDay.focus_minutes_total ?? 0) ||
-          ((day.focus_minutes_total ?? 0) === (bestTasksDay.focus_minutes_total ?? 0) &&
-            day.date > bestTasksDay.date)))
+      (done === bestDone && day.date < bestTasksDay.date)
     ) {
       bestTasksDay = day;
     }
@@ -600,7 +599,7 @@ export function computeVerifiableMilestones(
     });
   }
 
-  // 3. Longest consecutive active recorded streak in the year
+  // 3. Longest consecutive active recorded streak in the year (ties take earliest streak)
   let bestStreakLen = 0;
   let bestStreakStart = '';
   let bestStreakEnd = '';
@@ -622,7 +621,7 @@ export function computeVerifiableMilestones(
       curStart = day.date;
     }
     prevDate = day.date;
-    if (curLen > bestStreakLen || (curLen === bestStreakLen && day.date > bestStreakEnd)) {
+    if (curLen > bestStreakLen) {
       bestStreakLen = curLen;
       bestStreakStart = curStart;
       bestStreakEnd = day.date;
@@ -645,13 +644,13 @@ export function computeVerifiableMilestones(
     });
   }
 
-  // 4. Single-day most habit checkins
+  // 4. Single-day most habit checkins (ties take earliest date)
   let bestHabitDay: InsightsDayFact | null = null;
   for (const day of recordedDays) {
     const checkins = day.habit_checkins_raw ?? 0;
     if (checkins <= 0) continue;
     const prevBest = bestHabitDay?.habit_checkins_raw ?? 0;
-    if (!bestHabitDay || checkins > prevBest || (checkins === prevBest && day.date > bestHabitDay.date)) {
+    if (!bestHabitDay || checkins > prevBest || (checkins === prevBest && day.date < bestHabitDay.date)) {
       bestHabitDay = day;
     }
   }

@@ -213,6 +213,11 @@ export function createWeeklyReportController(options: CreateWeeklyReportControll
     await loadWeek(target);
   }
 
+  async function invalidateCacheAndReload(): Promise<WeeklyReportResponse | null> {
+    weekCache.clear();
+    return loadWeek(activeWeekStart.value, { force: true });
+  }
+
   function dispose(): void {
     loadAbort?.abort();
     aiAbort?.abort();
@@ -231,6 +236,7 @@ export function createWeeklyReportController(options: CreateWeeklyReportControll
     canGoNextWeek,
     canGoPrevWeek,
     loadWeek,
+    invalidateCacheAndReload,
     triggerAiInterpretation,
     goPreviousWeek,
     goNextWeek,

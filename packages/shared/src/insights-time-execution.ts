@@ -161,6 +161,9 @@ export interface InsightsTimeExecutionSummary {
   unique_tasks_completed: number | null;
   unique_task_completion_rate: InsightsRate;
   tasks_without_time: number | null;
+  /** 窗口内未开启专注计时的去重任务总数（与 focus_timing_coverage_rate 的未覆盖数和「未计时」筛选一致；无已记录日返回 null） */
+  untimed_tasks: number | null;
+  /** untimed_tasks 的子集：仅计有排期时长或周期内已完成的未计时去重任务（无已记录日返回 null） */
   untimed_planned_tasks: number | null;
   time_recorded_rate: InsightsRate;
   focus_timing_coverage_rate: InsightsRate;
@@ -181,6 +184,9 @@ export interface InsightsCoverageExplanation {
   time_recorded_rate: InsightsRate;
   focus_timing_coverage_rate: InsightsRate;
   tasks_without_time: number | null;
+  /** 窗口内未开启专注计时的去重任务总数（与「未计时」筛选一致；无已记录日返回 null） */
+  untimed_tasks: number | null;
+  /** untimed_tasks 的子集：仅计有排期时长或周期内已完成的未计时去重任务（无已记录日返回 null） */
   untimed_planned_tasks: number | null;
   rules_notes: string[];
 }

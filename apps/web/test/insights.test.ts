@@ -7,6 +7,11 @@ import { ensureInsightsModulesBootstrapped } from '@/modules/insights/bootstrap'
 import { InsightsHabitPanel } from '@/modules/insights/habits';
 import { loadHabitInsightsFromApi } from '@/modules/insights/habits/adapter';
 import {
+  formatUntimedTasksCoverageGap,
+  formatUntimedTasksSummary,
+  resolveUntimedTasksStats,
+} from '@/modules/insights/time-execution/formatters';
+import {
   getInsightsDetailTab,
   getInsightsDetailTabs,
   getInsightsReportModule,
@@ -867,5 +872,184 @@ describe('InsightsHabitPanel selectedHabitId preservation regression (ARIE-48 PR
     expect(panel.getActiveHabit()?.id).toBe('habit-a');
     expect(panel.selectedIdRef.value).toBe('habit-a');
     expect(panel.emittedSelectedIds).toEqual(['habit-a']);
+  });
+});
+
+describe('ARIE-50 regressions: milestone tie-breaking/out-of-order & untimed task disclosure', () => {
+  it('picks earliest achieved date on task & focus milestone ties even with higher focus on later day or shuffled input', () => {
+    // 1. ARIE-40 sample ledger exact tie case: 12/21 (2 tasks, 55m focus) vs 12/23 (2 tasks, 95m focus)
+    const arie40Days: InsightsDayFact[] = [
+      makeRecordedDay('2026-12-23', {
+        tasks_planned: 3,
+        tasks_completed: 2,
+        focus_minutes_total: 95,
+        task_focus_minutes: 95,
+        standalone_focus_minutes: 0,
+        habit_checkins_raw: 2,
+      }),
+      makeRecordedDay('2026-12-25', {
+        tasks_planned: 1,
+        tasks_completed: 0,
+        focus_minutes_total: 0,
+        task_focus_minutes: 0,
+        standalone_focus_minutes: 0,
+        habit_checkins_raw: 2,
+      }),
+      makeRecordedDay('2026-12-21', {
+        tasks_planned: 2,
+        tasks_completed: 2,
+        focus_minutes_total: 55,
+        task_focus_minutes: 55,
+        standalone_focus_minutes: 0,
+        habit_checkins_raw: 2,
+      }),
+      makeRecordedDay('2026-12-22', {
+        tasks_planned: 2,
+        tasks_completed: 1,
+        focus_minutes_total: 115,
+        task_focus_minutes: 75,
+        standalone_focus_minutes: 40,
+        habit_checkins_raw: 2,
+      }),
+      makeRecordedDay('2026-12-24', {
+        tasks_planned: 2,
+        tasks_completed: 1,
+        focus_minutes_total: 15,
+        task_focus_minutes: 15,
+        standalone_focus_minutes: 0,
+        habit_checkins_raw: 1,
+      }),
+    ];
+
+    const arie40Resp = makePeriodResponse({
+      key: 'custom',
+      today: '2026-12-25',
+      start: '2026-01-01',
+      end: '2026-12-25',
+      days: arie40Days,
+    });
+    const arie40Milestones = computeVerifiableMilestones(arie40Resp, 2026);
+    expect(arie40Milestones.find((m) => m.kind === 'max_focus_day')).toMatchObject({
+      date: '2026-12-22',
+      numericValue: 115,
+    });
+    expect(arie40Milestones.find((m) => m.kind === 'max_tasks_day')).toMatchObject({
+      date: '2026-12-21',
+      valueText: '2 项',
+      numericValue: 2,
+    });
+    expect(arie40Milestones.find((m) => m.kind === 'longest_active_streak')).toMatchObject({
+      rangeStart: '2026-12-21',
+      rangeEnd: '2026-12-25',
+      numericValue: 5,
+    });
+
+    // 2. Explicit ties across focus, tasks, streaks, and habits with out-of-order input
+    const tiedOutOfOrderDays: InsightsDayFact[] = [
+      makeRecordedDay('2026-06-12', { tasks_completed: 3, focus_minutes_total: 140, habit_checkins_raw: 4 }),
+      makeRecordedDay('2026-06-11', { tasks_completed: 1, focus_minutes_total: 60, habit_checkins_raw: 1 }),
+      makeRecordedDay('2026-03-04', { tasks_completed: 3, focus_minutes_total: 140, habit_checkins_raw: 4 }),
+      makeRecordedDay('2026-03-03', { tasks_completed: 3, focus_minutes_total: 50, habit_checkins_raw: 1 }),
+      makeRecordedDay('2026-06-10', { tasks_completed: 3, focus_minutes_total: 140, habit_checkins_raw: 2 }),
+      makeRecordedDay('2026-03-02', { tasks_completed: 1, focus_minutes_total: 40, habit_checkins_raw: 1 }),
+    ];
+    const tiedResp = makePeriodResponse({
+      key: 'custom',
+      today: '2026-12-25',
+      start: '2026-01-01',
+      end: '2026-12-25',
+      days: tiedOutOfOrderDays,
+    });
+    const tiedMilestones = computeVerifiableMilestones(tiedResp, 2026);
+    expect(tiedMilestones.find((m) => m.kind === 'max_focus_day')?.date).toBe('2026-03-04');
+    expect(tiedMilestones.find((m) => m.kind === 'max_tasks_day')?.date).toBe('2026-03-03');
+    expect(tiedMilestones.find((m) => m.kind === 'longest_active_streak')).toMatchObject({
+      rangeStart: '2026-03-02',
+      rangeEnd: '2026-03-04',
+      numericValue: 3,
+    });
+    expect(tiedMilestones.find((m) => m.kind === 'max_habit_day')?.date).toBe('2026-03-04');
+  });
+
+  it('unifies untimed task total vs planned/completed subset wording and handles zero/missing cleanly', () => {
+    // 5/8 coverage => 3 untimed total, 1 planned/completed subset (no double counting)
+    const arie40Stats = resolveUntimedTasksStats({
+      untimedTasks: 3,
+      untimedPlannedTasks: 1,
+      focusTimingCoverageRate: { numerator: 5, denominator: 8, value: 62.5, unit: 'percent' },
+    });
+    expect(formatUntimedTasksSummary(arie40Stats)).toBe(
+      '未计时 3 项，其中有排期或期内已完成 1 项',
+    );
+    expect(formatUntimedTasksCoverageGap(arie40Stats)).toBe(
+      '未计时任务共 3 项（其中有排期或期内已完成 1 项，均未计入节省时长）',
+    );
+
+    // Fallback derivation when untimedTasks field is omitted, with subset = 0
+    const fallbackSubsetZero = resolveUntimedTasksStats({
+      untimedPlannedTasks: 0,
+      focusTimingCoverageRate: { numerator: 3, denominator: 5, value: 60, unit: 'percent' },
+    });
+    expect(fallbackSubsetZero).toEqual({
+      isMissing: false,
+      isZeroDenominator: false,
+      totalUntimed: 2,
+      plannedOrCompletedUntimed: 0,
+    });
+    expect(formatUntimedTasksSummary(fallbackSubsetZero)).toBe(
+      '未计时 2 项，其中有排期或期内已完成 0 项',
+    );
+    expect(formatUntimedTasksCoverageGap(fallbackSubsetZero)).toBe(
+      '未计时任务共 2 项（其中有排期或期内已完成 0 项，均未计入节省时长）',
+    );
+
+    // All timed (real zero): explicit 0 in summary, no warning gap at bottom
+    const allTimed = resolveUntimedTasksStats({
+      untimedTasks: 0,
+      untimedPlannedTasks: 0,
+      focusTimingCoverageRate: { numerator: 4, denominator: 4, value: 100, unit: 'percent' },
+    });
+    expect(formatUntimedTasksSummary(allTimed)).toBe('未计时 0 项');
+    expect(formatUntimedTasksCoverageGap(allTimed)).toBeNull();
+
+    // Zero denominator (no tasks in window): neither summary untimed count nor gap shown
+    const zeroDenom = resolveUntimedTasksStats({
+      untimedTasks: 0,
+      untimedPlannedTasks: 0,
+      focusTimingCoverageRate: {
+        numerator: 0,
+        denominator: 0,
+        value: null,
+        unit: 'percent',
+        null_reason: 'zero_denominator',
+      },
+    });
+    expect(formatUntimedTasksSummary(zeroDenom)).toBeNull();
+    expect(formatUntimedTasksCoverageGap(zeroDenom)).toBeNull();
+
+    // Missing / no_recorded_days: must never render as 0
+    const missing = resolveUntimedTasksStats({
+      untimedTasks: null,
+      untimedPlannedTasks: null,
+      focusTimingCoverageRate: {
+        numerator: null,
+        denominator: null,
+        value: null,
+        unit: 'percent',
+        null_reason: 'no_recorded_days',
+      },
+    });
+    expect(missing.isMissing).toBe(true);
+    expect(formatUntimedTasksSummary(missing)).toBeNull();
+    expect(formatUntimedTasksCoverageGap(missing)).toBeNull();
+
+    // Missing subset only: degrades gracefully without printing null
+    const missingSubset = resolveUntimedTasksStats({
+      untimedTasks: 3,
+      untimedPlannedTasks: null,
+      focusTimingCoverageRate: { numerator: 5, denominator: 8, value: 62.5, unit: 'percent' },
+    });
+    expect(formatUntimedTasksSummary(missingSubset)).toBe('未计时 3 项');
+    expect(formatUntimedTasksCoverageGap(missingSubset)).toBe('未计时任务共 3 项（均未计入节省时长）');
   });
 });

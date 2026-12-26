@@ -11,6 +11,9 @@ import {
   formatDuration,
   formatRate,
   formatTaskVariance,
+  formatUntimedTasksCoverageGap,
+  formatUntimedTasksSummary,
+  resolveUntimedTasksStats,
 } from '../../web/src/modules/insights/time-execution/formatters';
 import { TIME_EXECUTION_FIXTURES } from '../../web/src/modules/insights/time-execution/fixtures';
 
@@ -22,6 +25,10 @@ interface ScenarioFixture {
 const queryFixture = JSON.parse(
   readFileSync(new URL('./fixtures/insights-query-fixture.json', import.meta.url), 'utf8'),
 ) as { scenarios: Record<'cross_year' | 'leap_day' | 'timezone_boundary', ScenarioFixture> };
+
+const arie40Ledger = JSON.parse(
+  readFileSync(new URL('../../../docs/insights/sample-ledger.json', import.meta.url), 'utf8'),
+) as { meta: { today: string }; tables: Record<string, Record<string, unknown>[]> };
 
 async function seedTable(db: Db, table: string, rows: Record<string, unknown>[]): Promise<void> {
   for (const row of rows) {
@@ -571,6 +578,10 @@ describe('ARIE-44 洞察 05 时间投入与任务执行分析', () => {
 
     // 核验前端标准固定样例：同一任务 60m/40m 去重、未计时不算节省、时段总和对齐
     const std = TIME_EXECUTION_FIXTURES.standard;
+    expect(std.summary.untimed_tasks).toBe(3);
+    expect(std.summary.untimed_planned_tasks).toBe(2);
+    expect(std.coverage_explanation.untimed_tasks).toBe(3);
+    expect(std.tasks.filter((t) => t.untimed)).toHaveLength(3);
     const mergeTask = std.tasks.find((t) => t.task_id === 'task-merge-60-40')!;
     expect(mergeTask.planned_minutes).toBe(60);
     expect(mergeTask.planned_segments_count).toBe(2);
@@ -588,6 +599,109 @@ describe('ARIE-44 洞察 05 时间投入与任务执行分析', () => {
 
     const unk = TIME_EXECUTION_FIXTURES.unknown_window;
     expect(unk.summary.unknown_reason).toBe('no_recorded_days');
+    expect(unk.summary.untimed_tasks).toBeNull();
+    expect(unk.coverage_explanation.untimed_tasks).toBeNull();
     expect(unk.trend.daily_trend_enabled).toBe(false);
+  });
+
+  it('ARIE-50 回归：ARIE-40 样例账本未计时总数（3 项）与有排期/已完成子集（1 项）统一口径且处理零值与缺失', async () => {
+    await seedScenario(db, { today: arie40Ledger.meta.today, tables: arie40Ledger.tables });
+
+    // 1. 本周（2026-12-21 ~ 12-25）：覆盖 5/8，未计时共 3 项，有排期或期内已完成子集 1 项
+    const week = await getInsightsTimeExecution(
+      db,
+      { period: 'this_week' },
+      { today: '2026-12-25' },
+    );
+    expect(week.summary.focus_timing_coverage_rate).toEqual({
+      numerator: 5,
+      denominator: 8,
+      value: 62.5,
+      unit: 'percent',
+    });
+    expect(week.tasks).toHaveLength(8);
+    expect(week.tasks.filter((t) => t.untimed)).toHaveLength(3);
+    expect(week.summary.untimed_tasks).toBe(3);
+    expect(week.coverage_explanation.untimed_tasks).toBe(3);
+    // 保留原字段语义：untimed_planned_tasks 仅计有排期或期内已完成的子集（T5），tasks_without_time 保持任务日口径（4）
+    expect(week.summary.untimed_planned_tasks).toBe(1);
+    expect(week.coverage_explanation.untimed_planned_tasks).toBe(1);
+    expect(week.summary.tasks_without_time).toBe(4);
+
+    const weekStats = resolveUntimedTasksStats({
+      untimedTasks: week.summary.untimed_tasks,
+      untimedPlannedTasks: week.summary.untimed_planned_tasks,
+      focusTimingCoverageRate: week.summary.focus_timing_coverage_rate,
+    });
+    expect(weekStats).toEqual({
+      isMissing: false,
+      isZeroDenominator: false,
+      totalUntimed: 3,
+      plannedOrCompletedUntimed: 1,
+    });
+    expect(formatUntimedTasksSummary(weekStats)).toBe(
+      '未计时 3 项，其中有排期或期内已完成 1 项',
+    );
+    expect(formatUntimedTasksCoverageGap(weekStats)).toBe(
+      '未计时任务共 3 项（其中有排期或期内已完成 1 项，均未计入节省时长）',
+    );
+
+    // 2. 零分母窗口（12-15 ~ 12-17：有记录但无任务）→ 不误展示 0 项未计时缺口
+    const zeroDenom = await getInsightsTimeExecution(
+      db,
+      { period: 'custom', start: '2026-12-15', end: '2026-12-17' },
+      { today: '2026-12-25' },
+    );
+    expect(zeroDenom.summary.focus_timing_coverage_rate.null_reason).toBe('zero_denominator');
+    expect(zeroDenom.summary.untimed_tasks).toBe(0);
+    expect(zeroDenom.summary.untimed_planned_tasks).toBe(0);
+    const zeroDenomStats = resolveUntimedTasksStats({
+      untimedTasks: zeroDenom.summary.untimed_tasks,
+      untimedPlannedTasks: zeroDenom.summary.untimed_planned_tasks,
+      focusTimingCoverageRate: zeroDenom.summary.focus_timing_coverage_rate,
+    });
+    expect(formatUntimedTasksSummary(zeroDenomStats)).toBeNull();
+    expect(formatUntimedTasksCoverageGap(zeroDenomStats)).toBeNull();
+
+    // 3. 缺失 / 无已记录日窗口（12-01 ~ 12-07）→ 严格为 null，不得按 0 展示
+    const missing = await getInsightsTimeExecution(
+      db,
+      { period: 'custom', start: '2026-12-01', end: '2026-12-07' },
+      { today: '2026-12-25' },
+    );
+    expect(missing.summary.untimed_tasks).toBeNull();
+    expect(missing.summary.untimed_planned_tasks).toBeNull();
+    expect(missing.coverage_explanation.untimed_tasks).toBeNull();
+    expect(missing.coverage_explanation.untimed_planned_tasks).toBeNull();
+    const missingStats = resolveUntimedTasksStats({
+      untimedTasks: missing.summary.untimed_tasks,
+      untimedPlannedTasks: missing.summary.untimed_planned_tasks,
+      focusTimingCoverageRate: missing.summary.focus_timing_coverage_rate,
+    });
+    expect(missingStats.isMissing).toBe(true);
+    expect(formatUntimedTasksSummary(missingStats)).toBeNull();
+    expect(formatUntimedTasksCoverageGap(missingStats)).toBeNull();
+
+    // 4. 全部已计时（零值，如 12-18 仅 T9 且有 45m 专注）→ 明确显示「未计时 0 项」，底部无缺口提示
+    const allTimed = await getInsightsTimeExecution(
+      db,
+      { period: 'custom', start: '2026-12-18', end: '2026-12-18' },
+      { today: '2026-12-25' },
+    );
+    expect(allTimed.summary.focus_timing_coverage_rate).toEqual({
+      numerator: 1,
+      denominator: 1,
+      value: 100,
+      unit: 'percent',
+    });
+    expect(allTimed.summary.untimed_tasks).toBe(0);
+    expect(allTimed.summary.untimed_planned_tasks).toBe(0);
+    const allTimedStats = resolveUntimedTasksStats({
+      untimedTasks: allTimed.summary.untimed_tasks,
+      untimedPlannedTasks: allTimed.summary.untimed_planned_tasks,
+      focusTimingCoverageRate: allTimed.summary.focus_timing_coverage_rate,
+    });
+    expect(formatUntimedTasksSummary(allTimedStats)).toBe('未计时 0 项');
+    expect(formatUntimedTasksCoverageGap(allTimedStats)).toBeNull();
   });
 });

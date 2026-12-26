@@ -29,9 +29,12 @@ import {
   formatDuration,
   formatRate,
   formatTaskVariance,
+  formatUntimedTasksCoverageGap,
+  formatUntimedTasksSummary,
   getBacklogReasonLabel,
   getPriorityLabel,
   getTaskStatusMeta,
+  resolveUntimedTasksStats,
 } from './formatters';
 import TaskExecutionDetailDrawer from './TaskExecutionDetailDrawer.vue';
 
@@ -283,6 +286,24 @@ const uniqueCompletionRateFmt = computed(() =>
 const dateCoverageFmt = computed(() => formatRate(coverage.value?.date_coverage_rate));
 const timeRecordedRateFmt = computed(() => formatRate(summary.value?.time_recorded_rate));
 const focusTimingCoverageFmt = computed(() => formatRate(summary.value?.focus_timing_coverage_rate));
+const summaryUntimedStats = computed(() =>
+  resolveUntimedTasksStats({
+    untimedTasks: summary.value?.untimed_tasks,
+    untimedPlannedTasks: summary.value?.untimed_planned_tasks,
+    focusTimingCoverageRate: summary.value?.focus_timing_coverage_rate,
+  }),
+);
+const coverageUntimedStats = computed(() =>
+  resolveUntimedTasksStats({
+    untimedTasks: coverage.value?.untimed_tasks,
+    untimedPlannedTasks: coverage.value?.untimed_planned_tasks,
+    focusTimingCoverageRate: coverage.value?.focus_timing_coverage_rate,
+  }),
+);
+const untimedSummaryText = computed(() => formatUntimedTasksSummary(summaryUntimedStats.value));
+const untimedCoverageGapText = computed(() =>
+  formatUntimedTasksCoverageGap(coverageUntimedStats.value),
+);
 
 const focusDeltaFmt = computed(() =>
   trend.value?.comparison_enabled ? formatDelta(trend.value.deltas?.focus_minutes_total) : null,
@@ -469,9 +490,14 @@ const trendNotices = computed(() => {
             <span class="kpi-sub-val">任务时间记录率</span>
           </div>
           <div class="kpi-meta">
-            日期覆盖 {{ dateCoverageFmt.text }} · 专注计时覆盖 {{ focusTimingCoverageFmt.text }}
-            <template v-if="summary.untimed_planned_tasks">
-              · {{ summary.untimed_planned_tasks }} 项未计时
+            <template v-if="summary.unknown_reason === 'no_recorded_days'">
+              区间无已记录日（未知不记作 0）
+            </template>
+            <template v-else>
+              日期覆盖 {{ dateCoverageFmt.text }} · 专注计时覆盖 {{ focusTimingCoverageFmt.text }}<template v-if="!focusTimingCoverageFmt.isNull && focusTimingCoverageFmt.hint">（{{ focusTimingCoverageFmt.hint }}）</template><template v-else-if="summary.focus_timing_coverage_rate.null_reason === 'zero_denominator'">（无分母）</template>
+              <template v-if="untimedSummaryText">
+                · {{ untimedSummaryText }}
+              </template>
             </template>
           </div>
           <div v-if="timeCoverageDeltaFmt" class="kpi-delta" :class="timeCoverageDeltaFmt.tone">
@@ -765,7 +791,7 @@ const trendNotices = computed(() => {
               任务时间记录率：{{ timeRecordedRateFmt.text }}
             </NTag>
             <NTag size="tiny" :bordered="false">
-              专注计时覆盖率：{{ focusTimingCoverageFmt.text }}
+              专注计时覆盖率：{{ focusTimingCoverageFmt.text }}<template v-if="!focusTimingCoverageFmt.isNull && focusTimingCoverageFmt.hint">（{{ focusTimingCoverageFmt.hint }}）</template>
             </NTag>
           </div>
         </div>
@@ -776,7 +802,7 @@ const trendNotices = computed(() => {
             coverage.before_coverage_days.length > 0 ||
             coverage.future_days.length > 0 ||
             (coverage.tasks_without_time ?? 0) > 0 ||
-            (coverage.untimed_planned_tasks ?? 0) > 0
+            Boolean(untimedCoverageGapText)
           "
           class="coverage-gaps tabular-nums"
         >
@@ -792,8 +818,8 @@ const trendNotices = computed(() => {
           <span v-if="(coverage.tasks_without_time ?? 0) > 0">
             无排期且无计时任务日 {{ coverage.tasks_without_time }} 项
           </span>
-          <span v-if="(coverage.untimed_planned_tasks ?? 0) > 0">
-            未计时任务 {{ coverage.untimed_planned_tasks }} 项（未计入节省时长）
+          <span v-if="untimedCoverageGapText">
+            {{ untimedCoverageGapText }}
           </span>
         </div>
 

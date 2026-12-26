@@ -3,10 +3,15 @@ import { fileURLToPath } from 'node:url';
 import { buildApp } from './app';
 import { checkpointAndClose, openConfiguredDb } from './db';
 import { ensureDailyBackup } from './db/backup';
+import { aiEncryptionKeyHint, checkAiEncryptionKey, loadLocalEnvFiles } from './env';
 import { createMulticaDispatcher } from './services/multica-dispatcher';
 import { createWeeklyAiChannelResolver } from './services/insights/ai-config';
 
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+// 本地启动（npm run dev / dev:server / start）先从仓库根目录加载 .env.local/.env；
+// npm workspace 的 cwd 是 apps/server，因此固定按 repoRoot 解析，避免工作目录不同导致读不到配置。
+const loadedEnvFiles = loadLocalEnvFiles(repoRoot);
+const aiEncryptionKey = checkAiEncryptionKey();
 const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(repoRoot, 'data');
 const staticDir = path.join(repoRoot, 'apps', 'web', 'dist');
 const port = Number(process.env.PORT ?? 3001);
@@ -25,6 +30,13 @@ const app = buildApp({
 });
 
 if (snapshot) app.log.info({ snapshot }, 'created daily snapshot');
+if (loadedEnvFiles.length > 0) app.log.info({ envFiles: loadedEnvFiles }, 'loaded local env files');
+if (!aiEncryptionKey.configured) {
+  app.log.warn(
+    { status: aiEncryptionKey.status, hint: aiEncryptionKeyHint(aiEncryptionKey.status) },
+    '未检测到可用的 AI_CONFIG_ENCRYPTION_KEY，保存周报 AI 模型配置将返回 503',
+  );
+}
 
 let shuttingDown = false;
 async function shutdown(signal: string): Promise<void> {

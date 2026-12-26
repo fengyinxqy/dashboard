@@ -28,9 +28,28 @@ npm test             # 服务端单元/接口测试（Vitest）
 npm run typecheck    # TypeScript 严格类型检查
 ```
 
-环境变量：`PORT`（默认 `3001`）、`HOST`（默认 `127.0.0.1`）、`DATA_DIR`（默认仓库根 `data/`）、`LOG_LEVEL`（默认 `info`）、`DATABASE_URL`（可选，设置后改用 PostgreSQL/Neon 存储）、`AI_CONFIG_ENCRYPTION_KEY`（至少 16 个字符；保存/读取周报 AI 模型 API Key 时必需，未配置时保存返回 `503 SERVICE_UNAVAILABLE`，不会降级为明文存储）。
+环境变量：`PORT`（默认 `3001`）、`HOST`（默认 `127.0.0.1`）、`DATA_DIR`（默认仓库根 `data/`）、`LOG_LEVEL`（默认 `info`）、`DATABASE_URL`（可选，设置后改用 PostgreSQL/Neon 存储）、`AI_CONFIG_ENCRYPTION_KEY`（至少 16 个字符；保存/读取周报 AI 模型 API Key 时必需，未配置时保存返回 `503 SERVICE_UNAVAILABLE`，不会降级为明文存储）。本地开发可写入仓库根目录 `.env`，启动时自动加载（见「本地环境变量（.env）」）。
 
 生产形态下服务端同时托管 `/api` 与 `apps/web/dist`，非 `/api` 的 GET 请求回退到 `index.html`。
+
+## 本地环境变量（.env）
+
+本地启动（`npm run dev` / `npm run dev:server` / `npm start`）时，服务端会依次读取仓库根目录的 `.env.local`、`.env`（文件不存在则跳过）。优先级：进程环境变量 > `.env.local` > `.env`。`npm run dev` 下服务进程的工作目录是 `apps/server`，但 `.env` 固定从仓库根目录读取，不要放到 `apps/server/` 下。`.env` 与 `.env.local` 已被 `.gitignore` 忽略，切勿提交真实密钥。
+
+保存/读取周报 AI 模型 API Key 必须配置 `AI_CONFIG_ENCRYPTION_KEY`（至少 16 个字符，缺失时保存返回 `503 SERVICE_UNAVAILABLE`）。本地配置步骤：
+
+```bash
+cp .env.example .env   # Windows 可手动新建仓库根目录 .env
+node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+# 将输出写入 .env：AI_CONFIG_ENCRYPTION_KEY=<上一步生成值>
+npm run dev
+```
+
+也可以只对当前终端临时设置：PowerShell 执行 `$env:AI_CONFIG_ENCRYPTION_KEY = "<生成值>"; npm run dev`；Git Bash / macOS / Linux 执行 `export AI_CONFIG_ENCRYPTION_KEY=<生成值> && npm run dev`。
+
+- 修改 `.env` 后需重启后端进程；`tsx watch` 只监听源码，不会监听 `.env`。
+- 更换 `AI_CONFIG_ENCRYPTION_KEY` 后，之前保存的 API Key 密文无法解密，需要在页面重新保存 API Key。
+- 未配置密钥时服务仍可启动，但启动日志会打印告警，保存模型配置返回 `503`。
 
 ## 任务 worktree 依赖复用
 

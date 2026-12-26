@@ -9,6 +9,7 @@ import { registerEventRoutes } from './events';
 import { registerFeatureRequestRoutes } from './feature-requests';
 import { registerFocusRoutes } from './focus';
 import { registerHabitRoutes } from './habits';
+import { registerInsightsAiConfigRoutes } from './insights-ai-config';
 import { registerInsightsRoutes } from './insights';
 import { registerInsightsTimeExecutionRoutes } from './insights-time-execution';
 import { registerInsightsWeeklyReportRoutes } from './insights-weekly-report';
@@ -30,6 +31,7 @@ export function registerRoutes(app: FastifyInstance, ctx: AppContext): void {
   registerInsightsRoutes(app, ctx);
   registerInsightsTimeExecutionRoutes(app, ctx);
   registerInsightsWeeklyReportRoutes(app, ctx);
+  registerInsightsAiConfigRoutes(app, ctx);
   registerNoteRoutes(app, ctx);
   registerEventRoutes(app, ctx);
   registerCountdownRoutes(app, ctx);

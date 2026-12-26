@@ -80,6 +80,20 @@ export const AI_BASE_URL_EXAMPLES: readonly AiBaseUrlExample[] = [
     model: 'claude-sonnet-5-6',
     note: '地址不带 /v1，服务端请求 /v1/messages。',
   },
+  {
+    label: '本机模型（OpenAI 兼容，需服务端白名单）',
+    provider: 'openai',
+    base_url: 'http://127.0.0.1:11434/v1',
+    model: 'local-model',
+    note: '仅当后端与模型同机且服务端配置 AI_LOCAL_MODEL_ENDPOINTS=http://127.0.0.1:11434/v1 时可用；服务端请求 /v1/chat/completions，模型 ID 填本机实际模型名。云端后端无法经 127.0.0.1 访问你的电脑。',
+  },
+  {
+    label: '本机模型（Anthropic 兼容，需服务端白名单）',
+    provider: 'anthropic',
+    base_url: 'http://127.0.0.1:11434/v1',
+    model: 'local-model',
+    note: '仅当后端与模型同机且服务端配置 AI_LOCAL_MODEL_ENDPOINTS=http://127.0.0.1:11434/v1 时可用；服务端请求 /v1/messages，模型 ID 填本机实际模型名。云端后端无法经 127.0.0.1 访问你的电脑。',
+  },
 ];
 
 export function aiProviderLabel(provider: AiProvider | null | undefined): string | null {

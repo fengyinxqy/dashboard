@@ -17,14 +17,22 @@ import {
 } from '../src/services/insights/ai-config';
 import { AiSecretError, decryptAiApiKey, encryptAiApiKey } from '../src/services/insights/ai-crypto';
 import {
+  AI_LOCAL_MODEL_ENDPOINTS_ENV,
   AiDestinationError,
   buildAiEndpointUrl,
+  createAiSecurityPolicy,
   DEFAULT_AI_SECURITY_POLICY,
+  isLoopbackHostname,
   normalizeAiBaseUrl,
+  parseLocalAiEndpoints,
   resolveAllowedAiAddresses,
   type AiSecurityPolicy,
 } from '../src/services/insights/ai-url';
-import { DASHBOARD_USER_HEADER, type WeeklyAiInput } from '../src/services/insights/weekly-report';
+import {
+  DASHBOARD_USER_HEADER,
+  describeWeeklyAiChannelError,
+  type WeeklyAiInput,
+} from '../src/services/insights/weekly-report';
 import type { IssueDispatchInput } from '../src/services/multica-dispatcher';
 import type { MulticaBridge } from '../src/services/multica-bridge';
 
@@ -171,16 +179,16 @@ describe('模型地址规范化、协议路径拼接与防护', () => {
       ['http://api.openai.com/v1', 'unsupported_scheme'],
       ['ftp://api.openai.com/v1', 'unsupported_scheme'],
       ['https://localhost/v1', 'blocked_host'],
-      ['https://127.0.0.1/v1', 'blocked_address'],
+      ['https://127.0.0.1/v1', 'blocked_loopback'],
       ['https://169.254.169.254/latest', 'blocked_address'],
       ['https://10.0.0.8/v1', 'blocked_address'],
       ['https://172.16.0.1/v1', 'blocked_address'],
       ['https://192.168.1.10/v1', 'blocked_address'],
       ['https://100.64.0.1/v1', 'blocked_address'],
-      ['https://[::1]/v1', 'blocked_address'],
+      ['https://[::1]/v1', 'blocked_loopback'],
       ['https://[fe80::1]/v1', 'blocked_address'],
       ['https://[fc00::1]/v1', 'blocked_address'],
-      ['https://[::ffff:127.0.0.1]/v1', 'blocked_address'],
+      ['https://[::ffff:127.0.0.1]/v1', 'blocked_loopback'],
       ['https://metadata.google.internal/computeMetadata', 'blocked_host'],
       ['https://metadata/', 'blocked_host'],
       ['https://router.local/v1', 'blocked_host'],
@@ -249,8 +257,146 @@ describe('模型地址规范化、协议路径拼接与防护', () => {
       code: 'dns_failed',
     });
     await expect(resolveAllowedAiAddresses('127.0.0.1', publicPolicy)).rejects.toMatchObject({
-      code: 'blocked_address',
+      code: 'blocked_loopback',
     });
+  });
+});
+
+// ---------- 本机模型端点白名单 ----------
+
+describe('服务端本机模型端点白名单（AI_LOCAL_MODEL_ENDPOINTS）', () => {
+  it('只解析回环 IP 字面量 + 显式端口的 http(s) 端点，忽略非法条目并按 origin 去重', () => {
+    const parsed = parseLocalAiEndpoints(
+      [
+        'http://127.0.0.1:11434/v1',
+        'https://[::1]:8443/v1/',
+        'http://127.0.0.1:11434/v1/',
+        // 以下全部非法，直接忽略（fail closed）
+        'http://127.0.0.1/v1',
+        'http://localhost:11434/v1',
+        'http://127.0.0.2:11434/v1',
+        'http://10.0.0.5:11434/v1',
+        'http://169.254.169.254:80/latest',
+        'ftp://127.0.0.1:21',
+        'http://user:pass@127.0.0.1:11434/v1',
+        'http://127.0.0.1:11434/v1?x=1',
+        'http://127.0.0.1:0/v1',
+        'not-a-url',
+        'http://127.0.0.1:11434/v1 extra',
+      ].join(','),
+    );
+    expect(parsed).toEqual([
+      { protocol: 'http:', hostname: '127.0.0.1', port: 11434, origin: 'http://127.0.0.1:11434' },
+      { protocol: 'https:', hostname: '::1', port: 8443, origin: 'https://[::1]:8443' },
+    ]);
+  });
+
+  it('未配置或配置全部非法时保持默认严格公网 HTTPS 策略', () => {
+    expect(createAiSecurityPolicy({})).toBe(DEFAULT_AI_SECURITY_POLICY);
+    expect(
+      createAiSecurityPolicy({
+        [AI_LOCAL_MODEL_ENDPOINTS_ENV]: 'http://localhost:11434/v1,http://10.0.0.5:80',
+      }),
+    ).toBe(DEFAULT_AI_SECURITY_POLICY);
+  });
+
+  it('白名单仅精确放行 scheme + 回环主机 + 端口，其余本机/内网/元数据仍拒绝', () => {
+    const policy = createAiSecurityPolicy({
+      [AI_LOCAL_MODEL_ENDPOINTS_ENV]: 'http://127.0.0.1:11434/v1,http://[::1]:8081/anthropic',
+    });
+    expect(policy.localEndpoints?.map((endpoint) => endpoint.origin)).toEqual([
+      'http://127.0.0.1:11434',
+      'http://[::1]:8081',
+    ]);
+
+    const localOpenAi = normalizeAiBaseUrl('http://127.0.0.1:11434/v1/', policy);
+    expect(localOpenAi).toMatchObject({
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      protocol: 'http:',
+      hostname: '127.0.0.1',
+      port: 11434,
+    });
+    expect(buildAiEndpointUrl('openai', localOpenAi).toString()).toBe(
+      'http://127.0.0.1:11434/v1/chat/completions',
+    );
+    expect(buildAiEndpointUrl('anthropic', localOpenAi).toString()).toBe(
+      'http://127.0.0.1:11434/v1/messages',
+    );
+
+    const localAnthropic = normalizeAiBaseUrl('http://[::1]:8081/anthropic/', policy);
+    expect(localAnthropic).toMatchObject({
+      baseUrl: 'http://[::1]:8081/anthropic',
+      hostname: '::1',
+      port: 8081,
+    });
+    expect(buildAiEndpointUrl('anthropic', localAnthropic).toString()).toBe(
+      'http://[::1]:8081/anthropic/v1/messages',
+    );
+
+    // 公网 HTTPS 仍正常允许
+    expect(normalizeAiBaseUrl('https://api.openai.com/v1', policy).baseUrl).toBe(
+      'https://api.openai.com/v1',
+    );
+
+    const rejected: Array<[string, string]> = [
+      ['http://127.0.0.1:11435/v1', 'blocked_loopback'],
+      ['http://127.0.0.1:80/v1', 'blocked_loopback'],
+      ['http://127.0.0.2:11434/v1', 'blocked_loopback'],
+      ['https://127.0.0.1:11434/v1', 'blocked_loopback'],
+      ['http://[::1]:8082/v1', 'blocked_loopback'],
+      ['http://localhost:11434/v1', 'blocked_host'],
+      ['http://169.254.169.254/latest', 'blocked_address'],
+      ['http://10.0.0.5:11434/v1', 'blocked_address'],
+      ['http://api.openai.com/v1', 'unsupported_scheme'],
+    ];
+    for (const [raw, code] of rejected) {
+      let caught: unknown;
+      try {
+        normalizeAiBaseUrl(raw, policy);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught, raw).toBeInstanceOf(AiDestinationError);
+      expect((caught as AiDestinationError).code, raw).toBe(code);
+    }
+  });
+
+  it('请求前解析仅对白名单匹配的 target 放行回环地址，不匹配或缺少 target 一律拒绝', async () => {
+    const policy = createAiSecurityPolicy({
+      [AI_LOCAL_MODEL_ENDPOINTS_ENV]: 'http://127.0.0.1:11434/v1,http://[::1]:8081/anthropic',
+    });
+    await expect(
+      resolveAllowedAiAddresses('127.0.0.1', policy, { protocol: 'http:', port: 11434 }),
+    ).resolves.toEqual(['127.0.0.1']);
+    await expect(
+      resolveAllowedAiAddresses('::1', policy, { protocol: 'http:', port: 8081 }),
+    ).resolves.toEqual(['::1']);
+
+    const denied: Array<[string, { protocol: 'http:' | 'https:'; port: number } | undefined]> = [
+      ['127.0.0.1', { protocol: 'http:', port: 11435 }],
+      ['127.0.0.1', { protocol: 'https:', port: 11434 }],
+      ['127.0.0.2', { protocol: 'http:', port: 11434 }],
+      ['127.0.0.1', undefined],
+      ['::1', { protocol: 'http:', port: 11434 }],
+    ];
+    for (const [hostname, target] of denied) {
+      await expect(resolveAllowedAiAddresses(hostname, policy, target)).rejects.toMatchObject({
+        code: 'blocked_loopback',
+        hostname,
+      });
+    }
+    await expect(
+      resolveAllowedAiAddresses('169.254.169.254', policy, { protocol: 'http:', port: 80 }),
+    ).rejects.toMatchObject({ code: 'blocked_address' });
+  });
+
+  it('isLoopbackHostname 识别回环 IP 字面量与 localhost', () => {
+    for (const host of ['127.0.0.1', '127.0.0.2', '::1', '::ffff:127.0.0.1', 'localhost', 'LOCALHOST']) {
+      expect(isLoopbackHostname(host), host).toBe(true);
+    }
+    for (const host of ['10.0.0.1', '169.254.169.254', 'api.openai.com', '::ffff:10.0.0.1']) {
+      expect(isLoopbackHostname(host), host).toBe(false);
+    }
   });
 });
 
@@ -271,7 +417,7 @@ interface MockUpstream {
 
 type MockHandler = (req: RecordedRequest, res: http.ServerResponse) => void;
 
-async function startMockUpstream(handler: MockHandler): Promise<MockUpstream> {
+async function startMockUpstream(handler: MockHandler, port = 0): Promise<MockUpstream> {
   const requests: RecordedRequest[] = [];
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -287,10 +433,10 @@ async function startMockUpstream(handler: MockHandler): Promise<MockUpstream> {
       handler(recorded, res);
     });
   });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address() as AddressInfo;
+  await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve));
+  const address = server.address() as AddressInfo;
   return {
-    baseUrl: `http://127.0.0.1:${port}`,
+    baseUrl: `http://127.0.0.1:${address.port}`,
     requests,
     async close() {
       server.closeAllConnections?.();
@@ -615,6 +761,230 @@ describe('模型通道协议适配器（真实 HTTP 请求模拟上游）', () =
     } finally {
       await upstream.close();
     }
+  });
+});
+
+// ---------- 本机模型白名单通道 ----------
+
+describe('本机模型服务白名单通道行为与错误提示', () => {
+  it('白名单内的 http://127.0.0.1 端点经真实 HTTP 请求完成 OpenAI 与 Anthropic 生成', async () => {
+    const openAiUpstream = await startMockUpstream((_req, res) =>
+      sendJson(res, 200, openAiContent(VALID_MODEL_JSON)),
+    );
+    try {
+      const port = new URL(openAiUpstream.baseUrl).port;
+      const channel = createModelWeeklyAiChannel({
+        config: {
+          provider: 'openai',
+          baseUrl: `${openAiUpstream.baseUrl}/v1/`,
+          model: 'local-model',
+          apiKeyCiphertext: await encryptedKey(),
+        },
+        env: { ...TEST_ENV, [AI_LOCAL_MODEL_ENDPOINTS_ENV]: `http://127.0.0.1:${port}/v1` },
+      });
+      const output = await channel.generate(SAMPLE_INPUT);
+      expect(output).toEqual(JSON.parse(VALID_MODEL_JSON));
+      expect(openAiUpstream.requests).toHaveLength(1);
+      expect(openAiUpstream.requests[0]!.url).toBe('/v1/chat/completions');
+      expect(openAiUpstream.requests[0]!.headers.authorization).toBe(`Bearer ${TEST_API_KEY}`);
+    } finally {
+      await openAiUpstream.close();
+    }
+
+    const anthropicUpstream = await startMockUpstream((_req, res) =>
+      sendJson(res, 200, anthropicContent(VALID_MODEL_JSON)),
+    );
+    try {
+      const port = new URL(anthropicUpstream.baseUrl).port;
+      const channel = createModelWeeklyAiChannel({
+        config: {
+          provider: 'anthropic',
+          baseUrl: `${anthropicUpstream.baseUrl}/anthropic`,
+          model: 'local-model',
+          apiKeyCiphertext: await encryptedKey(),
+        },
+        env: { ...TEST_ENV, [AI_LOCAL_MODEL_ENDPOINTS_ENV]: `http://127.0.0.1:${port}/anthropic` },
+      });
+      const output = await channel.generate(SAMPLE_INPUT);
+      expect(output).toEqual(JSON.parse(VALID_MODEL_JSON));
+      expect(anthropicUpstream.requests).toHaveLength(1);
+      expect(anthropicUpstream.requests[0]!.url).toBe('/anthropic/v1/messages');
+      expect(anthropicUpstream.requests[0]!.headers['x-api-key']).toBe(TEST_API_KEY);
+      expect(anthropicUpstream.requests[0]!.headers.authorization).toBeUndefined();
+    } finally {
+      await anthropicUpstream.close();
+    }
+  });
+
+  it('白名单外的本机端口/协议/主机仍被请求前拒绝，元数据地址同样拦截', async () => {
+    const upstream = await startMockUpstream((_req, res) =>
+      sendJson(res, 200, openAiContent(VALID_MODEL_JSON)),
+    );
+    const port = Number(new URL(upstream.baseUrl).port);
+    const otherPort = port === 65535 ? port - 1 : port + 1;
+    try {
+      const wrongPort = createModelWeeklyAiChannel({
+        config: {
+          provider: 'openai',
+          baseUrl: `${upstream.baseUrl}/v1`,
+          model: 'local-model',
+          apiKeyCiphertext: await encryptedKey(),
+        },
+        env: { ...TEST_ENV, [AI_LOCAL_MODEL_ENDPOINTS_ENV]: `http://127.0.0.1:${otherPort}/v1` },
+      });
+      await expect(wrongPort.generate(SAMPLE_INPUT)).rejects.toMatchObject({
+        kind: 'invalid_destination',
+        destinationCode: 'blocked_loopback',
+        loopbackTarget: true,
+      });
+
+      const wrongScheme = createModelWeeklyAiChannel({
+        config: {
+          provider: 'openai',
+          baseUrl: `${upstream.baseUrl}/v1`,
+          model: 'local-model',
+          apiKeyCiphertext: await encryptedKey(),
+        },
+        env: { ...TEST_ENV, [AI_LOCAL_MODEL_ENDPOINTS_ENV]: `https://127.0.0.1:${port}/v1` },
+      });
+      await expect(wrongScheme.generate(SAMPLE_INPUT)).rejects.toMatchObject({
+        kind: 'invalid_destination',
+        destinationCode: 'blocked_loopback',
+        loopbackTarget: true,
+      });
+
+      for (const baseUrl of ['http://169.254.169.254/latest', 'http://10.0.0.5:11434/v1']) {
+        const blocked = createModelWeeklyAiChannel({
+          config: {
+            provider: 'openai',
+            baseUrl,
+            model: 'local-model',
+            apiKeyCiphertext: await encryptedKey(),
+          },
+          env: { ...TEST_ENV, [AI_LOCAL_MODEL_ENDPOINTS_ENV]: `http://127.0.0.1:${port}/v1` },
+        });
+        await expect(blocked.generate(SAMPLE_INPUT), baseUrl).rejects.toMatchObject({
+          kind: 'invalid_destination',
+          destinationCode: 'blocked_address',
+          loopbackTarget: false,
+        });
+      }
+      expect(upstream.requests).toHaveLength(0);
+    } finally {
+      await upstream.close();
+    }
+  });
+
+  it('本机白名单下仍拒绝跟随重定向，连接失败标记为本机回环目标', async () => {
+    let targetHits = 0;
+    const target = await startMockUpstream((_req, res) => {
+      targetHits += 1;
+      sendJson(res, 200, openAiContent(VALID_MODEL_JSON));
+    });
+    const redirecting = await startMockUpstream((_req, res) => {
+      res.writeHead(302, { location: `${target.baseUrl}/v1/chat/completions` });
+      res.end();
+    });
+    try {
+      const redirectPort = new URL(redirecting.baseUrl).port;
+      const channel = createModelWeeklyAiChannel({
+        config: {
+          provider: 'openai',
+          baseUrl: `${redirecting.baseUrl}/v1`,
+          model: 'local-model',
+          apiKeyCiphertext: await encryptedKey(),
+        },
+        env: { ...TEST_ENV, [AI_LOCAL_MODEL_ENDPOINTS_ENV]: `http://127.0.0.1:${redirectPort}/v1` },
+      });
+      await expect(channel.generate(SAMPLE_INPUT)).rejects.toMatchObject({
+        kind: 'redirect_blocked',
+      });
+      expect(targetHits).toBe(0);
+      expect(target.requests).toHaveLength(0);
+    } finally {
+      await redirecting.close();
+      await target.close();
+    }
+
+    // 取一个空闲端口后立即关闭，模拟白名单已放行但本机模型服务未启动
+    const probe = await startMockUpstream((_req, res) => sendJson(res, 200, {}));
+    const deadPort = new URL(probe.baseUrl).port;
+    await probe.close();
+
+    const unreachable = createModelWeeklyAiChannel({
+      config: {
+        provider: 'openai',
+        baseUrl: `http://127.0.0.1:${deadPort}/v1`,
+        model: 'local-model',
+        apiKeyCiphertext: await encryptedKey(),
+      },
+      env: { ...TEST_ENV, [AI_LOCAL_MODEL_ENDPOINTS_ENV]: `http://127.0.0.1:${deadPort}/v1` },
+      timeoutMs: 2_000,
+    });
+    let caught: unknown;
+    try {
+      await unreachable.generate(SAMPLE_INPUT);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(WeeklyAiChannelError);
+    expect((caught as WeeklyAiChannelError).kind).toBe('network');
+    expect((caught as WeeklyAiChannelError).loopbackTarget).toBe(true);
+  });
+
+  it('周报错误提示区分地址被拦截、域名解析失败与本机连接失败，并说明云端无法经回环访问', () => {
+    const blockedMessage = describeWeeklyAiChannelError(
+      new WeeklyAiChannelError('invalid_destination', 'blocked', {
+        destinationCode: 'blocked_loopback',
+        hostname: '127.0.0.1',
+        loopbackTarget: true,
+      }),
+      30_000,
+    );
+    expect(blockedMessage).toContain('AI_LOCAL_MODEL_ENDPOINTS');
+    expect(blockedMessage).toContain('云端');
+    expect(blockedMessage).toContain('基础周报');
+    expect(blockedMessage).not.toContain('连接本机模型服务失败');
+
+    const networkMessage = describeWeeklyAiChannelError(
+      new WeeklyAiChannelError('network', '无法连接上游模型服务', { loopbackTarget: true }),
+      30_000,
+    );
+    expect(networkMessage).toContain('连接本机模型服务失败');
+    expect(networkMessage).toContain('白名单');
+    expect(networkMessage).toContain('云端');
+    expect(networkMessage).toContain('基础周报');
+
+    const timeoutMessage = describeWeeklyAiChannelError(
+      new WeeklyAiChannelError('timeout', '上游请求超时', { loopbackTarget: true }),
+      30_000,
+    );
+    expect(timeoutMessage).toContain('本机模型服务请求超时');
+    expect(timeoutMessage).toContain('基础周报');
+
+    const dnsMessage = describeWeeklyAiChannelError(
+      new WeeklyAiChannelError('invalid_destination', '无法解析', { destinationCode: 'dns_failed' }),
+      30_000,
+    );
+    expect(dnsMessage).toContain('无法解析模型服务域名');
+    expect(dnsMessage).toContain('基础周报');
+
+    const metadataMessage = describeWeeklyAiChannelError(
+      new WeeklyAiChannelError('invalid_destination', 'blocked', {
+        destinationCode: 'blocked_address',
+        hostname: '169.254.169.254',
+        loopbackTarget: false,
+      }),
+      30_000,
+    );
+    expect(metadataMessage).toContain('模型地址不符合安全要求');
+    expect(metadataMessage).toContain('基础周报');
+
+    const publicNetwork = describeWeeklyAiChannelError(
+      new WeeklyAiChannelError('network', '无法连接上游模型服务', { loopbackTarget: false }),
+      30_000,
+    );
+    expect(publicNetwork).toContain('无法连接 AI 通道');
   });
 });
 
@@ -1436,6 +1806,305 @@ describe('AI 配置 HTTP 接口与周报真实通道联调', () => {
       } finally {
         await noSecretApp.close();
       }
+    } finally {
+      await upstream.close();
+    }
+  });
+
+  function buildEnvApp(aiConfigEnv: NodeJS.ProcessEnv): FastifyInstance {
+    return buildApp({
+      db: env.db,
+      dataDir: env.dataDir,
+      dispatcher: guards.dispatcher,
+      bridge: guards.bridge,
+      aiConfigEnv,
+      now: () => NOW_MS,
+    });
+  }
+
+  it('服务端白名单内本机 http 模型地址可保存、生成并缓存（OpenAI），白名单外端口与元数据仍拒绝', async () => {
+    const upstream = await startMockUpstream((_req, res) =>
+      sendJson(res, 200, openAiContent(VALID_MODEL_JSON)),
+    );
+    const port = Number(new URL(upstream.baseUrl).port);
+    const otherPort = port === 65535 ? port - 1 : port + 1;
+    const localApp = buildEnvApp({
+      ...TEST_ENV,
+      [AI_LOCAL_MODEL_ENDPOINTS_ENV]: `http://127.0.0.1:${port}/v1`,
+    });
+    await localApp.ready();
+    try {
+      const rejectedOtherPort = await localApp.inject({
+        method: 'PUT',
+        url: '/api/insights/ai-config',
+        headers: { [DASHBOARD_USER_HEADER]: 'alice' },
+        payload: {
+          provider: 'openai',
+          base_url: `http://127.0.0.1:${otherPort}/v1`,
+          model: 'local-model',
+          api_key: TEST_API_KEY,
+        },
+      });
+      expect(rejectedOtherPort.statusCode).toBe(400);
+      expect(JSON.parse(rejectedOtherPort.body).error.message).toContain('AI_LOCAL_MODEL_ENDPOINTS');
+
+      const rejectedMetadata = await localApp.inject({
+        method: 'PUT',
+        url: '/api/insights/ai-config',
+        headers: { [DASHBOARD_USER_HEADER]: 'alice' },
+        payload: {
+          provider: 'openai',
+          base_url: 'http://169.254.169.254/latest',
+          model: 'local-model',
+          api_key: TEST_API_KEY,
+        },
+      });
+      expect(rejectedMetadata.statusCode).toBe(400);
+
+      const saved = await localApp.inject({
+        method: 'PUT',
+        url: '/api/insights/ai-config',
+        headers: { [DASHBOARD_USER_HEADER]: 'alice' },
+        payload: {
+          provider: 'openai',
+          base_url: `${upstream.baseUrl}/v1/`,
+          model: 'local-model',
+          api_key: TEST_API_KEY,
+        },
+      });
+      expect(saved.statusCode).toBe(200);
+      const view = (JSON.parse(saved.body) as { data: AiModelConfigView }).data;
+      expect(view).toMatchObject({
+        configured: true,
+        provider: 'openai',
+        base_url: `http://127.0.0.1:${port}/v1`,
+        api_key_configured: true,
+        api_key_mask: '••••••••',
+      });
+      expect(saved.body).not.toContain(TEST_API_KEY);
+
+      const generated = await localApp.inject({
+        method: 'POST',
+        url: '/api/insights/weekly-report/ai',
+        headers: { [DASHBOARD_USER_HEADER]: 'alice' },
+        payload: {},
+      });
+      expect(generated.statusCode).toBe(200);
+      const generatedData = (JSON.parse(generated.body) as { data: WeeklyReportResponse }).data;
+      expect(generatedData.ai).toMatchObject({ status: 'generated', from_cache: false });
+      expect(upstream.requests).toHaveLength(1);
+      expect(upstream.requests[0]!.url).toBe('/v1/chat/completions');
+      expect(upstream.requests[0]!.headers.authorization).toBe(`Bearer ${TEST_API_KEY}`);
+
+      const cached = await localApp.inject({
+        method: 'POST',
+        url: '/api/insights/weekly-report/ai',
+        headers: { [DASHBOARD_USER_HEADER]: 'alice' },
+        payload: {},
+      });
+      expect((JSON.parse(cached.body) as { data: WeeklyReportResponse }).data.ai).toMatchObject({
+        status: 'generated',
+        from_cache: true,
+      });
+      expect(upstream.requests).toHaveLength(1);
+    } finally {
+      await localApp.close();
+      await upstream.close();
+    }
+  });
+
+  it('白名单内本机 http 模型地址支持 Anthropic 协议端到端生成', async () => {
+    const upstream = await startMockUpstream((_req, res) =>
+      sendJson(res, 200, anthropicContent(VALID_MODEL_JSON)),
+    );
+    const port = new URL(upstream.baseUrl).port;
+    const localApp = buildEnvApp({
+      ...TEST_ENV,
+      [AI_LOCAL_MODEL_ENDPOINTS_ENV]: `http://127.0.0.1:${port}/anthropic`,
+    });
+    await localApp.ready();
+    try {
+      const saved = await localApp.inject({
+        method: 'PUT',
+        url: '/api/insights/ai-config',
+        headers: { [DASHBOARD_USER_HEADER]: 'alice' },
+        payload: {
+          provider: 'anthropic',
+          base_url: `${upstream.baseUrl}/anthropic/`,
+          model: 'local-model',
+          api_key: TEST_API_KEY,
+        },
+      });
+      expect(saved.statusCode).toBe(200);
+      expect((JSON.parse(saved.body) as { data: AiModelConfigView }).data.base_url).toBe(
+        `${upstream.baseUrl}/anthropic`,
+      );
+
+      const generated = await localApp.inject({
+        method: 'POST',
+        url: '/api/insights/weekly-report/ai',
+        headers: { [DASHBOARD_USER_HEADER]: 'alice' },
+        payload: {},
+      });
+      expect(generated.statusCode).toBe(200);
+      const data = (JSON.parse(generated.body) as { data: WeeklyReportResponse }).data;
+      expect(data.ai).toMatchObject({ status: 'generated', from_cache: false });
+      expect(upstream.requests).toHaveLength(1);
+      expect(upstream.requests[0]!.url).toBe('/anthropic/v1/messages');
+      expect(upstream.requests[0]!.headers['x-api-key']).toBe(TEST_API_KEY);
+      expect(upstream.requests[0]!.headers.authorization).toBeUndefined();
+    } finally {
+      await localApp.close();
+      await upstream.close();
+    }
+  });
+
+  it('本机模型连接失败时保留基础周报并提示云端限制，服务恢复后重试成功', async () => {
+    const probe = await startMockUpstream((_req, res) => sendJson(res, 200, {}));
+    const port = Number(new URL(probe.baseUrl).port);
+    await probe.close();
+
+    const localApp = buildEnvApp({
+      ...TEST_ENV,
+      [AI_LOCAL_MODEL_ENDPOINTS_ENV]: `http://127.0.0.1:${port}/v1`,
+    });
+    await localApp.ready();
+    try {
+      const saved = await localApp.inject({
+        method: 'PUT',
+        url: '/api/insights/ai-config',
+        headers: { [DASHBOARD_USER_HEADER]: 'alice' },
+        payload: {
+          provider: 'openai',
+          base_url: `http://127.0.0.1:${port}/v1`,
+          model: 'local-model',
+          api_key: TEST_API_KEY,
+        },
+      });
+      expect(saved.statusCode).toBe(200);
+
+      const failed = await localApp.inject({
+        method: 'POST',
+        url: '/api/insights/weekly-report/ai',
+        headers: { [DASHBOARD_USER_HEADER]: 'alice' },
+        payload: {},
+      });
+      expect(failed.statusCode).toBe(200);
+      const failedData = (JSON.parse(failed.body) as { data: WeeklyReportResponse }).data;
+      expect(failedData.ai.status).toBe('offline');
+      expect(failedData.ai.message).toContain('连接本机模型服务失败');
+      expect(failedData.ai.message).toContain('云端');
+      expect(failedData.ai.message).toContain('基础周报');
+      expect(failedData.ai.suggestions).toEqual([]);
+      expect(failedData.sections.achievements).toHaveLength(9);
+
+      const upstream = await startMockUpstream(
+        (_req, res) => sendJson(res, 200, openAiContent(VALID_MODEL_JSON)),
+        port,
+      );
+      try {
+        const retried = await localApp.inject({
+          method: 'POST',
+          url: '/api/insights/weekly-report/ai',
+          headers: { [DASHBOARD_USER_HEADER]: 'alice' },
+          payload: {},
+        });
+        expect(retried.statusCode).toBe(200);
+        const retriedData = (JSON.parse(retried.body) as { data: WeeklyReportResponse }).data;
+        expect(retriedData.ai).toMatchObject({ status: 'generated', from_cache: false });
+        expect(upstream.requests).toHaveLength(1);
+        expect(upstream.requests[0]!.url).toBe('/v1/chat/completions');
+      } finally {
+        await upstream.close();
+      }
+    } finally {
+      await localApp.close();
+    }
+  });
+
+  it('未配置白名单的默认策略仍拒绝本机与元数据地址，已保存的本机配置提示需服务端白名单', async () => {
+    const upstream = await startMockUpstream((_req, res) =>
+      sendJson(res, 200, openAiContent(VALID_MODEL_JSON)),
+    );
+    const port = new URL(upstream.baseUrl).port;
+    try {
+      const strictApp = buildEnvApp(TEST_ENV);
+      await strictApp.ready();
+      try {
+        const rejectedLocal = await strictApp.inject({
+          method: 'PUT',
+          url: '/api/insights/ai-config',
+          headers: { [DASHBOARD_USER_HEADER]: 'alice' },
+          payload: {
+            provider: 'openai',
+            base_url: `http://127.0.0.1:${port}/v1`,
+            model: 'local-model',
+            api_key: TEST_API_KEY,
+          },
+        });
+        expect(rejectedLocal.statusCode).toBe(400);
+        expect(JSON.parse(rejectedLocal.body).error.message).toContain('AI_LOCAL_MODEL_ENDPOINTS');
+
+        const rejectedMetadata = await strictApp.inject({
+          method: 'PUT',
+          url: '/api/insights/ai-config',
+          headers: { [DASHBOARD_USER_HEADER]: 'alice' },
+          payload: {
+            provider: 'openai',
+            base_url: 'http://169.254.169.254/latest',
+            model: 'gpt-test',
+            api_key: TEST_API_KEY,
+          },
+        });
+        expect(rejectedMetadata.statusCode).toBe(400);
+        expect(JSON.parse(rejectedMetadata.body).error.message).toContain('模型服务地址不符合要求');
+      } finally {
+        await strictApp.close();
+      }
+
+      // 通过配置了白名单的实例保存本机地址，再用默认严格策略实例尝试生成
+      const localApp = buildEnvApp({
+        ...TEST_ENV,
+        [AI_LOCAL_MODEL_ENDPOINTS_ENV]: `http://127.0.0.1:${port}/v1`,
+      });
+      await localApp.ready();
+      try {
+        const saved = await localApp.inject({
+          method: 'PUT',
+          url: '/api/insights/ai-config',
+          headers: { [DASHBOARD_USER_HEADER]: 'alice' },
+          payload: {
+            provider: 'openai',
+            base_url: `${upstream.baseUrl}/v1`,
+            model: 'local-model',
+            api_key: TEST_API_KEY,
+          },
+        });
+        expect(saved.statusCode).toBe(200);
+      } finally {
+        await localApp.close();
+      }
+
+      const strictAgain = buildEnvApp(TEST_ENV);
+      await strictAgain.ready();
+      try {
+        const denied = await strictAgain.inject({
+          method: 'POST',
+          url: '/api/insights/weekly-report/ai',
+          headers: { [DASHBOARD_USER_HEADER]: 'alice' },
+          payload: {},
+        });
+        expect(denied.statusCode).toBe(200);
+        const data = (JSON.parse(denied.body) as { data: WeeklyReportResponse }).data;
+        expect(data.ai.status).toBe('offline');
+        expect(data.ai.message).toContain('AI_LOCAL_MODEL_ENDPOINTS');
+        expect(data.ai.message).toContain('云端');
+        expect(data.ai.message).toContain('基础周报');
+        expect(data.sections.achievements).toHaveLength(9);
+      } finally {
+        await strictAgain.close();
+      }
+      expect(upstream.requests).toHaveLength(0);
     } finally {
       await upstream.close();
     }

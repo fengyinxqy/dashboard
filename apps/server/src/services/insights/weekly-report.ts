@@ -968,6 +968,9 @@ export interface GenerateWeeklyAiOptions extends BuildWeeklyInput {
   providerTimeoutMs?: number;
 }
 
+const LOCAL_DESTINATION_BLOCKED_MESSAGE =
+  '模型地址指向本机回环地址（如 127.0.0.1），但当前服务端未启用本机模型访问；云端部署的后端无法通过回环地址访问你电脑上的模型服务。若后端与模型同机，请在服务端配置 AI_LOCAL_MODEL_ENDPOINTS 白名单后重试。已保留基础周报。';
+
 /** 将模型通道错误转为可操作提示，基础周报始终保留 */
 export function describeWeeklyAiChannelError(error: unknown, timeoutMs: number): string {
   const timeoutHint = `AI 解读通道暂不可用（离线或请求失败，${Math.round(timeoutMs / 1000)}s 超时），已保留基础周报。`;
@@ -980,15 +983,32 @@ export function describeWeeklyAiChannelError(error: unknown, timeoutMs: number):
       case 'http_error':
         return `AI 通道返回错误（HTTP ${error.statusCode ?? '未知'}），请到模型设置检查地址、协议与模型 ID。已保留基础周报。`;
       case 'timeout':
-        return `AI 通道请求超时（${Math.round(timeoutMs / 1000)}s），已保留基础周报；可稍后重试。`;
+        return error.loopbackTarget
+          ? `本机模型服务请求超时（${Math.round(timeoutMs / 1000)}s），请确认本机模型服务运行正常后重试；已保留基础周报。`
+          : `AI 通道请求超时（${Math.round(timeoutMs / 1000)}s），已保留基础周报；可稍后重试。`;
       case 'redirect_blocked':
         return 'AI 通道返回重定向，出于安全考虑不跟随重定向；请到模型设置填写最终模型地址。已保留基础周报。';
-      case 'invalid_destination':
-        return `模型地址不符合安全要求或无法解析（请使用公网 HTTPS 地址），请到模型设置检查。已保留基础周报。`;
+      case 'invalid_destination': {
+        const code = error.destinationCode;
+        const blockedAsLoopback =
+          code === 'blocked_loopback' ||
+          (error.loopbackTarget === true &&
+            (code === 'blocked_address' || code === 'blocked_host' || code === 'unsupported_scheme'));
+        if (blockedAsLoopback) return LOCAL_DESTINATION_BLOCKED_MESSAGE;
+        if (code === 'dns_failed') {
+          return '无法解析模型服务域名，请检查模型地址与网络后重试。已保留基础周报。';
+        }
+        if (code === 'unsupported_scheme') {
+          return '模型地址被安全策略拦截（仅允许公网 HTTPS 地址；本机模型需服务端配置 AI_LOCAL_MODEL_ENDPOINTS 白名单），请到模型设置检查。已保留基础周报。';
+        }
+        return '模型地址不符合安全要求或无法解析（请使用公网 HTTPS 地址），请到模型设置检查。已保留基础周报。';
+      }
       case 'config_error':
         return '已保存的模型配置无法使用（API Key 解密失败或缺少加密密钥），请到模型设置重新保存 API Key。已保留基础周报。';
       case 'network':
-        return '无法连接 AI 通道（网络或 DNS 失败），请检查模型地址与网络后重试。已保留基础周报。';
+        return error.loopbackTarget
+          ? '连接本机模型服务失败（地址已被服务端白名单放行，但连接失败），请确认本机模型服务已启动且端口与模型设置一致；云端部署的后端也无法通过回环地址访问你电脑上的模型服务。已保留基础周报。'
+          : '无法连接 AI 通道（网络或 DNS 失败），请检查模型地址与网络后重试。已保留基础周报。';
       case 'invalid_response':
         return 'AI 通道返回的响应无法解析，请核对模型设置中的协议与模型 ID 是否匹配。已保留基础周报。';
     }

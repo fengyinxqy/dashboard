@@ -4,10 +4,12 @@ import { WEEKLY_ACTION_IDS, WEEKLY_ACTION_PRESETS, type AiProvider } from '@dash
 import { AiSecretError, decryptAiApiKey } from './ai-crypto';
 import {
   AiDestinationError,
-  DEFAULT_AI_SECURITY_POLICY,
   buildAiEndpointUrl,
+  createAiSecurityPolicy,
+  isLoopbackHostname,
   normalizeAiBaseUrl,
   resolveAllowedAiAddresses,
+  type AiDestinationErrorCode,
   type AiSecurityPolicy,
   type NormalizedAiBaseUrl,
 } from './ai-url';
@@ -30,16 +32,32 @@ export type WeeklyAiChannelErrorKind =
   | 'invalid_response'
   | 'config_error';
 
+export interface WeeklyAiChannelErrorOptions {
+  statusCode?: number;
+  /** 地址校验失败时的细分类别（invalid_destination 专用） */
+  destinationCode?: AiDestinationErrorCode;
+  /** 目标主机名（若可得），用于区分本机回环与其他目标 */
+  hostname?: string;
+  /** 请求目标是否为本机回环地址（用于区分“地址被拦截”与“连接失败”的提示） */
+  loopbackTarget?: boolean;
+}
+
 /** 模型通道错误：携带可分类的 kind，由上层转为可操作提示，绝不含 API Key 明文 */
 export class WeeklyAiChannelError extends Error {
   readonly kind: WeeklyAiChannelErrorKind;
   readonly statusCode?: number;
+  readonly destinationCode?: AiDestinationErrorCode;
+  readonly hostname?: string;
+  readonly loopbackTarget?: boolean;
 
-  constructor(kind: WeeklyAiChannelErrorKind, message: string, options?: { statusCode?: number }) {
+  constructor(kind: WeeklyAiChannelErrorKind, message: string, options?: WeeklyAiChannelErrorOptions) {
     super(message);
     this.name = 'WeeklyAiChannelError';
     this.kind = kind;
     this.statusCode = options?.statusCode;
+    this.destinationCode = options?.destinationCode;
+    this.hostname = options?.hostname;
+    this.loopbackTarget = options?.loopbackTarget;
   }
 }
 
@@ -142,6 +160,7 @@ interface SendJsonRequestOptions {
   body: string;
   timeoutMs: number;
   maxResponseBytes: number;
+  loopbackTarget: boolean;
 }
 
 function sendJsonRequest(options: SendJsonRequestOptions): Promise<JsonResponse> {
@@ -214,16 +233,27 @@ function sendJsonRequest(options: SendJsonRequestOptions): Promise<JsonResponse>
         finish(null, { statusCode, body: Buffer.concat(chunks).toString('utf8') });
       });
       res.on('error', () => {
-        finish(new WeeklyAiChannelError('network', '读取上游响应失败', { statusCode }));
+        finish(
+          new WeeklyAiChannelError('network', '读取上游响应失败', {
+            statusCode,
+            loopbackTarget: options.loopbackTarget,
+          }),
+        );
       });
     });
 
     req.on('error', () => {
-      finish(new WeeklyAiChannelError('network', '无法连接上游模型服务'));
+      finish(
+        new WeeklyAiChannelError('network', '无法连接上游模型服务', {
+          loopbackTarget: options.loopbackTarget,
+        }),
+      );
     });
     timer = setTimeout(() => {
       finish(
-        new WeeklyAiChannelError('timeout', `上游请求超时（${Math.round(options.timeoutMs / 1000)}s）`),
+        new WeeklyAiChannelError('timeout', `上游请求超时（${Math.round(options.timeoutMs / 1000)}s）`, {
+          loopbackTarget: options.loopbackTarget,
+        }),
       );
       req.destroy();
     }, options.timeoutMs);
@@ -349,7 +379,7 @@ export function createModelWeeklyAiChannel(options: WeeklyAiModelChannelOptions)
     name: `model:${config.provider}:${config.model}`,
     async generate(input: WeeklyAiInput): Promise<unknown> {
       const env = options.env ?? process.env;
-      const policy = options.policy ?? DEFAULT_AI_SECURITY_POLICY;
+      const policy = options.policy ?? createAiSecurityPolicy(env);
 
       let apiKey: string;
       try {
@@ -365,10 +395,17 @@ export function createModelWeeklyAiChannel(options: WeeklyAiModelChannelOptions)
       let addresses: string[];
       try {
         normalized = normalizeAiBaseUrl(config.baseUrl, policy);
-        addresses = await resolveAllowedAiAddresses(normalized.hostname, policy);
+        addresses = await resolveAllowedAiAddresses(normalized.hostname, policy, {
+          protocol: normalized.protocol,
+          port: normalized.port,
+        });
       } catch (error) {
         const message = error instanceof AiDestinationError ? error.message : '模型服务地址无效';
-        throw new WeeklyAiChannelError('invalid_destination', message);
+        const hostname = error instanceof AiDestinationError ? error.hostname : undefined;
+        throw new WeeklyAiChannelError('invalid_destination', message, {
+          ...(error instanceof AiDestinationError ? { destinationCode: error.code } : {}),
+          ...(hostname !== undefined ? { hostname, loopbackTarget: isLoopbackHostname(hostname) } : {}),
+        });
       }
 
       const endpoint = buildAiEndpointUrl(config.provider, normalized);
@@ -382,6 +419,7 @@ export function createModelWeeklyAiChannel(options: WeeklyAiModelChannelOptions)
         body,
         timeoutMs,
         maxResponseBytes,
+        loopbackTarget: isLoopbackHostname(normalized.hostname),
       });
       assertSuccessStatus(response);
       const payload = parseJsonBody(response.body);

@@ -28,7 +28,7 @@ npm test             # 服务端单元/接口测试（Vitest）
 npm run typecheck    # TypeScript 严格类型检查
 ```
 
-环境变量：`PORT`（默认 `3001`）、`HOST`（默认 `127.0.0.1`）、`DATA_DIR`（默认仓库根 `data/`）、`LOG_LEVEL`（默认 `info`）、`DATABASE_URL`（可选，设置后改用 PostgreSQL/Neon 存储）、`AI_CONFIG_ENCRYPTION_KEY`（至少 16 个字符；保存/读取周报 AI 模型 API Key 时必需，未配置时保存返回 `503 SERVICE_UNAVAILABLE`，不会降级为明文存储）。本地开发可写入仓库根目录 `.env`，启动时自动加载（见「本地环境变量（.env）」）。
+环境变量：`PORT`（默认 `3001`）、`HOST`（默认 `127.0.0.1`）、`DATA_DIR`（默认仓库根 `data/`）、`LOG_LEVEL`（默认 `info`）、`DATABASE_URL`（可选，设置后改用 PostgreSQL/Neon 存储）、`AI_CONFIG_ENCRYPTION_KEY`（至少 16 个字符；保存/读取周报 AI 模型 API Key 时必需，未配置时保存返回 `503 SERVICE_UNAVAILABLE`，不会降级为明文存储）、`AI_LOCAL_MODEL_ENDPOINTS`（可选，可信本地运行时允许访问的本机模型端点白名单，见「本机模型服务（仅可信本地运行）」）。本地开发可写入仓库根目录 `.env`，启动时自动加载（见「本地环境变量（.env）」）。
 
 生产形态下服务端同时托管 `/api` 与 `apps/web/dist`，非 `/api` 的 GET 请求回退到 `index.html`。
 
@@ -126,6 +126,25 @@ npm run deps:ensure
 - 不跟随任何重定向（3xx 直接拒绝并提示），响应体上限 1 MiB，单次请求 15 秒超时；错误分类为鉴权失败（401/403）、限流（429）、HTTP 错误、超时、网络、重定向、目标地址不合规、响应无法解析、配置不可用，并转为可操作提示，均保留基础周报。
 - 提示词只发送周报聚合指标快照（不含任务标题、笔记、复盘原文等私密内容）；模型输出仍经过既有行动枚举与数值证据严格校验，无法解析为合法 JSON 时判定 `validation_failed`。
 - 周报 AI 通道名称为 `model:<provider>:<model>`，每次请求按当前用户最新配置动态解析；配置变更或清除后不会复用旧缓存。
+
+### 本机模型服务（仅可信本地运行）
+
+默认服务端只允许公网 `https://` 上游。后端与模型服务运行在同一台机器时（例如本地 Ollama、LM Studio 或自建兼容服务），通过环境变量 `AI_LOCAL_MODEL_ENDPOINTS` 显式开启受控本机端点白名单：
+
+```bash
+# 仓库根目录 .env（或进程环境变量）；多个端点用逗号分隔
+AI_LOCAL_MODEL_ENDPOINTS=http://127.0.0.1:11434/v1
+```
+
+- **白名单规则**：仅接受回环 IP 字面量（`127.0.0.1` 或 `[::1]`）且必须带显式端口；解析失败的条目直接忽略（fail closed）。放行按 `scheme + 主机 + 端口` 精确匹配，同一主机的其他端口、`localhost` 别名、内网 IP 与元数据地址（如 `169.254.169.254`）仍被拒绝，不会开放任意本机端口。
+- **生效范围**：设置/保存（`PUT /api/insights/ai-config`）、生成与重试（`POST /api/insights/weekly-report/ai`）均可使用白名单内 `http://127.0.0.1:<端口>/v1` 等 Base URL，OpenAI Chat Completions 与 Anthropic Messages 两种协议均兼容。未配置该变量时保持严格公网 HTTPS 校验。启动日志会打印已启用的白名单 origin。
+- **安全边界**：仍禁止跟随重定向；请求前校验目标地址并固定连接到已校验 IP；API Key 仍 AES-256-GCM 加密落库，修改协议或地址必须重填 Key（旧 Key 不会发往新地址）。
+- **错误提示**：区分「地址被安全策略拦截」与「连接失败」——被拦截时会说明当前服务端未开启本机访问、云端后端无法通过回环地址访问用户电脑，以及需在服务端配置 `AI_LOCAL_MODEL_ENDPOINTS`；已放行但连不上时提示检查本机模型服务是否启动、端口是否一致。两种情况都保留基础周报。
+- **可复制的配置示例**（前端「模型设置」中也已提供本机示例按钮）：
+  - OpenAI 兼容（Ollama / LM Studio 等）：协议 `openai`，Base URL `http://127.0.0.1:11434/v1`，模型 ID 填本机实际模型名，API Key 可填任意非空本地占位值（如 `local-key`，仍会被加密存储）；服务端请求 `http://127.0.0.1:11434/v1/chat/completions`。
+  - Anthropic 兼容：协议 `anthropic`，Base URL `http://127.0.0.1:11434/v1`，模型 ID 填本机实际模型名；服务端请求 `http://127.0.0.1:11434/v1/messages`。
+- **使用步骤**：在仓库根目录 `.env` 写入 `AI_CONFIG_ENCRYPTION_KEY` 与 `AI_LOCAL_MODEL_ENDPOINTS` → 启动本机模型服务 → 重启后端（`.env` 修改需重启）→ 前端打开周报「模型设置」选择本机示例或手动填写 → 保存后触发 AI 解读或点击重试。若模型改换了端口，需同步更新白名单并重启后端。
+- **云端部署注意**：Vercel 等云端环境不要配置该变量；后端运行在云端时 `127.0.0.1` 指向云主机自身，无法访问你本地电脑，请改用公网 HTTPS 模型地址。
 
 ## 分支清理
 

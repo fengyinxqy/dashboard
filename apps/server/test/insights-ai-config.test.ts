@@ -1,10 +1,11 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AiModelConfigView, WeeklyReportResponse } from '@dashboard/shared';
 import { buildApp } from '../src/app';
 import { openDb, type Db } from '../src/db';
@@ -528,6 +529,57 @@ describe('模型通道协议适配器（真实 HTTP 请求模拟上游）', () =
       expect(upstream.requests[0]!.url).toBe('/chat/completions');
       expect(upstream.requests[0]!.headers.authorization).toBe(`Bearer ${TEST_API_KEY}`);
     } finally {
+      await upstream.close();
+    }
+  });
+
+  it('公网解析下真实适配器向 /chat/completions 发送 POST，并固定连接已校验公网 IP', async () => {
+    const upstream = await startMockUpstream((_req, res) => sendJson(res, 200, openAiContent(VALID_MODEL_JSON)));
+    const upstreamPort = Number(new URL(upstream.baseUrl).port);
+    const publicPolicy: AiSecurityPolicy = {
+      allowPrivateHosts: false,
+      allowHttp: false,
+      resolveHost: async () => ['3.173.21.63', '2600:9000:2715:0:3d00:c8:4:9d02'],
+    };
+    const capturedOptions: https.RequestOptions[] = [];
+    // 严格公网策略下连接固定到公网 IP，测试机无法监听公网地址，因此仅将传输层目标指向本地模拟上游
+    const requestSpy = vi
+      .spyOn(https, 'request')
+      .mockImplementation(((options: https.RequestOptions, callback?: (res: http.IncomingMessage) => void) => {
+        capturedOptions.push(options);
+        return http.request({ ...options, host: '127.0.0.1', port: upstreamPort }, callback);
+      }) as typeof https.request);
+    try {
+      const channel = createModelWeeklyAiChannel({
+        config: {
+          provider: 'openai',
+          baseUrl: 'https://api.deepseek.com',
+          model: 'deepseek-flash',
+          apiKeyCiphertext: await encryptedKey(),
+        },
+        env: TEST_ENV,
+        policy: publicPolicy,
+      });
+      const output = await channel.generate(SAMPLE_INPUT);
+      expect(output).toEqual(JSON.parse(VALID_MODEL_JSON));
+
+      expect(capturedOptions).toHaveLength(1);
+      expect(capturedOptions[0]).toMatchObject({
+        host: '3.173.21.63',
+        port: 443,
+        path: '/chat/completions',
+        method: 'POST',
+        servername: 'api.deepseek.com',
+      });
+
+      expect(upstream.requests).toHaveLength(1);
+      const request = upstream.requests[0]!;
+      expect(request.method).toBe('POST');
+      expect(request.url).toBe('/chat/completions');
+      expect(request.headers.host).toBe('api.deepseek.com');
+      expect(request.headers.authorization).toBe(`Bearer ${TEST_API_KEY}`);
+    } finally {
+      requestSpy.mockRestore();
       await upstream.close();
     }
   });
@@ -2199,6 +2251,106 @@ describe('AI 配置 HTTP 接口与周报真实通道联调', () => {
       expect(upstream.requests).toHaveLength(0);
     } finally {
       await upstream.close();
+    }
+  });
+
+  it('DeepSeek 官方地址可保存并读回；运行期 DNS 被改写时未发起上游请求，保留基础周报并返回诊断提示', async () => {
+    let resolveCalls = 0;
+    const hijackedPolicy: AiSecurityPolicy = {
+      allowPrivateHosts: false,
+      allowHttp: false,
+      resolveHost: async () => {
+        resolveCalls += 1;
+        return ['198.18.0.5'];
+      },
+    };
+    const appWithPolicy = buildApp({
+      db: env.db,
+      dataDir: env.dataDir,
+      dispatcher: guards.dispatcher,
+      bridge: guards.bridge,
+      aiConfigEnv: TEST_ENV,
+      aiSecurityPolicy: hijackedPolicy,
+      now: () => NOW_MS,
+    });
+    await appWithPolicy.ready();
+    const requestSpy = vi.spyOn(https, 'request');
+    try {
+      const saved = await appWithPolicy.inject({
+        method: 'PUT',
+        url: '/api/insights/ai-config',
+        headers: { [DASHBOARD_USER_HEADER]: 'alice' },
+        payload: {
+          provider: 'openai',
+          base_url: 'https://api.deepseek.com/',
+          model: 'deepseek-flash',
+          api_key: TEST_API_KEY,
+        },
+      });
+      expect(saved.statusCode).toBe(200);
+      const savedView = (JSON.parse(saved.body) as { data: AiModelConfigView }).data;
+      expect(savedView).toMatchObject({
+        configured: true,
+        provider: 'openai',
+        base_url: 'https://api.deepseek.com',
+        model: 'deepseek-flash',
+        api_key_configured: true,
+        api_key_mask: '••••••••',
+      });
+      expect(saved.body).not.toContain(TEST_API_KEY);
+
+      const read = await appWithPolicy.inject({
+        method: 'GET',
+        url: '/api/insights/ai-config',
+        headers: { [DASHBOARD_USER_HEADER]: 'alice' },
+      });
+      expect(read.statusCode).toBe(200);
+      expect((JSON.parse(read.body) as { data: AiModelConfigView }).data).toMatchObject({
+        configured: true,
+        provider: 'openai',
+        base_url: 'https://api.deepseek.com',
+        model: 'deepseek-flash',
+        api_key_mask: '••••••••',
+      });
+      expect(read.body).not.toContain(TEST_API_KEY);
+      expect(requestSpy).not.toHaveBeenCalled();
+
+      const opened = await appWithPolicy.inject({
+        method: 'GET',
+        url: '/api/insights/weekly-report',
+        headers: { [DASHBOARD_USER_HEADER]: 'alice' },
+      });
+      expect((JSON.parse(opened.body) as { data: WeeklyReportResponse }).data.ai.channel).toMatchObject({
+        configured: true,
+        name: 'model:openai:deepseek-flash',
+      });
+
+      const generated = await appWithPolicy.inject({
+        method: 'POST',
+        url: '/api/insights/weekly-report/ai',
+        headers: { [DASHBOARD_USER_HEADER]: 'alice' },
+        payload: {},
+      });
+      expect(generated.statusCode).toBe(200);
+      const data = (JSON.parse(generated.body) as { data: WeeklyReportResponse }).data;
+      expect(resolveCalls).toBe(1);
+      expect(requestSpy).not.toHaveBeenCalled();
+      expect(data.ai.status).toBe('offline');
+      expect(data.ai.message).toContain('DNS 解析返回了内网或保留地址（198.18.0.5）');
+      expect(data.ai.message).toContain('nslookup api.deepseek.com');
+      expect(data.ai.message).toContain('基础周报');
+      expect(data.ai.message).not.toContain('模型地址不符合安全要求或无法解析');
+      expect(data.ai.message).not.toContain('AI_LOCAL_MODEL_ENDPOINTS');
+      expect(data.ai.suggestions).toEqual([]);
+      expect(data.sections.achievements).toHaveLength(9);
+
+      const cached = await env.db
+        .prepare<{ count: number }>('SELECT COUNT(*) AS count FROM weekly_reports')
+        .get();
+      expect(cached?.count).toBe(0);
+    } finally {
+      requestSpy.mockRestore();
+      await appWithPolicy.close();
     }
   });
 });

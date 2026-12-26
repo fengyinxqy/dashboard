@@ -15,12 +15,19 @@ export class AiDestinationError extends Error {
   readonly code: AiDestinationErrorCode;
   /** 校验失败时已解析出的主机名（若可得），用于区分本机回环地址与其他被拦截地址 */
   readonly hostname?: string;
+  /** 域名解析到内网/保留地址时，命中的解析结果（区别于 IP 字面量，便于定位 DNS / 代理改写） */
+  readonly blockedAddresses?: readonly string[];
 
-  constructor(code: AiDestinationErrorCode, message: string, options?: { hostname?: string }) {
+  constructor(
+    code: AiDestinationErrorCode,
+    message: string,
+    options?: { hostname?: string; blockedAddresses?: readonly string[] },
+  ) {
     super(message);
     this.name = 'AiDestinationError';
     this.code = code;
     this.hostname = options?.hostname;
+    this.blockedAddresses = options?.blockedAddresses;
   }
 }
 
@@ -486,12 +493,12 @@ export async function resolveAllowedAiAddresses(
     throw new AiDestinationError('dns_failed', '无法解析模型服务域名，请检查地址与网络', { hostname });
   }
   if (!policy.allowPrivateHosts) {
-    for (const address of valid) {
-      if (!isPublicIpAddress(address)) {
-        throw new AiDestinationError('blocked_address', '模型服务域名解析到内网、本机或保留地址，已拒绝请求', {
-          hostname,
-        });
-      }
+    const blockedAddresses = valid.filter((address) => !isPublicIpAddress(address));
+    if (blockedAddresses.length > 0) {
+      throw new AiDestinationError('blocked_address', '模型服务域名解析到内网、本机或保留地址，已拒绝请求', {
+        hostname,
+        blockedAddresses,
+      });
     }
   }
   return valid;

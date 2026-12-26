@@ -40,6 +40,8 @@ export interface WeeklyAiChannelErrorOptions {
   hostname?: string;
   /** 请求目标是否为本机回环地址（用于区分“地址被拦截”与“连接失败”的提示） */
   loopbackTarget?: boolean;
+  /** 域名解析到内网/保留地址时，命中的解析结果（用于区分 IP 字面量与 DNS / 代理改写） */
+  blockedAddresses?: readonly string[];
 }
 
 /** 模型通道错误：携带可分类的 kind，由上层转为可操作提示，绝不含 API Key 明文 */
@@ -49,6 +51,7 @@ export class WeeklyAiChannelError extends Error {
   readonly destinationCode?: AiDestinationErrorCode;
   readonly hostname?: string;
   readonly loopbackTarget?: boolean;
+  readonly blockedAddresses?: readonly string[];
 
   constructor(kind: WeeklyAiChannelErrorKind, message: string, options?: WeeklyAiChannelErrorOptions) {
     super(message);
@@ -58,6 +61,7 @@ export class WeeklyAiChannelError extends Error {
     this.destinationCode = options?.destinationCode;
     this.hostname = options?.hostname;
     this.loopbackTarget = options?.loopbackTarget;
+    this.blockedAddresses = options?.blockedAddresses;
   }
 }
 
@@ -405,6 +409,9 @@ export function createModelWeeklyAiChannel(options: WeeklyAiModelChannelOptions)
         throw new WeeklyAiChannelError('invalid_destination', message, {
           ...(error instanceof AiDestinationError ? { destinationCode: error.code } : {}),
           ...(hostname !== undefined ? { hostname, loopbackTarget: isLoopbackHostname(hostname) } : {}),
+          ...(error instanceof AiDestinationError && error.blockedAddresses
+            ? { blockedAddresses: error.blockedAddresses }
+            : {}),
         });
       }
 

@@ -5,6 +5,8 @@ import type {
   AiDelegationStatus,
   AiDelegationStatusCounts,
   AiDelegationSyncResult,
+  AiModelConfigSaveInput,
+  AiModelConfigView,
   AssigneeType,
   CarryoverAction,
   Countdown,
@@ -259,6 +261,28 @@ export const api = {
     return request<WeeklyReportResponse>('/api/insights/weekly-report/ai', {
       method: 'POST',
       body: JSON.stringify(input ?? {}),
+      ...(signal ? { signal } : {}),
+    });
+  },
+  getInsightsAiConfig(signal?: AbortSignal): Promise<AiModelConfigView> {
+    return request<AiModelConfigView>(
+      '/api/insights/ai-config',
+      signal ? { signal } : undefined,
+    );
+  },
+  saveInsightsAiConfig(
+    input: AiModelConfigSaveInput,
+    signal?: AbortSignal,
+  ): Promise<AiModelConfigView> {
+    return request<AiModelConfigView>('/api/insights/ai-config', {
+      method: 'PUT',
+      body: JSON.stringify(input),
+      ...(signal ? { signal } : {}),
+    });
+  },
+  deleteInsightsAiConfig(signal?: AbortSignal): Promise<AiModelConfigView> {
+    return request<AiModelConfigView>('/api/insights/ai-config', {
+      method: 'DELETE',
       ...(signal ? { signal } : {}),
     });
   },

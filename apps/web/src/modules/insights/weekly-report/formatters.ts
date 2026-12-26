@@ -205,12 +205,12 @@ export function getAiStatusPresentation(
       return {
         status: 'no_authorization',
         badgeText: '无可用授权通道',
-        toggleSummary: 'AI 解读（无授权）',
+        toggleSummary: 'AI 解读（未配置）',
         tagType: 'default',
         alertType: 'info',
         canTrigger: false,
         actionLabel: '未配置通道',
-        helperText: '未配置可用的 AI 解读授权通道（现有鉴权与派单通道不会用于解读），上方基础周报完整保留且离线可读。',
+        helperText: '请点击周报旁的「模型设置」填写模型地址、模型 ID 与 API Key（支持 OpenAI / Anthropic 协议及 DeepSeek），上方基础周报完整保留且离线可读。',
       };
     case 'insufficient_data':
       return {
@@ -226,13 +226,13 @@ export function getAiStatusPresentation(
     case 'offline':
       return {
         status: 'offline',
-        badgeText: 'AI 通道离线',
+        badgeText: 'AI 通道不可用',
         toggleSummary: 'AI 解读（暂不可用）',
         tagType: 'warning',
         alertType: 'warning',
         canTrigger: true,
         actionLabel: '重试生成 AI 解读',
-        helperText: 'AI 通道当前离线或超时（15s），已保留基础周报。网络或通道恢复后可再次手动触发。',
+        helperText: '上方基础周报已完整保留。可按上方提示检查「模型设置」中的协议、地址、模型 ID 与 API Key，或在网络恢复后点击重试。',
       };
     case 'validation_failed':
       return {

@@ -18,6 +18,7 @@ import {
   Lock,
   RefreshCw,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   TrendingUp,
 } from 'lucide-vue-next';
@@ -25,6 +26,7 @@ import { NAlert, NButton, NSkeleton, NTag } from 'naive-ui';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { InsightsModuleContext } from '@/modules/insights/registry';
 import { describeComparisonReasons } from '@/utils/insights';
+import AiModelConfigModal from './AiModelConfigModal.vue';
 import {
   describeNullReason,
   formatGeneratedAt,
@@ -35,6 +37,7 @@ import {
   getAiStatusPresentation,
   mondayOfYmd,
 } from './formatters';
+import { formatAiChannelDisplay } from './useAiModelConfig';
 import { createWeeklyReportController } from './useWeeklyReport';
 import WeeklySuggestionCard from './WeeklySuggestionCard.vue';
 
@@ -71,6 +74,7 @@ const controller = createWeeklyReportController({
 });
 
 const allEvidenceExpanded = ref<boolean | null>(null);
+const configModalOpen = ref(false);
 
 const report = controller.report;
 const loading = controller.loading;
@@ -85,6 +89,8 @@ const recordedDays = computed(() => report.value?.period.facts.recorded_days ?? 
 const isEmptyWeek = computed(() => report.value?.period.facts.unknown_reason === 'no_recorded_days');
 
 const aiPresentation = computed(() => getAiStatusPresentation(ai.value, recordedDays.value));
+const isChannelConfigured = computed(() => Boolean(ai.value?.channel.configured));
+const channelDisplayName = computed(() => formatAiChannelDisplay(ai.value?.channel.name));
 
 const achievementMap = computed(() => {
   const map = new Map<WeeklyMetricKey, WeeklyReportMetricSnapshot>();
@@ -213,6 +219,15 @@ function handleJumpCoverageWeek(): void {
   void controller.goToDateWeek(report.value.coverage_end);
 }
 
+function handleOpenConfigModal(): void {
+  configModalOpen.value = true;
+}
+
+function handleModelConfigChanged(): void {
+  // 配置保存/清除后仅通过 GET 刷新自然周状态与通道信息，绝不自动触发推理
+  void controller.invalidateCacheAndReload();
+}
+
 watch(
   () => controller.report.value,
   (loaded) => {
@@ -325,6 +340,24 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="tools">
+        <NButton
+          size="small"
+          :secondary="!isChannelConfigured"
+          :quaternary="isChannelConfigured"
+          :type="!isChannelConfigured ? 'primary' : 'default'"
+          aria-label="打开周报 AI 模型设置"
+          :title="isChannelConfigured ? `当前模型：${channelDisplayName}` : '配置 OpenAI / Anthropic / DeepSeek 模型'"
+          @click="handleOpenConfigModal"
+        >
+          <template #icon><SlidersHorizontal :size="13" /></template>
+          <span>模型设置</span>
+          <span
+            class="config-status-dot"
+            :class="isChannelConfigured ? 'is-ready' : 'is-unconfigured'"
+            aria-hidden="true"
+          />
+        </NButton>
+
         <NButton
           size="small"
           quaternary
@@ -555,14 +588,23 @@ onBeforeUnmount(() => {
           </NTag>
           <span class="channel-meta">
             <Lock :size="12" aria-hidden="true" />
-            <template v-if="ai?.channel.configured">
-              授权通道：{{ ai.channel.name ?? '已配置' }}
+            <template v-if="isChannelConfigured">
+              当前模型：{{ channelDisplayName }}
             </template>
             <template v-else>未配置可用模型通道</template>
           </span>
         </div>
 
         <div class="ai-panel-actions">
+          <NButton
+            size="tiny"
+            quaternary
+            @click="handleOpenConfigModal"
+          >
+            <template #icon><SlidersHorizontal :size="12" /></template>
+            {{ isChannelConfigured ? '更换模型' : '配置模型' }}
+          </NButton>
+
           <NButton
             v-if="ai?.status === 'generated' && ai.suggestions.length > 0"
             size="tiny"
@@ -656,10 +698,32 @@ onBeforeUnmount(() => {
           class="ai-status-alert"
           :title="ai.message"
         >
-          {{ aiPresentation.helperText }}
+          <div class="alert-body-stack">
+            <span>{{ aiPresentation.helperText }}</span>
+            <div
+              v-if="ai.status === 'no_authorization' || ai.status === 'offline'"
+              class="alert-inline-actions"
+            >
+              <NButton
+                size="tiny"
+                :type="ai.status === 'no_authorization' ? 'primary' : 'default'"
+                secondary
+                @click="handleOpenConfigModal"
+              >
+                <template #icon><SlidersHorizontal :size="12" /></template>
+                {{ ai.status === 'no_authorization' ? '立即配置模型' : '检查模型设置' }}
+              </NButton>
+            </div>
+          </div>
         </NAlert>
       </template>
     </div>
+
+    <AiModelConfigModal
+      v-model:show="configModalOpen"
+      @saved="handleModelConfigChanged"
+      @cleared="handleModelConfigChanged"
+    />
   </section>
 </template>
 
@@ -733,6 +797,23 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.config-status-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  margin-inline-start: 5px;
+  flex-shrink: 0;
+}
+
+.config-status-dot.is-ready {
+  background: var(--success);
+}
+
+.config-status-dot.is-unconfigured {
+  background: var(--warning);
 }
 
 .report-body {
@@ -1109,6 +1190,19 @@ onBeforeUnmount(() => {
 
 .ai-status-alert {
   border-radius: var(--radius-md);
+}
+
+.alert-body-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.alert-inline-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .alert-helper {

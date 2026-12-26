@@ -1,5 +1,15 @@
+export { default as AiModelConfigModal } from './AiModelConfigModal.vue';
 export { default as InsightsWeeklyReportPanel } from './InsightsWeeklyReportPanel.vue';
 export { default as WeeklySuggestionCard } from './WeeklySuggestionCard.vue';
+export {
+  createAiModelConfigController,
+  formatAiChannelDisplay,
+  inspectAiBaseUrl,
+  isAiDestinationChanged,
+  normalizeAiBaseUrlForClient,
+  previewAiEndpointUrl,
+  validateAiModelConfigDraft,
+} from './useAiModelConfig';
 export { createWeeklyReportController } from './useWeeklyReport';
 export {
   describeNullReason,

@@ -3,6 +3,8 @@ import { z } from 'zod';
 import {
   INSIGHTS_OFFSET_MINUTES,
   INSIGHTS_TIMEZONE,
+  WEEKLY_ACTION_IDS,
+  WEEKLY_ACTION_PRESETS,
   WEEKLY_AI_MIN_RECORDED_DAYS,
   WEEKLY_SUGGESTION_MAX,
   WEEKLY_SUGGESTION_MIN,
@@ -12,6 +14,7 @@ import {
   type InsightsPeriodFacts,
   type InsightsPeriodQuery,
   type InsightsRate,
+  type WeeklyActionId,
   type WeeklyAiStatus,
   type WeeklyMetricKey,
   type WeeklyReportAiState,
@@ -27,6 +30,7 @@ import {
 import type { Db } from '../../db';
 import { nowIso } from '../../dates';
 import { AppError } from '../../errors';
+import { WeeklyAiChannelError } from './ai-channel';
 import { getInsightsPeriod } from './compute';
 import { localDateFromMs, mondayOf, roundTo, sundayOf } from './time';
 
@@ -133,77 +137,9 @@ const rawEvidenceSchema = z
 /**
  * 模型只允许从预置行动枚举中选择，并引用聚合指标证据；
  * 标题与行动文案完全由服务端按行动枚举与指标生成，模型不输出任何自由文本。
+ * 行动枚举与预设定义在 @dashboard/shared（校验器与模型提示词共用），这里保留导出兼容既有引用。
  */
-export const WEEKLY_ACTION_IDS = [
-  'keep_task_rhythm',
-  'protect_focus_time',
-  'maintain_habit_quota',
-  'close_review_loop',
-  'clear_leftovers',
-  'keep_records',
-  'review_ai_flow',
-] as const;
-
-export type WeeklyActionId = (typeof WEEKLY_ACTION_IDS)[number];
-
-interface WeeklyActionPreset {
-  title: string;
-  action: string;
-  metrics: readonly WeeklyMetricKey[];
-}
-
-const WEEKLY_ACTION_PRESETS: Record<WeeklyActionId, WeeklyActionPreset> = {
-  keep_task_rhythm: {
-    title: '保持任务完成节奏',
-    action: '下周延续当前任务完成节奏，优先安排高价值任务。',
-    metrics: [
-      'tasks_completed_days',
-      'task_completion_rate',
-      'unique_tasks_completed',
-      'unique_task_completion_rate',
-      'tasks_planned_days',
-      'unique_tasks_planned',
-    ],
-  },
-  protect_focus_time: {
-    title: '保障专注投入',
-    action: '继续为重点工作预留整段专注时间，减少碎片切换。',
-    metrics: ['focus_minutes_total', 'task_focus_minutes', 'standalone_focus_minutes', 'focus_ratio', 'planned_task_minutes'],
-  },
-  maintain_habit_quota: {
-    title: '维持习惯打卡',
-    action: '保持当前习惯打卡节奏，按配额完成每日安排。',
-    metrics: ['habit_checkins', 'habit_quota_done', 'habit_quota_expected', 'habit_quota_rate'],
-  },
-  close_review_loop: {
-    title: '补齐复盘闭环',
-    action: '在周末前集中完成草稿复盘并定稿，减少遗留。',
-    metrics: [
-      'review_final_days',
-      'review_final_rate',
-      'review_pending_days',
-      'review_draft_days',
-      'review_skipped_days',
-      'review_no_review_days',
-      'review_any_rate',
-    ],
-  },
-  clear_leftovers: {
-    title: '清理遗留事项',
-    action: '下周优先处理延期、取消和缺少时间记录的遗留事项。',
-    metrics: ['deferred_task_days', 'cancelled_task_days', 'tasks_without_time', 'ai_returned_events'],
-  },
-  keep_records: {
-    title: '保持记录习惯',
-    action: '继续按日记录任务与复盘，保持数据连续完整。',
-    metrics: ['recorded_days', 'time_recorded_rate', 'tasks_planned_days'],
-  },
-  review_ai_flow: {
-    title: '关注 AI 交付节奏',
-    action: '下周关注 AI 交付周期与退回记录，及时处理退回项。',
-    metrics: ['ai_archived_deliveries', 'ai_cycle_median_minutes', 'ai_returned_events'],
-  },
-};
+export { WEEKLY_ACTION_IDS, type WeeklyActionId };
 
 const rawSuggestionSchema = z
   .object({
@@ -1021,7 +957,7 @@ export async function getWeeklyReport(db: Db, input: BuildWeeklyInput): Promise<
   if (input.channel === null) {
     base.response.ai = baseAiState(
       'no_authorization',
-      '未配置可用的 AI 解读授权通道，已保留基础周报。',
+      '未配置 AI 模型通道，请在周报旁的模型设置中填写地址与 API Key，已保留基础周报。',
       input.channel,
     );
   }
@@ -1030,6 +966,37 @@ export async function getWeeklyReport(db: Db, input: BuildWeeklyInput): Promise<
 
 export interface GenerateWeeklyAiOptions extends BuildWeeklyInput {
   providerTimeoutMs?: number;
+}
+
+/** 将模型通道错误转为可操作提示，基础周报始终保留 */
+export function describeWeeklyAiChannelError(error: unknown, timeoutMs: number): string {
+  const timeoutHint = `AI 解读通道暂不可用（离线或请求失败，${Math.round(timeoutMs / 1000)}s 超时），已保留基础周报。`;
+  if (error instanceof WeeklyAiChannelError) {
+    switch (error.kind) {
+      case 'unauthorized':
+        return 'AI 通道鉴权失败（API Key 无效或权限不足，HTTP 401/403），请到模型设置检查并重新保存 API Key。已保留基础周报。';
+      case 'rate_limited':
+        return 'AI 通道限流或额度不足（HTTP 429），请稍后重试或检查账户配额。已保留基础周报。';
+      case 'http_error':
+        return `AI 通道返回错误（HTTP ${error.statusCode ?? '未知'}），请到模型设置检查地址、协议与模型 ID。已保留基础周报。`;
+      case 'timeout':
+        return `AI 通道请求超时（${Math.round(timeoutMs / 1000)}s），已保留基础周报；可稍后重试。`;
+      case 'redirect_blocked':
+        return 'AI 通道返回重定向，出于安全考虑不跟随重定向；请到模型设置填写最终模型地址。已保留基础周报。';
+      case 'invalid_destination':
+        return `模型地址不符合安全要求或无法解析（请使用公网 HTTPS 地址），请到模型设置检查。已保留基础周报。`;
+      case 'config_error':
+        return '已保存的模型配置无法使用（API Key 解密失败或缺少加密密钥），请到模型设置重新保存 API Key。已保留基础周报。';
+      case 'network':
+        return '无法连接 AI 通道（网络或 DNS 失败），请检查模型地址与网络后重试。已保留基础周报。';
+      case 'invalid_response':
+        return 'AI 通道返回的响应无法解析，请核对模型设置中的协议与模型 ID 是否匹配。已保留基础周报。';
+    }
+  }
+  if (error instanceof Error && error.message === 'weekly_ai_timeout') {
+    return timeoutHint;
+  }
+  return timeoutHint;
 }
 
 /**
@@ -1050,7 +1017,7 @@ export async function generateWeeklyReportAi(
   if (channel === null) {
     base.response.ai = baseAiState(
       'no_authorization',
-      '未配置可用的 AI 解读授权通道，已保留基础周报。',
+      '未配置 AI 模型通道，请在周报旁的模型设置中填写地址与 API Key，已保留基础周报。',
       channel,
     );
     return base.response;
@@ -1077,10 +1044,10 @@ export async function generateWeeklyReportAi(
         if (typeof timer === 'object' && typeof timer.unref === 'function') timer.unref();
       }),
     ]);
-  } catch {
+  } catch (error) {
     base.response.ai = baseAiState(
       'offline',
-      'AI 解读通道暂不可用（离线或请求失败），已保留基础周报。',
+      describeWeeklyAiChannelError(error, timeoutMs),
       channel,
     );
     return base.response;

@@ -995,11 +995,25 @@ export function describeWeeklyAiChannelError(error: unknown, timeoutMs: number):
           (error.loopbackTarget === true &&
             (code === 'blocked_address' || code === 'blocked_host' || code === 'unsupported_scheme'));
         if (blockedAsLoopback) return LOCAL_DESTINATION_BLOCKED_MESSAGE;
+        const target = error.hostname ? `（${error.hostname}）` : '';
         if (code === 'dns_failed') {
-          return '无法解析模型服务域名，请检查模型地址与网络后重试。已保留基础周报。';
+          return `无法解析模型服务域名${target}，请检查模型地址与本机 DNS/网络后重试。已保留基础周报。`;
         }
         if (code === 'unsupported_scheme') {
           return '模型地址被安全策略拦截（仅允许公网 HTTPS 地址；本机模型需服务端配置 AI_LOCAL_MODEL_ENDPOINTS 白名单），请到模型设置检查。已保留基础周报。';
+        }
+        if (code === 'blocked_host') {
+          return `模型地址不符合安全要求：主机名${target}指向本机或内网主机名，已被安全策略拦截；请到模型设置填写公网 HTTPS 域名（如 https://api.deepseek.com），无需配置本机模型白名单。已保留基础周报。`;
+        }
+        if (code === 'blocked_address') {
+          if (error.blockedAddresses && error.blockedAddresses.length > 0) {
+            const host = error.hostname ?? '模型域名';
+            return `模型地址不符合安全要求：域名 ${host} 的 DNS 解析返回了内网或保留地址（${error.blockedAddresses.join('、')}），已被安全策略拦截；这通常由本机代理 fake-ip、VPN、hosts 或 DNS 改写导致。请在本机执行 nslookup ${host} 核对（应返回公网 IP），修正 DNS 后直接重试，无需修改模型设置。已保留基础周报。`;
+          }
+          return `模型地址不符合安全要求：地址${target}指向内网、本机或保留 IP，已被安全策略拦截；请到模型设置改用公网 HTTPS 地址（如 https://api.deepseek.com）。已保留基础周报。`;
+        }
+        if (code === 'invalid_url') {
+          return `模型服务地址格式不正确${target}，请到模型设置填写完整的公网地址（如 https://api.deepseek.com）。已保留基础周报。`;
         }
         return '模型地址不符合安全要求或无法解析（请使用公网 HTTPS 地址），请到模型设置检查。已保留基础周报。';
       }

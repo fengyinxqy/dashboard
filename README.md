@@ -146,6 +146,24 @@ AI_LOCAL_MODEL_ENDPOINTS=http://127.0.0.1:11434/v1
 - **使用步骤**：在仓库根目录 `.env` 写入 `AI_CONFIG_ENCRYPTION_KEY` 与 `AI_LOCAL_MODEL_ENDPOINTS` → 启动本机模型服务 → 重启后端（`.env` 修改需重启）→ 前端打开周报「模型设置」选择本机示例或手动填写 → 保存后触发 AI 解读或点击重试。若模型改换了端口，需同步更新白名单并重启后端。
 - **云端部署注意**：Vercel 等云端环境不要配置该变量；后端运行在云端时 `127.0.0.1` 指向云主机自身，无法访问你本地电脑，请改用公网 HTTPS 模型地址。
 
+### 排查：官方地址报「模型地址不符合安全要求」
+
+周报 AI 解读在地址校验失败时按失败阶段给出不同提示，不再共用一条笼统文案：
+
+- **地址格式不正确**（`invalid_url`）：Base URL 写法非法，到「模型设置」填写完整 `https://` 地址（如 `https://api.deepseek.com`）。
+- **主机名或 IP 属于内网/元数据地址**（`blocked_host` / `blocked_address`）：改用公网 HTTPS 域名即可，无需配置任何白名单。
+- **域名 DNS 解析返回内网或保留地址**（`blocked_address`）：提示会给出域名与命中的解析结果。这通常由本机代理 fake-ip（`198.18.0.0/15`）、VPN、hosts 或 DNS 改写导致，并非模型地址填错。最小诊断步骤：
+
+  ```bash
+  nslookup api.deepseek.com            # 查看本机实际解析结果，正常应为公网 IP
+  nslookup api.deepseek.com 223.5.5.5  # 用公共 DNS 复核
+  ```
+
+  修正本机 DNS/代理后直接重试即可，无需修改模型设置，也无需配置 `AI_LOCAL_MODEL_ENDPOINTS`。安全策略不会放宽：请求前仍校验全部解析结果均为公网地址，并固定连接到已校验 IP。
+- **无法解析域名**（`dns_failed`）：检查模型地址拼写与本机网络/DNS。
+
+官方地址 `https://api.deepseek.com`（OpenAI 协议）与 `https://api.deepseek.com/anthropic`（Anthropic 协议）在正常公网 DNS 下解析为公网地址，无需 `AI_LOCAL_MODEL_ENDPOINTS`。
+
 ## 分支清理
 
 任务分支合并进 `master` 后应及时删除，避免本地残留堆积：

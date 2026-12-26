@@ -978,6 +978,8 @@ describe('本机模型服务白名单通道行为与错误提示', () => {
       30_000,
     );
     expect(metadataMessage).toContain('模型地址不符合安全要求');
+    expect(metadataMessage).toContain('169.254.169.254');
+    expect(metadataMessage).toContain('内网、本机或保留 IP');
     expect(metadataMessage).toContain('基础周报');
 
     const publicNetwork = describeWeeklyAiChannelError(
@@ -985,6 +987,96 @@ describe('本机模型服务白名单通道行为与错误提示', () => {
       30_000,
     );
     expect(publicNetwork).toContain('无法连接 AI 通道');
+  });
+
+  it('DeepSeek 官方地址解析到公网地址时可通过严格策略；解析到内网/保留地址时定位到 DNS 分支并给出诊断步骤', async () => {
+    const publicPolicy: AiSecurityPolicy = {
+      allowPrivateHosts: false,
+      allowHttp: false,
+      resolveHost: async () => ['3.173.21.63', '2600:9000:2715:0:3d00:c8:4:9d02'],
+    };
+    const base = normalizeAiBaseUrl('https://api.deepseek.com', publicPolicy);
+    expect(buildAiEndpointUrl('openai', base).toString()).toBe('https://api.deepseek.com/chat/completions');
+    await expect(
+      resolveAllowedAiAddresses(base.hostname, publicPolicy, { protocol: base.protocol, port: base.port }),
+    ).resolves.toEqual(['3.173.21.63', '2600:9000:2715:0:3d00:c8:4:9d02']);
+
+    // 本机代理 fake-ip / hosts / VPN 改写 DNS 时，公网域名会被解析到内网或保留地址
+    const hijackedPolicy: AiSecurityPolicy = {
+      allowPrivateHosts: false,
+      allowHttp: false,
+      resolveHost: async () => ['198.18.0.5'],
+    };
+    const channel = createModelWeeklyAiChannel({
+      config: {
+        provider: 'openai',
+        baseUrl: 'https://api.deepseek.com',
+        model: 'deepseek-flash',
+        apiKeyCiphertext: await encryptedKey(),
+      },
+      env: TEST_ENV,
+      policy: hijackedPolicy,
+    });
+    let caught: unknown;
+    try {
+      await channel.generate(SAMPLE_INPUT);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(WeeklyAiChannelError);
+    expect(caught).toMatchObject({
+      kind: 'invalid_destination',
+      destinationCode: 'blocked_address',
+      hostname: 'api.deepseek.com',
+      loopbackTarget: false,
+      blockedAddresses: ['198.18.0.5'],
+    });
+    const message = describeWeeklyAiChannelError(caught, 30_000);
+    expect(message).toContain('模型地址不符合安全要求');
+    expect(message).toContain('DNS 解析返回了内网或保留地址（198.18.0.5）');
+    expect(message).toContain('nslookup api.deepseek.com');
+    expect(message).toContain('基础周报');
+    expect(message).not.toContain('模型地址不符合安全要求或无法解析');
+    expect(message).not.toContain('AI_LOCAL_MODEL_ENDPOINTS');
+  });
+
+  it('invalid_destination 的兜底提示按失败阶段拆分，仅未知类别保留旧的通用文案', () => {
+    const destinationMessage = (
+      options: ConstructorParameters<typeof WeeklyAiChannelError>[2],
+    ): string =>
+      describeWeeklyAiChannelError(
+        new WeeklyAiChannelError('invalid_destination', 'blocked', options),
+        30_000,
+      );
+    const dnsBlocked = destinationMessage({
+      destinationCode: 'blocked_address',
+      hostname: 'api.deepseek.com',
+      loopbackTarget: false,
+      blockedAddresses: ['172.19.0.84'],
+    });
+    const literalBlocked = destinationMessage({
+      destinationCode: 'blocked_address',
+      hostname: '10.0.0.8',
+      loopbackTarget: false,
+    });
+    const internalHost = destinationMessage({
+      destinationCode: 'blocked_host',
+      hostname: 'router.local',
+      loopbackTarget: false,
+    });
+    const invalidUrl = destinationMessage({ destinationCode: 'invalid_url', loopbackTarget: false });
+    const unknown = destinationMessage({ loopbackTarget: false });
+
+    expect(dnsBlocked).toContain('DNS 解析返回了内网或保留地址（172.19.0.84）');
+    expect(dnsBlocked).toContain('nslookup api.deepseek.com');
+    expect(literalBlocked).toContain('地址（10.0.0.8）指向内网、本机或保留 IP');
+    expect(internalHost).toContain('主机名（router.local）指向本机或内网主机名');
+    expect(invalidUrl).toContain('格式不正确');
+    expect(unknown).toContain('模型地址不符合安全要求或无法解析');
+    for (const message of [dnsBlocked, literalBlocked, internalHost, invalidUrl, unknown]) {
+      expect(message).toContain('基础周报');
+    }
+    expect(new Set([dnsBlocked, literalBlocked, internalHost, invalidUrl, unknown]).size).toBe(5);
   });
 });
 

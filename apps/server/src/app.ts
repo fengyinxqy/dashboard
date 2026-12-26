@@ -8,6 +8,7 @@ import { AppError } from './errors';
 import { registerRoutes } from './routes';
 import { createMulticaDispatcher, type IssueDispatcher } from './services/multica-dispatcher';
 import { createMulticaBridge, type MulticaBridge } from './services/multica-bridge';
+import { createWeeklyAiChannelResolver } from './services/insights/ai-config';
 
 export interface BuildAppOptions extends Omit<AppContext, 'dispatcher' | 'bridge'> {
   staticDir?: string;
@@ -71,12 +72,22 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       : options.dispatcher;
   const bridge =
     options.bridge ?? createMulticaBridge({ searchDir: process.cwd(), workDir: options.dataDir });
+  const weeklyAiChannelResolver =
+    options.weeklyAiChannelResolver ??
+    createWeeklyAiChannelResolver({
+      db: options.db,
+      env: options.aiConfigEnv,
+      policy: options.aiSecurityPolicy,
+    });
   registerRoutes(app, {
     db: options.db,
     dataDir: options.dataDir,
     dispatcher,
     bridge,
-    weeklyAiChannel: options.weeklyAiChannel ?? null,
+    weeklyAiChannel: options.weeklyAiChannel,
+    weeklyAiChannelResolver,
+    aiConfigEnv: options.aiConfigEnv ?? process.env,
+    aiSecurityPolicy: options.aiSecurityPolicy,
     now: options.now,
   });
   return app;

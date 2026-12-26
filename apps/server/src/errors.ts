@@ -4,6 +4,7 @@ export type ErrorCode =
   | 'CONFLICT'
   | 'BAD_REQUEST'
   | 'BRIDGE_UNAVAILABLE'
+  | 'SERVICE_UNAVAILABLE'
   | 'INTERNAL_ERROR';
 
 export class AppError extends Error {
@@ -33,5 +34,9 @@ export class AppError extends Error {
 
   static bridgeUnavailable(message: string, details?: unknown): AppError {
     return new AppError('BRIDGE_UNAVAILABLE', 503, message, details);
+  }
+
+  static serviceUnavailable(message: string, details?: unknown): AppError {
+    return new AppError('SERVICE_UNAVAILABLE', 503, message, details);
   }
 }

@@ -5,8 +5,16 @@ import {
   generateWeeklyReportAi,
   getWeeklyReport,
   resolveDashboardUserId,
+  type WeeklyAiChannel,
 } from '../services/insights/weekly-report';
 import { parseOrThrow } from '../validate';
+
+/** 固定注入优先（含显式 null 禁用），否则按受信用户解析其各自保存的模型配置 */
+async function resolveChannel(ctx: AppContext, userId: string): Promise<WeeklyAiChannel | null> {
+  if (ctx.weeklyAiChannel !== undefined) return ctx.weeklyAiChannel;
+  if (ctx.weeklyAiChannelResolver) return ctx.weeklyAiChannelResolver(userId);
+  return null;
+}
 
 export function registerInsightsWeeklyReportRoutes(app: FastifyInstance, ctx: AppContext): void {
   const { db } = ctx;
@@ -18,7 +26,7 @@ export function registerInsightsWeeklyReportRoutes(app: FastifyInstance, ctx: Ap
       data: await getWeeklyReport(db, {
         userId,
         query,
-        channel: ctx.weeklyAiChannel ?? null,
+        channel: await resolveChannel(ctx, userId),
         nowMs: ctx.now ? ctx.now() : undefined,
       }),
     };
@@ -31,7 +39,7 @@ export function registerInsightsWeeklyReportRoutes(app: FastifyInstance, ctx: Ap
       data: await generateWeeklyReportAi(db, {
         userId,
         query,
-        channel: ctx.weeklyAiChannel ?? null,
+        channel: await resolveChannel(ctx, userId),
         nowMs: ctx.now ? ctx.now() : undefined,
       }),
     };

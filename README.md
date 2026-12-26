@@ -28,7 +28,7 @@ npm test             # 服务端单元/接口测试（Vitest）
 npm run typecheck    # TypeScript 严格类型检查
 ```
 
-环境变量：`PORT`（默认 `3001`）、`HOST`（默认 `127.0.0.1`）、`DATA_DIR`（默认仓库根 `data/`）、`LOG_LEVEL`（默认 `info`）、`DATABASE_URL`（可选，设置后改用 PostgreSQL/Neon 存储）。
+环境变量：`PORT`（默认 `3001`）、`HOST`（默认 `127.0.0.1`）、`DATA_DIR`（默认仓库根 `data/`）、`LOG_LEVEL`（默认 `info`）、`DATABASE_URL`（可选，设置后改用 PostgreSQL/Neon 存储）、`AI_CONFIG_ENCRYPTION_KEY`（至少 16 个字符；保存/读取周报 AI 模型 API Key 时必需，未配置时保存返回 `503 SERVICE_UNAVAILABLE`，不会降级为明文存储）。
 
 生产形态下服务端同时托管 `/api` 与 `apps/web/dist`，非 `/api` 的 GET 请求回退到 `index.html`。
 
@@ -58,7 +58,7 @@ npm run deps:ensure
 ## 接口约定
 
 - 成功：`{ "data": <payload> }`，列表可带 `meta: { "total": n }`；创建 `201`，删除 `204`（取消打卡返回 `200` + 状态）。
-- 失败：`{ "error": { "code", "message", "details"? } }`，`code` 为 `VALIDATION_ERROR` / `NOT_FOUND` / `CONFLICT` / `BAD_REQUEST` / `INTERNAL_ERROR`。
+- 失败：`{ "error": { "code", "message", "details"? } }`，`code` 为 `VALIDATION_ERROR` / `NOT_FOUND` / `CONFLICT` / `BAD_REQUEST` / `BRIDGE_UNAVAILABLE` / `SERVICE_UNAVAILABLE` / `INTERNAL_ERROR`。
 - `GET /api/export` 例外：直接返回快照对象 `{ version, exported_at, data }`。
 - 主键为服务端生成 UUID；时间戳为 ISO-8601 UTC；业务日期为本地 `YYYY-MM-DD`；时刻为 `HH:mm`。
 - 输入在路由边界用 `packages/shared` 的 Zod schema 严格校验（拒绝未知字段）；所有 SQL 参数绑定。
@@ -75,7 +75,38 @@ npm run deps:ensure
 | 闪念与便签 | `GET/POST /api/notes`、`PATCH/DELETE /api/notes/:id`、`POST /api/notes/:id/convert-to-task` |
 | 日程与倒计时 | `GET/POST /api/events`、`PATCH/DELETE /api/events/:id`、`GET/POST /api/countdowns`、`PATCH/DELETE /api/countdowns/:id` |
 | 高频导航 | `GET/POST /api/link-groups`、`PATCH/DELETE /api/link-groups/:id`、`PUT /api/link-groups/reorder`、`GET/POST /api/links`、`PATCH/DELETE /api/links/:id`、`PUT /api/links/reorder` |
+| 洞察与周报 | `GET /api/insights/weekly-report`、`POST /api/insights/weekly-report/ai`、`GET/PUT/DELETE /api/insights/ai-config` |
 | 搜索与系统 | `GET /api/search?q=&limit=`、`GET /api/export`、`POST /api/import?mode=merge\|replace`、`GET /api/health` |
+
+## 周报 AI 模型配置（服务端）
+
+周报 AI 解读支持用户在前端自行填写模型地址、模型 ID 与 API Key，按用户隔离保存在 `ai_model_configs`（迁移 `009_v12_ai_model_config.sql`），支持两种协议：
+
+- **OpenAI Chat Completions**：`Authorization: Bearer <key>`；Base URL 未以 `/chat/completions` 结尾时追加 `/chat/completions`（`https://api.openai.com/v1` → `/v1/chat/completions`；DeepSeek `https://api.deepseek.com` → `/chat/completions`）。
+- **Anthropic Messages**：`x-api-key: <key>` + `anthropic-version`；Base URL 已以 `/messages` 结尾则原样使用，以 `/v1` 结尾追加 `/messages`，否则追加 `/v1/messages`（`https://api.anthropic.com` → `/v1/messages`；DeepSeek `https://api.deepseek.com/anthropic` → `/anthropic/v1/messages`）。
+
+前端可直接复用 `@dashboard/shared` 中的契约：`AI_PROVIDER_PRESETS`、`AI_BASE_URL_EXAMPLES`（含 DeepSeek 两种协议示例）、`aiModelConfigSaveSchema`、`AiModelConfigView` 与 `AI_API_KEY_MASK`。
+
+### 接口契约
+
+- `GET /api/insights/ai-config`：返回当前受信用户的配置视图 `{ data: { configured, provider, provider_label, base_url, model, api_key_configured, api_key_mask, updated_at } }`；未配置时 `configured: false`、`api_key_mask: null`。**绝不返回 API Key 明文或片段**，只返回固定掩码 `••••••••`；读取不会发起任何模型请求。
+- `PUT /api/insights/ai-config`：请求体 `{ provider: 'openai' | 'anthropic', base_url, model, api_key? }`（严格校验，拒绝未知字段与空白字符）。
+  - 首次保存必须提供 `api_key`。
+  - 修改 `provider` 或规范化后的 `base_url` 时必须重新提供 `api_key`，旧 Key 绝不会发送到新地址（返回 `400 BAD_REQUEST` 提示）。
+  - 协议与地址不变时可用新 Key 替换，或仅修改 `model` 并沿用已保存密钥。
+  - 保存/清除都会清空该用户的周报建议缓存；**保存配置本身不触发推理**。
+  - 地址不符合安全要求返回 `400 BAD_REQUEST`；部署未配置 `AI_CONFIG_ENCRYPTION_KEY` 时返回 `503 SERVICE_UNAVAILABLE`。
+- `DELETE /api/insights/ai-config`：清除当前用户配置与周报建议缓存，幂等，返回未配置视图。
+
+### 密钥保护与上游请求安全
+
+- API Key 使用 AES-256-GCM 加密后落库（每行独立随机 salt + scrypt 派生密钥 + 随机 IV，格式 `v1:<salt>:<iv>:<tag>:<ciphertext>`），数据库、接口响应与错误信息均不出现明文，也不记录到日志。
+- 部署必须配置 `AI_CONFIG_ENCRYPTION_KEY`（至少 16 字符，建议如 `openssl rand -base64 32`）；缺失或长度不足时 fail closed（保存返回 503，已保存配置调用模型返回 `offline` 并提示重新保存），不会回退明文存储。更换该密钥后需用户重新保存 API Key。
+- 受信用户隔离沿用 `x-dashboard-user`：Vercel 开启 Basic Auth 时由登录用户名覆盖该头，否则删除客户端传入值；本地/未开启 Basic Auth 时回退 `local`（或用 `DASHBOARD_BASIC_USER` 派生）。周报缓存与模型配置都按该标识隔离。
+- 上游地址仅允许 `https://`（生产默认策略）；拒绝 `localhost`、内网/保留 IP、元数据域名、内网后缀与单标签主机名、URL 中的用户名密码/查询参数/锚点。发起请求前会对域名重新解析并校验**全部**解析结果均为公网地址，连接固定到已校验 IP（HTTPS 仍按真实主机名校验 SNI/证书）。
+- 不跟随任何重定向（3xx 直接拒绝并提示），响应体上限 1 MiB，单次请求 15 秒超时；错误分类为鉴权失败（401/403）、限流（429）、HTTP 错误、超时、网络、重定向、目标地址不合规、响应无法解析、配置不可用，并转为可操作提示，均保留基础周报。
+- 提示词只发送周报聚合指标快照（不含任务标题、笔记、复盘原文等私密内容）；模型输出仍经过既有行动枚举与数值证据严格校验，无法解析为合法 JSON 时判定 `validation_failed`。
+- 周报 AI 通道名称为 `model:<provider>:<model>`，每次请求按当前用户最新配置动态解析；配置变更或清除后不会复用旧缓存。
 
 ## 分支清理
 
@@ -109,6 +140,7 @@ npm run build:vercel   # 构建前端并把函数与静态资源写入 .vercel/o
 | `DATA_DIR` | 本地数据库（SQLite 模式）与附件目录，Vercel 上默认 `/tmp/dashboard`（见下方存储限制） |
 | `MULTICA_API_TOKEN` | Multica 个人访问令牌（`mul_...`，即 `multica login --token` 使用的令牌）。配置后页面提需求通过 Multica HTTP API 自动创建 issue 并上传附件；Vercel 函数内无法使用本机 CLI，必须配置该变量才能自动领取 |
 | `MULTICA_SERVER_URL` | Multica API 地址，默认 `https://api.multica.ai` |
+| `AI_CONFIG_ENCRYPTION_KEY` | 周报 AI 模型 API Key 加密密钥（至少 16 字符，建议 `openssl rand -base64 32` 生成随机值）。未配置时无法保存模型配置并返回 `503 SERVICE_UNAVAILABLE`；更换后需用户在模型设置中重新保存 API Key |
 | `MULTICA_WORKSPACE_ID` / `MULTICA_PROJECT_ID` / `MULTICA_ASSIGNEE_ID` | 可选，覆盖默认工作区、项目与领取人（小队/成员/Agent）；未设置时沿用内置默认值 |
 | `TZ` | 业务日期按本地时区计算，未设置时默认为 `Asia/Shanghai` |
 | `LOG_LEVEL` | 函数日志级别，默认 `error`（本地默认 `info`） |
@@ -127,4 +159,4 @@ npm run typecheck
 npm test
 ```
 
-服务端测试覆盖：响应信封与校验错误、任务状态联动 `completed_at`、习惯打卡幂等与 streak、专注会话、日程时段校验、倒计时 `days_remaining`、链接分组/批量排序、今日聚合、跨模块搜索、导出导入（replace 快照 / merge / 失败回滚）。
+服务端测试覆盖：响应信封与校验错误、任务状态联动 `completed_at`、习惯打卡幂等与 streak、专注会话、日程时段校验、倒计时 `days_remaining`、链接分组/批量排序、今日聚合、跨模块搜索、导出导入（replace 快照 / merge / 失败回滚）、周报自然周聚合与 AI 解读校验/缓存/用户隔离，以及周报 AI 模型配置（AES-256-GCM 加解密、地址规范化与 SSRF/DNS 校验、OpenAI 与 Anthropic 及 DeepSeek 兼容路径、鉴权/限流/超时/重定向/响应大小错误分类、配置保存不触发推理、配置变更清缓存）。模型联调使用本地模拟上游服务，不消耗真实 API Key 与费用。未验证项：未使用真实 OpenAI / Anthropic / DeepSeek 线上 Key 实测；未在真实 Vercel 部署上验证 `AI_CONFIG_ENCRYPTION_KEY` 与 Basic Auth 组合；未验证 PostgreSQL 方言下迁移 009 的线上执行（DDL 与 SQLite 通用，已在测试中通过 SQLite 验证）。

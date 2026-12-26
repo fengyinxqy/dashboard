@@ -6,6 +6,7 @@ import type { FastifyInstance } from 'fastify';
 import { buildApp } from './app';
 import { openConfiguredDb } from './db';
 import { basicDashboardUserId, DASHBOARD_USER_HEADER } from './services/insights/weekly-report';
+import { createWeeklyAiChannelResolver } from './services/insights/ai-config';
 import { hasMulticaApiToken, MulticaApiDispatcher, resolveMulticaApiConfig } from './services/multica-dispatcher';
 
 // Vercel 函数默认 UTC；业务日期按本地日期计算，未显式配置时默认使用东八区
@@ -56,6 +57,7 @@ async function createApp(): Promise<FastifyInstance> {
     dataDir,
     logger: { level: process.env.LOG_LEVEL ?? 'error' },
     dispatcher,
+    weeklyAiChannelResolver: createWeeklyAiChannelResolver({ db }),
   });
   await app.ready();
   return app;

@@ -178,3 +178,110 @@ export function getPriorityLabel(priority: InsightsTaskExecutionRow['priority'])
       return '低';
   }
 }
+
+export interface UntimedTasksStats {
+  /** 无已记录日或数据缺失（不得显示为 0） */
+  isMissing: boolean;
+  /** 已记录但窗口内无关联任务（零分母） */
+  isZeroDenominator: boolean;
+  /** 窗口内未计时去重任务总数（与「未计时」筛选及 focus_timing_coverage_rate 未覆盖数一致） */
+  totalUntimed: number | null;
+  /** 子集：其中有排期或周期内已完成的未计时去重任务数 */
+  plannedOrCompletedUntimed: number | null;
+}
+
+export function resolveUntimedTasksStats(input: {
+  untimedTasks?: number | null;
+  untimedPlannedTasks?: number | null;
+  focusTimingCoverageRate?: InsightsRate | null;
+}): UntimedTasksStats {
+  const rate = input.focusTimingCoverageRate;
+  if (rate?.null_reason === 'no_recorded_days') {
+    return {
+      isMissing: true,
+      isZeroDenominator: false,
+      totalUntimed: null,
+      plannedOrCompletedUntimed: null,
+    };
+  }
+  if (rate?.null_reason === 'zero_denominator') {
+    return {
+      isMissing: false,
+      isZeroDenominator: true,
+      totalUntimed: 0,
+      plannedOrCompletedUntimed: 0,
+    };
+  }
+
+  let totalUntimed: number | null = null;
+  if (
+    typeof input.untimedTasks === 'number' &&
+    Number.isFinite(input.untimedTasks) &&
+    input.untimedTasks >= 0
+  ) {
+    totalUntimed = Math.round(input.untimedTasks);
+  } else if (
+    rate &&
+    typeof rate.denominator === 'number' &&
+    typeof rate.numerator === 'number' &&
+    Number.isFinite(rate.denominator) &&
+    Number.isFinite(rate.numerator)
+  ) {
+    totalUntimed = Math.max(0, Math.round(rate.denominator - rate.numerator));
+  }
+
+  if (totalUntimed === null) {
+    return {
+      isMissing: true,
+      isZeroDenominator: false,
+      totalUntimed: null,
+      plannedOrCompletedUntimed: null,
+    };
+  }
+
+  const subsetRaw =
+    typeof input.untimedPlannedTasks === 'number' &&
+    Number.isFinite(input.untimedPlannedTasks) &&
+    input.untimedPlannedTasks >= 0
+      ? Math.round(input.untimedPlannedTasks)
+      : null;
+
+  return {
+    isMissing: false,
+    isZeroDenominator: false,
+    totalUntimed,
+    plannedOrCompletedUntimed: subsetRaw === null ? null : Math.min(subsetRaw, totalUntimed),
+  };
+}
+
+/**
+ * 格式化时间分析摘要卡的未计时任务文案：
+ * - 缺失 / 无已记录日 / 零分母：返回 null（不误显示 0 项未计时）
+ * - 全部已计时（totalUntimed = 0）：返回「未计时 0 项」
+ * - 存在未计时任务：明确区分未计时总数与「有排期或期内已完成」子集，避免重复计数
+ */
+export function formatUntimedTasksSummary(stats: UntimedTasksStats): string | null {
+  if (stats.isMissing || stats.isZeroDenominator || stats.totalUntimed === null) {
+    return null;
+  }
+  if (stats.totalUntimed === 0) {
+    return '未计时 0 项';
+  }
+  if (stats.plannedOrCompletedUntimed === null) {
+    return `未计时 ${stats.totalUntimed} 项`;
+  }
+  return `未计时 ${stats.totalUntimed} 项，其中有排期或期内已完成 ${stats.plannedOrCompletedUntimed} 项`;
+}
+
+/**
+ * 格式化底部统计覆盖说明区的未计时任务文案（仅在存在未计时任务时展示）。
+ */
+export function formatUntimedTasksCoverageGap(stats: UntimedTasksStats): string | null {
+  if (stats.isMissing || stats.isZeroDenominator || stats.totalUntimed === null || stats.totalUntimed <= 0) {
+    return null;
+  }
+  if (stats.plannedOrCompletedUntimed === null) {
+    return `未计时任务共 ${stats.totalUntimed} 项（均未计入节省时长）`;
+  }
+  return `未计时任务共 ${stats.totalUntimed} 项（其中有排期或期内已完成 ${stats.plannedOrCompletedUntimed} 项，均未计入节省时长）`;
+}

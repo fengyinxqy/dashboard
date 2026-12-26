@@ -90,6 +90,13 @@ function isLikelyPrivateHostname(hostname: string): boolean {
   return !clean.includes('.');
 }
 
+/** 与服务端一致：回环 IP 字面量或 localhost 才是受控本机端点白名单可放行的目标 */
+function isLocalLoopbackHostname(hostname: string): boolean {
+  const clean = hostname.toLowerCase();
+  if (clean === 'localhost' || clean === '::1') return true;
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(clean);
+}
+
 /**
  * 客户端规范化 Base URL（与服务端 normalizeAiBaseUrl 规则保持一致）：
  * - 小写主机、去默认端口、折叠重复斜杠、去末尾斜杠；
@@ -171,10 +178,14 @@ export function inspectAiBaseUrl(raw: string): BaseUrlInspection {
   const normalized = `${parsed.protocol}//${hostForUrl}${portSuffix}${pathname}`;
 
   let warning: string | null = null;
-  if (parsed.protocol === 'http:') {
+  if (parsed.protocol === 'http:' && isLocalLoopbackHostname(hostname)) {
+    warning =
+      '检测到本机回环 HTTP 地址：仅当服务端在 AI_LOCAL_MODEL_ENDPOINTS 中显式允许该回环 IP 与端口时可用；生产环境默认仅允许 https:// 公网地址，云端后端无法经 127.0.0.1 访问你电脑上的模型服务。';
+  } else if (parsed.protocol === 'http:') {
     warning = '生产环境仅允许 https:// 公网地址，http:// 将被服务端拒绝（仅本地联调策略允许）。';
   } else if (isLikelyPrivateHostname(hostname)) {
-    warning = '检测到本机或内网地址，生产环境将被服务端 SSRF 策略拒绝。';
+    warning =
+      '检测到本机或内网地址：生产环境默认被服务端 SSRF 策略拒绝，仅服务端 AI_LOCAL_MODEL_ENDPOINTS 白名单内的回环端点可用；云端后端无法经回环地址访问你电脑上的模型服务。';
   }
 
   return { normalized, blockingError: null, warning };

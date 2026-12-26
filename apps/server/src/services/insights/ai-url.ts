@@ -7,24 +7,45 @@ export type AiDestinationErrorCode =
   | 'unsupported_scheme'
   | 'blocked_host'
   | 'blocked_address'
+  | 'blocked_loopback'
   | 'dns_failed';
 
 /** 模型地址校验失败；静态校验（保存配置时）与请求前解析校验（调用模型时）共用 */
 export class AiDestinationError extends Error {
   readonly code: AiDestinationErrorCode;
+  /** 校验失败时已解析出的主机名（若可得），用于区分本机回环地址与其他被拦截地址 */
+  readonly hostname?: string;
 
-  constructor(code: AiDestinationErrorCode, message: string) {
+  constructor(code: AiDestinationErrorCode, message: string, options?: { hostname?: string }) {
     super(message);
     this.name = 'AiDestinationError';
     this.code = code;
+    this.hostname = options?.hostname;
   }
 }
+
+/**
+ * 服务端显式配置的本机模型端点（来源：AI_LOCAL_MODEL_ENDPOINTS）。
+ * 仅 scheme + 主机（127.0.0.1 / ::1）+ 显式端口完全匹配时才放行本机 HTTP 访问，
+ * 避免开放任意本机端口或内网地址。
+ */
+export interface LocalAiEndpoint {
+  protocol: 'http:' | 'https:';
+  hostname: string;
+  port: number;
+  /** 规范化后的 origin，如 http://127.0.0.1:11434，用于日志与错误提示 */
+  origin: string;
+}
+
+export const AI_LOCAL_MODEL_ENDPOINTS_ENV = 'AI_LOCAL_MODEL_ENDPOINTS';
 
 export interface AiSecurityPolicy {
   /** 允许访问本机/内网地址（http 与私网 IP）。仅用于本地联调与测试，生产默认 false */
   allowPrivateHosts: boolean;
   /** 允许 http://。仅用于本地联调与测试，生产默认 false */
   allowHttp: boolean;
+  /** 受控本机端点白名单；为空/未配置时严格拒绝所有本机与内网地址 */
+  localEndpoints?: readonly LocalAiEndpoint[];
   /** 解析域名的全部地址；测试可注入以避免真实 DNS 查询 */
   resolveHost(hostname: string): Promise<string[]>;
 }
@@ -41,6 +62,7 @@ export const DEFAULT_AI_SECURITY_POLICY: AiSecurityPolicy = {
 export interface NormalizedAiBaseUrl {
   /** 规范化后的 Base URL：小写主机、去默认端口、去结尾斜杠、折叠重复斜杠 */
   baseUrl: string;
+  protocol: 'http:' | 'https:';
   hostname: string;
   port: number;
   isIpLiteral: boolean;
@@ -196,12 +218,111 @@ function isBlockedHostname(hostname: string): boolean {
   return !hostname.includes('.');
 }
 
+/** 判断 IP 字面量是否属于回环地址（127.0.0.0/8、::1 及 IPv4 映射回环） */
+export function isLoopbackIpLiteral(hostname: string): boolean {
+  const family = net.isIP(hostname);
+  if (family === 4) {
+    const value = ipv4ToInt(hostname);
+    return value !== null && ipv4InRange(value, '127.0.0.0', 8);
+  }
+  if (family === 6) {
+    const bytes = parseIpv6(hostname);
+    if (!bytes) return false;
+    if (bytes.slice(0, 15).every((value) => value === 0) && bytes[15] === 1) return true;
+    if (bytes.slice(0, 10).every((value) => value === 0) && bytes[10] === 0xff && bytes[11] === 0xff) {
+      return bytes[12] === 127;
+    }
+    return false;
+  }
+  return false;
+}
+
+/** 判断主机名是否指向本机回环（含 localhost 别名），用于错误提示与阻断分类 */
+export function isLoopbackHostname(hostname: string): boolean {
+  const clean = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (clean === 'localhost') return true;
+  return isLoopbackIpLiteral(clean);
+}
+
+/** 允许进入本机端点白名单的主机：仅回环 IP 字面量 127.0.0.1 或 ::1 */
+function isLocalModelHost(hostname: string): boolean {
+  return hostname === '127.0.0.1' || hostname === '::1';
+}
+
+function matchesLocalEndpoint(
+  policy: AiSecurityPolicy,
+  protocol: 'http:' | 'https:',
+  hostname: string,
+  port: number,
+): boolean {
+  return (policy.localEndpoints ?? []).some(
+    (endpoint) => endpoint.protocol === protocol && endpoint.hostname === hostname && endpoint.port === port,
+  );
+}
+
+const LOCAL_ENDPOINT_HINT = `${AI_LOCAL_MODEL_ENDPOINTS_ENV}（如 http://127.0.0.1:11434/v1）`;
+
+/**
+ * 解析服务端受控的本机端点白名单（逗号分隔，如 http://127.0.0.1:11434/v1）。
+ * 仅接受回环 IP 字面量（127.0.0.1 / ::1）+ 显式端口 + http(s)，非法条目直接忽略（fail closed）。
+ */
+export function parseLocalAiEndpoints(raw: string | undefined): LocalAiEndpoint[] {
+  if (!raw) return [];
+  const endpoints: LocalAiEndpoint[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw.split(',')) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    if (/[\s\u0000-\u001f\u007f]/.test(trimmed)) continue;
+    let url: URL;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      continue;
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') continue;
+    if (url.username || url.password || url.search || url.hash) continue;
+    const ipv6Literal = url.hostname.startsWith('[') && url.hostname.endsWith(']');
+    const hostname = (ipv6Literal ? url.hostname.slice(1, -1) : url.hostname).toLowerCase();
+    if (!isLocalModelHost(hostname)) continue;
+    // 从原始 authority 读取显式端口，避免 URL 对默认端口（80/443）的归一化丢失
+    const afterScheme = trimmed.slice(trimmed.indexOf('://') + 3);
+    const authority = afterScheme.split(/[/?#]/, 1)[0] ?? '';
+    const portMatch = /^(\[[^\]]+\]|[^:[\]]+):(\d+)$/.exec(authority);
+    if (!portMatch) continue;
+    const port = Number(portMatch[2]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
+    if (url.port && Number(url.port) !== port) continue;
+    const hostForUrl = ipv6Literal ? `[${hostname}]` : hostname;
+    const origin = `${url.protocol}//${hostForUrl}:${port}`;
+    if (seen.has(origin)) continue;
+    seen.add(origin);
+    endpoints.push({ protocol: url.protocol, hostname, port, origin });
+  }
+  return endpoints;
+}
+
+/**
+ * 根据环境变量构造默认安全策略：未配置 AI_LOCAL_MODEL_ENDPOINTS 时保持严格公网 HTTPS 策略；
+ * 配置后仅放行白名单内 scheme + 回环主机 + 端口的本机模型服务，其余内网/元数据/任意端口仍拒绝。
+ */
+export function createAiSecurityPolicy(env: NodeJS.ProcessEnv = process.env): AiSecurityPolicy {
+  const localEndpoints = parseLocalAiEndpoints(env[AI_LOCAL_MODEL_ENDPOINTS_ENV]);
+  if (localEndpoints.length === 0) return DEFAULT_AI_SECURITY_POLICY;
+  return {
+    allowPrivateHosts: false,
+    allowHttp: false,
+    localEndpoints,
+    resolveHost: DEFAULT_AI_SECURITY_POLICY.resolveHost,
+  };
+}
+
 /**
  * 静态校验并规范化模型 Base URL：
- * - 仅允许 http(s)，生产默认仅 https（http 仅在 allowHttp 的联调/测试模式下允许）
+ * - 仅允许 http(s)，生产默认仅 https（http 仅在 allowHttp 的联调/测试模式或受控本机白名单下允许）
  * - 拒绝内嵌用户名密码、查询参数、锚点、空白与控制字符
  * - 去除末尾斜杠并折叠重复斜杠，便于后续按协议补齐接口路径
- * - 严格模式下拒绝本机/内网主机名与内网、保留 IP 字面量
+ * - 严格模式下拒绝本机/内网主机名与内网、保留 IP 字面量；受控本机白名单按 scheme+主机+端口精确放行
  */
 export function normalizeAiBaseUrl(
   raw: string,
@@ -226,9 +347,7 @@ export function normalizeAiBaseUrl(
   if (url.protocol !== 'https:' && url.protocol !== 'http:') {
     throw new AiDestinationError('unsupported_scheme', '模型服务地址必须使用 https://（或联调时显式允许的 http://）');
   }
-  if (url.protocol === 'http:' && !policy.allowHttp) {
-    throw new AiDestinationError('unsupported_scheme', '模型服务地址必须使用 https:// 协议');
-  }
+  const protocol: 'http:' | 'https:' = url.protocol === 'http:' ? 'http:' : 'https:';
   if (url.username || url.password) {
     throw new AiDestinationError('invalid_url', '模型服务地址不能包含用户名或密码');
   }
@@ -247,14 +366,37 @@ export function normalizeAiBaseUrl(
 
   const ipFamily = net.isIP(hostname);
   const isIpLiteral = ipFamily !== 0;
-  if (!policy.allowPrivateHosts) {
+  const defaultPort = protocol === 'https:' ? 443 : 80;
+  const port = url.port ? Number(url.port) : defaultPort;
+  const localAllowed = matchesLocalEndpoint(policy, protocol, hostname, port);
+  if (!policy.allowPrivateHosts && !localAllowed) {
     if (isIpLiteral) {
+      if (isLoopbackIpLiteral(hostname)) {
+        throw new AiDestinationError(
+          'blocked_loopback',
+          `模型服务地址指向本机回环地址；仅服务端配置的 ${LOCAL_ENDPOINT_HINT} 白名单允许访问本机模型，云端部署的后端无法经回环地址访问你电脑上的模型服务`,
+          { hostname },
+        );
+      }
       if (!isPublicIpAddress(hostname)) {
-        throw new AiDestinationError('blocked_address', '模型服务地址指向内网、本机或保留地址，已拒绝');
+        throw new AiDestinationError('blocked_address', '模型服务地址指向内网、本机或保留地址，已拒绝', { hostname });
       }
     } else if (isBlockedHostname(hostname)) {
-      throw new AiDestinationError('blocked_host', '模型服务地址指向本机或内网主机名，已拒绝');
+      throw new AiDestinationError(
+        'blocked_host',
+        hostname === 'localhost'
+          ? `模型服务地址指向本机主机名 localhost；仅服务端配置的 ${LOCAL_ENDPOINT_HINT} 白名单允许访问本机模型，请改用白名单中的回环 IP 地址`
+          : '模型服务地址指向本机或内网主机名，已拒绝',
+        { hostname },
+      );
     }
+  }
+  if (protocol === 'http:' && !policy.allowHttp && !localAllowed) {
+    throw new AiDestinationError(
+      'unsupported_scheme',
+      `模型服务地址必须使用 https:// 协议；本机模型需在服务端 ${LOCAL_ENDPOINT_HINT} 中显式允许 http:// 端点`,
+      { hostname },
+    );
   }
 
   let pathname = url.pathname.replace(/\/{2,}/g, '/');
@@ -264,13 +406,11 @@ export function normalizeAiBaseUrl(
     throw new AiDestinationError('invalid_url', '模型服务地址路径过长');
   }
 
-  const defaultPort = url.protocol === 'https:' ? 443 : 80;
-  const port = url.port ? Number(url.port) : defaultPort;
   const hostForUrl = isIpLiteral && ipFamily === 6 ? `[${hostname}]` : hostname;
   const portSuffix = port === defaultPort ? '' : `:${port}`;
-  const baseUrl = `${url.protocol}//${hostForUrl}${portSuffix}${pathname}`;
+  const baseUrl = `${protocol}//${hostForUrl}${portSuffix}${pathname}`;
 
-  return { baseUrl, hostname, port, isIpLiteral, pathname };
+  return { baseUrl, protocol, hostname, port, isIpLiteral, pathname };
 }
 
 /**
@@ -297,38 +437,60 @@ export function buildAiEndpointUrl(provider: AiProvider, base: NormalizedAiBaseU
   return endpoint;
 }
 
+export interface ResolveAiTargetContext {
+  protocol: 'http:' | 'https:';
+  port: number;
+}
+
 /**
  * 请求前解析并校验目标地址：域名解析出的全部地址都必须是公网地址，
  * 任一命中内网/保留地址即拒绝，防止 DNS 解析绕过与元数据地址访问。
+ * 仅当传入 target 且与受控本机白名单的 scheme + 回环 IP + 端口完全匹配时，才放行本机地址。
  */
 export async function resolveAllowedAiAddresses(
   hostname: string,
   policy: AiSecurityPolicy = DEFAULT_AI_SECURITY_POLICY,
+  target?: ResolveAiTargetContext,
 ): Promise<string[]> {
   const ipFamily = net.isIP(hostname);
   if (ipFamily !== 0) {
-    if (!policy.allowPrivateHosts && !isPublicIpAddress(hostname)) {
-      throw new AiDestinationError('blocked_address', '模型服务地址指向内网、本机或保留地址，已拒绝请求');
+    const localAllowed =
+      target !== undefined && matchesLocalEndpoint(policy, target.protocol, hostname, target.port);
+    if (!policy.allowPrivateHosts && !localAllowed) {
+      if (isLoopbackIpLiteral(hostname)) {
+        throw new AiDestinationError(
+          'blocked_loopback',
+          `模型服务地址指向本机回环地址；仅服务端配置的 ${LOCAL_ENDPOINT_HINT} 白名单允许访问本机模型，已拒绝请求`,
+          { hostname },
+        );
+      }
+      if (!isPublicIpAddress(hostname)) {
+        throw new AiDestinationError('blocked_address', '模型服务地址指向内网、本机或保留地址，已拒绝请求', {
+          hostname,
+        });
+      }
     }
     return [hostname];
   }
   if (!policy.allowPrivateHosts && isBlockedHostname(hostname)) {
-    throw new AiDestinationError('blocked_host', '模型服务地址指向本机或内网主机名，已拒绝请求');
+    throw new AiDestinationError('blocked_host', '模型服务地址指向本机或内网主机名，已拒绝请求', { hostname });
   }
   let addresses: string[];
   try {
     addresses = await policy.resolveHost(hostname);
   } catch {
-    throw new AiDestinationError('dns_failed', '无法解析模型服务域名，请检查地址与网络');
+    throw new AiDestinationError('dns_failed', '无法解析模型服务域名，请检查地址与网络', { hostname });
   }
   const valid = addresses.filter((address) => net.isIP(address) !== 0);
   if (valid.length === 0) {
-    throw new AiDestinationError('dns_failed', '无法解析模型服务域名，请检查地址与网络');
+    throw new AiDestinationError('dns_failed', '无法解析模型服务域名，请检查地址与网络', { hostname });
   }
   if (!policy.allowPrivateHosts) {
     for (const address of valid) {
       if (!isPublicIpAddress(address)) {
-        throw new AiDestinationError('blocked_address', '模型服务域名解析到内网、本机或保留地址，已拒绝请求');
+        throw new AiDestinationError('blocked_address', '模型服务域名解析到内网、本机或保留地址，已拒绝请求', {
+          hostname,
+        });
       }
     }
   }

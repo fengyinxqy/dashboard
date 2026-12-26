@@ -6,6 +6,7 @@ import { ensureDailyBackup } from './db/backup';
 import { aiEncryptionKeyHint, checkAiEncryptionKey, loadLocalEnvFiles } from './env';
 import { createMulticaDispatcher } from './services/multica-dispatcher';
 import { createWeeklyAiChannelResolver } from './services/insights/ai-config';
+import { AI_LOCAL_MODEL_ENDPOINTS_ENV, createAiSecurityPolicy } from './services/insights/ai-url';
 
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
 // 本地启动（npm run dev / dev:server / start）先从仓库根目录加载 .env.local/.env；
@@ -19,6 +20,7 @@ const host = process.env.HOST ?? '127.0.0.1';
 
 const db = await openConfiguredDb(path.join(dataDir, 'dashboard.db'), process.env.DATABASE_URL);
 const snapshot = await ensureDailyBackup(db, dataDir);
+const aiSecurityPolicy = createAiSecurityPolicy(process.env);
 
 const app = buildApp({
   db,
@@ -26,11 +28,21 @@ const app = buildApp({
   staticDir,
   logger: { level: process.env.LOG_LEVEL ?? 'info' },
   dispatcher: createMulticaDispatcher({ searchDir: repoRoot, workDir: dataDir }),
-  weeklyAiChannelResolver: createWeeklyAiChannelResolver({ db }),
+  aiSecurityPolicy,
+  weeklyAiChannelResolver: createWeeklyAiChannelResolver({ db, policy: aiSecurityPolicy }),
 });
 
 if (snapshot) app.log.info({ snapshot }, 'created daily snapshot');
 if (loadedEnvFiles.length > 0) app.log.info({ envFiles: loadedEnvFiles }, 'loaded local env files');
+if (aiSecurityPolicy.localEndpoints && aiSecurityPolicy.localEndpoints.length > 0) {
+  app.log.info(
+    {
+      localEndpoints: aiSecurityPolicy.localEndpoints.map((endpoint) => endpoint.origin),
+      env: AI_LOCAL_MODEL_ENDPOINTS_ENV,
+    },
+    '已启用本机受限模型端点白名单（仅白名单内回环主机与端口允许 http 访问）',
+  );
+}
 if (!aiEncryptionKey.configured) {
   app.log.warn(
     { status: aiEncryptionKey.status, hint: aiEncryptionKeyHint(aiEncryptionKey.status) },

@@ -354,14 +354,14 @@ function handleClose(): void {
               模型服务地址（Base URL） <span class="req-mark" aria-hidden="true">*</span>
             </label>
             <span id="ai-config-base-url-hint" class="field-hint">
-              填写完整 https:// 公网地址；系统会自动去除末尾斜杠并按协议补齐路径，不会重复拼接 /v1。
+              填写完整 https:// 公网地址；与后端同机的本机模型可用 http://127.0.0.1:端口/v1，但需服务端配置 AI_LOCAL_MODEL_ENDPOINTS 白名单（云端后端无法访问你的电脑）。系统会自动去除末尾斜杠并按协议补齐路径，不会重复拼接 /v1。
             </span>
             <NInput
               ref="baseUrlInputRef"
               v-model:value="draft.base_url"
               :disabled="saving || clearing"
               :status="visibleErrors.base_url ? 'error' : undefined"
-              placeholder="例如：https://api.deepseek.com 或 https://api.openai.com/v1"
+              placeholder="例如：https://api.deepseek.com 或 http://127.0.0.1:11434/v1"
               :input-props="{
                 id: 'ai-config-base-url',
                 name: 'base_url',

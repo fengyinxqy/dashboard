@@ -51,12 +51,34 @@ describe('AI model config URL normalization, endpoint preview & validation', () 
     expect(httpCheck.blockingError).toBeNull();
     expect(httpCheck.warning).toContain('https://');
 
+    const localHttpCheck = inspectAiBaseUrl('http://127.0.0.1:11434/v1');
+    expect(localHttpCheck.blockingError).toBeNull();
+    expect(localHttpCheck.warning).toContain('AI_LOCAL_MODEL_ENDPOINTS');
+    expect(localHttpCheck.warning).toContain('云端');
+
     const privateCheck = inspectAiBaseUrl('https://127.0.0.1:8443/v1');
     expect(privateCheck.blockingError).toBeNull();
     expect(privateCheck.warning).toContain('内网');
+    expect(privateCheck.warning).toContain('AI_LOCAL_MODEL_ENDPOINTS');
 
     const metadataCheck = inspectAiBaseUrl('https://169.254.169.254');
     expect(metadataCheck.warning).toContain('内网');
+  });
+
+  it('provides copyable local model examples for both OpenAI and Anthropic protocols', () => {
+    const openAiLocal = AI_BASE_URL_EXAMPLES.find(
+      (ex) => ex.provider === 'openai' && ex.base_url === 'http://127.0.0.1:11434/v1',
+    );
+    expect(openAiLocal).toBeDefined();
+    expect(openAiLocal?.note).toContain('AI_LOCAL_MODEL_ENDPOINTS');
+    expect(openAiLocal?.note).toContain('/v1/chat/completions');
+
+    const anthropicLocal = AI_BASE_URL_EXAMPLES.find(
+      (ex) => ex.provider === 'anthropic' && ex.base_url === 'http://127.0.0.1:11434/v1',
+    );
+    expect(anthropicLocal).toBeDefined();
+    expect(anthropicLocal?.note).toContain('AI_LOCAL_MODEL_ENDPOINTS');
+    expect(anthropicLocal?.note).toContain('/v1/messages');
   });
 
   it('previews OpenAI, Anthropic, and DeepSeek endpoints without duplicating version or endpoint paths', () => {

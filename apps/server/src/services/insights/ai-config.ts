@@ -15,7 +15,7 @@ import { createModelWeeklyAiChannel } from './ai-channel';
 import { AiSecretError, decryptAiApiKey, encryptAiApiKey } from './ai-crypto';
 import {
   AiDestinationError,
-  DEFAULT_AI_SECURITY_POLICY,
+  createAiSecurityPolicy,
   normalizeAiBaseUrl,
   type AiSecurityPolicy,
   type NormalizedAiBaseUrl,
@@ -83,7 +83,7 @@ export interface SaveAiModelConfigOptions {
 export async function saveAiModelConfig(options: SaveAiModelConfigOptions): Promise<AiModelConfigView> {
   const { db, userId, input } = options;
   const env = options.env ?? process.env;
-  const policy = options.policy ?? DEFAULT_AI_SECURITY_POLICY;
+  const policy = options.policy ?? createAiSecurityPolicy(env);
 
   let normalized: NormalizedAiBaseUrl;
   try {
@@ -181,6 +181,8 @@ export function createWeeklyAiChannelResolver(
   options: WeeklyAiChannelResolverOptions,
 ): (userId: string) => Promise<WeeklyAiChannel | null> {
   const { db } = options;
+  const env = options.env ?? process.env;
+  const policy = options.policy ?? createAiSecurityPolicy(env);
   return async (userId: string): Promise<WeeklyAiChannel | null> => {
     const row = await findAiModelConfig(db, userId);
     if (!row) return null;
@@ -193,8 +195,8 @@ export function createWeeklyAiChannelResolver(
         model: row.model,
         apiKeyCiphertext: row.api_key_ciphertext,
       },
-      env: options.env,
-      policy: options.policy,
+      env,
+      policy,
       ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     });
   };

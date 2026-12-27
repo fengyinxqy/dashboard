@@ -219,6 +219,7 @@ export interface AiDelegationCreateInput {
   project_id?: string | null;
   assignee_id?: string | null;
   assignee_type?: AssigneeType | null;
+  attachments?: FeatureRequestAttachmentInput[];
 }
 
 export interface AiDelegationListParams {

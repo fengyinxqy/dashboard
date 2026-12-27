@@ -1,11 +1,28 @@
 <script setup lang="ts">
-import type { AiDelegation, AiDelegationPreview, AssigneeType, Task } from '@dashboard/shared';
-import { AlertTriangle, Bot, RefreshCw, ShieldCheck, Sparkles } from 'lucide-vue-next';
+import {
+  FEATURE_REQUEST_ATTACHMENT_MIME_TYPES,
+  FEATURE_REQUEST_MAX_ATTACHMENTS,
+  type AiDelegation,
+  type AiDelegationPreview,
+  type AssigneeType,
+  type Task,
+} from '@dashboard/shared';
+import {
+  AlertTriangle,
+  Bot,
+  ImagePlus,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  X,
+} from 'lucide-vue-next';
 import {
   NAlert,
   NButton,
   NForm,
   NFormItem,
+  NImage,
+  NImageGroup,
   NInput,
   NModal,
   NSelect,
@@ -15,18 +32,27 @@ import {
   useMessage,
 } from 'naive-ui';
 import { computed, reactive, ref, watch } from 'vue';
+import { ApiError } from '@/api/client';
 import { api } from '@/api/endpoints';
+import {
+  formatFileSize,
+  usePastedImages,
+  type AddImagesResult,
+} from '@/composables/usePastedImages';
 
 const props = defineProps<{
   show: boolean;
   sourceTask?: Task | null;
   initialText?: string;
+  initialFiles?: File[];
 }>();
 
 const emit = defineEmits<{
   'update:show': [value: boolean];
   created: [delegation: AiDelegation];
 }>();
+
+const IMAGE_ACCEPT = FEATURE_REQUEST_ATTACHMENT_MIME_TYPES.join(',');
 
 const message = useMessage();
 
@@ -36,6 +62,19 @@ const previewError = ref<string | null>(null);
 const preview = ref<AiDelegationPreview | null>(null);
 const submitting = ref(false);
 const requestId = ref<string>('');
+const fileInputRef = ref<HTMLInputElement | null>(null);
+const isDraggingImages = ref(false);
+let dragDepth = 0;
+
+const {
+  images: pendingImages,
+  canAddMore,
+  addFiles,
+  handlePaste,
+  removeImage,
+  clearImages,
+  toAttachmentInputs,
+} = usePastedImages();
 
 const form = reactive<{
   title: string;
@@ -134,9 +173,103 @@ async function generatePreview(): Promise<void> {
   }
 }
 
+function reportImageAddResult(result: AddImagesResult, source: 'paste' | 'add'): void {
+  if (result.added.length > 0) {
+    const verb = source === 'paste' ? '已粘贴' : '已添加';
+    message.success(`${verb} ${result.added.length} 张图片`);
+  }
+  for (const warning of result.warnings) {
+    message.warning(warning);
+  }
+}
+
+function handleImagePaste(event: ClipboardEvent): void {
+  if (submitting.value) return;
+  const result = handlePaste(event);
+  if (result.added.length > 0 || result.warnings.length > 0) {
+    reportImageAddResult(result, 'paste');
+  }
+}
+
+function triggerFilePicker(): void {
+  if (submitting.value || !canAddMore.value) return;
+  fileInputRef.value?.click();
+}
+
+function handleFileInputChange(event: Event): void {
+  const input = event.target as HTMLInputElement;
+  if (input.files && input.files.length > 0) {
+    reportImageAddResult(addFiles(input.files), 'add');
+  }
+  input.value = '';
+}
+
+function hasFileTransfer(event: DragEvent): boolean {
+  return Array.from(event.dataTransfer?.types ?? []).includes('Files');
+}
+
+function handleDragEnter(event: DragEvent): void {
+  if (submitting.value || !hasFileTransfer(event)) return;
+  event.preventDefault();
+  dragDepth += 1;
+  isDraggingImages.value = true;
+}
+
+function handleDragOver(event: DragEvent): void {
+  if (submitting.value || !hasFileTransfer(event)) return;
+  event.preventDefault();
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect = 'copy';
+  }
+}
+
+function handleDragLeave(): void {
+  if (!isDraggingImages.value) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) {
+    isDraggingImages.value = false;
+  }
+}
+
+function handleDrop(event: DragEvent): void {
+  dragDepth = 0;
+  isDraggingImages.value = false;
+  if (submitting.value) return;
+  const files = event.dataTransfer?.files;
+  if (!files || files.length === 0) return;
+  event.preventDefault();
+  reportImageAddResult(addFiles(files), 'add');
+}
+
+function handleRemovePendingImage(id: string): void {
+  if (submitting.value) return;
+  removeImage(id);
+}
+
+function handleFormShortcutKeydown(e: KeyboardEvent): void {
+  if (e.isComposing || e.keyCode === 229) return;
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    e.preventDefault();
+    void handleConfirmSubmit();
+  }
+}
+
+function formatSubmitError(err: unknown): string {
+  if (err instanceof ApiError && Array.isArray(err.details) && err.details.length > 0) {
+    const first = err.details[0] as { message?: unknown } | null;
+    if (first && typeof first.message === 'string' && first.message.trim()) {
+      return first.message;
+    }
+  }
+  return err instanceof Error ? err.message : '提交 AI 委派失败，可保持窗口直接重试';
+}
+
 watch(
-  () => [props.show, props.sourceTask?.id, props.initialText] as const,
+  () => [props.show, props.sourceTask?.id, props.initialText, props.initialFiles] as const,
   ([visible]) => {
+    dragDepth = 0;
+    isDraggingImages.value = false;
+    clearImages();
     if (!visible) return;
     preview.value = null;
     previewError.value = null;
@@ -146,6 +279,13 @@ watch(
     form.expected_deliverable = '';
     form.project_id = null;
     form.assignee_key = null;
+
+    if (props.initialFiles && props.initialFiles.length > 0) {
+      const res = addFiles(props.initialFiles);
+      for (const warning of res.warnings) {
+        message.warning(warning);
+      }
+    }
 
     if (props.sourceTask) {
       draftText.value = props.sourceTask.title;
@@ -185,6 +325,7 @@ async function handleConfirmSubmit(): Promise<void> {
     if (!requestId.value) {
       requestId.value = newRequestId();
     }
+    const attachments = await toAttachmentInputs();
     const res = await api.createAiDelegation({
       request_id: requestId.value,
       source_task_id: props.sourceTask?.id ?? null,
@@ -194,8 +335,10 @@ async function handleConfirmSubmit(): Promise<void> {
       project_id: form.project_id,
       assignee_id,
       assignee_type,
+      ...(attachments.length > 0 ? { attachments } : {}),
     });
 
+    clearImages();
     if (res.data.status === 'failed') {
       message.warning(
         `已记录委派，但远端提交失败：${res.data.error || '桥接暂不可用'}，可在 AI 任务中心安全重试`,
@@ -209,7 +352,7 @@ async function handleConfirmSubmit(): Promise<void> {
     emit('created', res.data);
     emit('update:show', false);
   } catch (err) {
-    message.error(err instanceof Error ? err.message : '提交 AI 委派失败，可保持窗口直接重试');
+    message.error(formatSubmitError(err));
   } finally {
     submitting.value = false;
   }
@@ -225,7 +368,30 @@ async function handleConfirmSubmit(): Promise<void> {
     :bordered="true"
     @update:show="emit('update:show', $event)"
   >
-    <div class="delegate-stack">
+    <div
+      class="delegate-stack"
+      :class="{ 'is-dragging': isDraggingImages }"
+      @paste="handleImagePaste"
+      @dragenter="handleDragEnter"
+      @dragover="handleDragOver"
+      @dragleave="handleDragLeave"
+      @drop="handleDrop"
+    >
+      <input
+        ref="fileInputRef"
+        type="file"
+        :accept="IMAGE_ACCEPT"
+        multiple
+        class="sr-only"
+        tabindex="-1"
+        @change="handleFileInputChange"
+      />
+
+      <div v-if="isDraggingImages" class="drop-overlay" aria-hidden="true">
+        <ImagePlus :size="18" />
+        <span>松开即可添加图片（最多 {{ FEATURE_REQUEST_MAX_ATTACHMENTS }} 张）</span>
+      </div>
+
       <!-- Source Task Pill or Freeform Prompt Input -->
       <div v-if="sourceTask" class="source-task-banner">
         <Bot :size="15" aria-hidden="true" />
@@ -248,23 +414,73 @@ async function handleConfirmSubmit(): Promise<void> {
           v-model:value="draftText"
           type="textarea"
           :autosize="{ minRows: 2, maxRows: 4 }"
-          placeholder="例如：调研三款视频生成工具，整理一张对比表"
+          placeholder="例如：调研三款视频生成工具，或描述需求与问题（支持 Ctrl+V 粘贴截图）"
           @keydown.ctrl.enter="generatePreview"
           @keydown.meta.enter="generatePreview"
         />
         <div class="freeform-actions">
           <span class="freeform-hint">独立发起不会额外生成个人待办任务</span>
-          <NButton
-            size="small"
-            type="primary"
-            secondary
-            :loading="loadingPreview"
-            :disabled="!draftText.trim()"
-            @click="generatePreview"
-          >
-            <template #icon><Sparkles :size="13" aria-hidden="true" /></template>
-            {{ preview ? '重新生成预览' : '生成委派预览' }}
-          </NButton>
+          <div class="freeform-action-btns">
+            <NButton
+              v-if="!preview"
+              size="small"
+              quaternary
+              attr-type="button"
+              :disabled="submitting || !canAddMore"
+              @click="triggerFilePicker"
+            >
+              <template #icon><ImagePlus :size="13" aria-hidden="true" /></template>
+              添加图片{{ pendingImages.length > 0 ? ` (${pendingImages.length}/${FEATURE_REQUEST_MAX_ATTACHMENTS})` : '' }}
+            </NButton>
+            <NButton
+              size="small"
+              type="primary"
+              secondary
+              :loading="loadingPreview"
+              :disabled="!draftText.trim()"
+              @click="generatePreview"
+            >
+              <template #icon><Sparkles :size="13" aria-hidden="true" /></template>
+              {{ preview ? '重新生成预览' : '生成委派预览' }}
+            </NButton>
+          </div>
+        </div>
+
+        <div
+          v-if="!preview && pendingImages.length > 0"
+          class="pending-attachments"
+          :class="{ 'is-disabled': submitting }"
+          aria-label="待提交图片预览"
+        >
+          <NImageGroup show-toolbar-tooltip>
+            <div class="attachment-grid">
+              <div
+                v-for="img in pendingImages"
+                :key="img.id"
+                class="pending-thumb"
+                :title="`${img.filename}（${formatFileSize(img.size)}）`"
+              >
+                <NImage
+                  :src="img.previewUrl"
+                  :alt="img.filename"
+                  object-fit="cover"
+                  :preview-disabled="submitting"
+                  show-toolbar-tooltip
+                  class="thumb-image"
+                />
+                <button
+                  type="button"
+                  class="thumb-remove-btn"
+                  :disabled="submitting"
+                  :aria-label="`移除图片 ${img.filename}`"
+                  :title="`移除 ${img.filename}`"
+                  @click.stop="handleRemovePendingImage(img.id)"
+                >
+                  <X :size="11" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          </NImageGroup>
         </div>
       </div>
 
@@ -306,6 +522,7 @@ async function handleConfirmSubmit(): Promise<void> {
                 v-model:value="form.title"
                 maxlength="200"
                 placeholder="简明描述要交给 AI 完成的事项"
+                @keydown="handleFormShortcutKeydown"
               />
             </NFormItem>
 
@@ -314,8 +531,73 @@ async function handleConfirmSubmit(): Promise<void> {
                 v-model:value="form.description"
                 type="textarea"
                 :autosize="{ minRows: 3, maxRows: 6 }"
-                placeholder="补充背景、约束条件与参考信息"
+                placeholder="补充背景、约束条件、复现步骤（支持直接 Ctrl+V 粘贴截图）"
+                @keydown="handleFormShortcutKeydown"
               />
+            </NFormItem>
+
+            <NFormItem label="附带图片（可选）">
+              <div class="attachment-composer">
+                <div class="attachment-toolbar">
+                  <span class="attachment-hint">
+                    支持 <span class="kbd-hint">Ctrl</span> + <span class="kbd-hint">V</span> 粘贴截图、拖拽或点击上传（≤ {{ FEATURE_REQUEST_MAX_ATTACHMENTS }} 张，单张 ≤ 5MB）
+                    <span
+                      v-if="pendingImages.length > 0"
+                      class="attachment-counter tabular-nums"
+                    >
+                      · {{ pendingImages.length }} / {{ FEATURE_REQUEST_MAX_ATTACHMENTS }}
+                    </span>
+                  </span>
+
+                  <NButton
+                    size="tiny"
+                    quaternary
+                    attr-type="button"
+                    :disabled="submitting || !canAddMore"
+                    @click="triggerFilePicker"
+                  >
+                    <template #icon><ImagePlus :size="13" aria-hidden="true" /></template>
+                    添加图片
+                  </NButton>
+                </div>
+
+                <div
+                  v-if="pendingImages.length > 0"
+                  class="pending-attachments"
+                  :class="{ 'is-disabled': submitting }"
+                  aria-label="待提交图片预览"
+                >
+                  <NImageGroup show-toolbar-tooltip>
+                    <div class="attachment-grid">
+                      <div
+                        v-for="img in pendingImages"
+                        :key="img.id"
+                        class="pending-thumb"
+                        :title="`${img.filename}（${formatFileSize(img.size)}）`"
+                      >
+                        <NImage
+                          :src="img.previewUrl"
+                          :alt="img.filename"
+                          object-fit="cover"
+                          :preview-disabled="submitting"
+                          show-toolbar-tooltip
+                          class="thumb-image"
+                        />
+                        <button
+                          type="button"
+                          class="thumb-remove-btn"
+                          :disabled="submitting"
+                          :aria-label="`移除图片 ${img.filename}`"
+                          :title="`移除 ${img.filename}`"
+                          @click.stop="handleRemovePendingImage(img.id)"
+                        >
+                          <X :size="11" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                  </NImageGroup>
+                </div>
+              </div>
             </NFormItem>
 
             <NFormItem label="期望交付物">
@@ -323,6 +605,7 @@ async function handleConfirmSubmit(): Promise<void> {
                 v-model:value="form.expected_deliverable"
                 maxlength="500"
                 placeholder="例如：一张对比表 / 可运行代码改动与验证说明"
+                @keydown="handleFormShortcutKeydown"
               />
             </NFormItem>
 
@@ -355,7 +638,7 @@ async function handleConfirmSubmit(): Promise<void> {
         <div class="privacy-note">
           <ShieldCheck :size="14" aria-hidden="true" />
           <span>
-            仅在确认后提交上方预览内容，不会附带您的私人便签或每日复盘。
+            仅在确认后提交上方预览内容{{ pendingImages.length > 0 ? '及所附图片' : '' }}，不会附带您的私人便签或每日复盘。
             <template v-if="isFreeform">不会额外创建个人任务。</template>
           </span>
           <NTag size="tiny" :bordered="false" style="margin-left: auto">
@@ -384,9 +667,28 @@ async function handleConfirmSubmit(): Promise<void> {
 
 <style scoped>
 .delegate-stack {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.drop-overlay {
+  position: absolute;
+  inset: -4px;
+  z-index: 6;
+  border-radius: var(--radius-md);
+  border: 1.5px dashed var(--accent);
+  background: var(--accent-soft);
+  backdrop-filter: blur(2px);
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  pointer-events: none;
 }
 
 .source-task-banner {
@@ -423,7 +725,15 @@ async function handleConfirmSubmit(): Promise<void> {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.freeform-action-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
 }
 
 .freeform-hint {
@@ -449,9 +759,141 @@ async function handleConfirmSubmit(): Promise<void> {
   gap: 12px;
 }
 
+.attachment-composer {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+}
+
+.attachment-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.attachment-hint {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.attachment-counter {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.pending-attachments {
+  padding-top: 2px;
+}
+
+.pending-attachments.is-disabled {
+  opacity: 0.6;
+  pointer-events: none;
+}
+
+.attachment-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pending-thumb {
+  position: relative;
+  width: 68px;
+  height: 68px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  overflow: hidden;
+  flex-shrink: 0;
+  transition: border-color 0.14s ease;
+}
+
+.pending-thumb:hover {
+  border-color: var(--border-strong);
+}
+
+.thumb-image {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.thumb-image :deep(img) {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  cursor: zoom-in;
+}
+
+.thumb-remove-btn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  z-index: 2;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: rgba(24, 24, 27, 0.76);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.14s ease, background-color 0.14s ease;
+}
+
+.pending-thumb:hover .thumb-remove-btn,
+.pending-thumb:focus-within .thumb-remove-btn,
+.thumb-remove-btn:focus-visible {
+  opacity: 1;
+}
+
+.thumb-remove-btn:hover {
+  background: var(--danger);
+}
+
+.thumb-remove-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.thumb-remove-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
 .privacy-note {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 7px;
   padding: 8px 11px;
   border-radius: var(--radius-sm);
@@ -459,6 +901,12 @@ async function handleConfirmSubmit(): Promise<void> {
   border: 1px solid var(--border-subtle);
   font-size: 12px;
   color: var(--text-secondary);
+}
+
+@media (hover: none), (pointer: coarse), (max-width: 640px) {
+  .thumb-remove-btn {
+    opacity: 0.92;
+  }
 }
 
 @media (max-width: 560px) {

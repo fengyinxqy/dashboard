@@ -8,7 +8,6 @@ import {
   ExternalLink,
   FileText,
   Flame,
-  MessageSquarePlus,
   Moon,
   Play,
   Plus,
@@ -33,7 +32,6 @@ const emit = defineEmits<{
   'quick-new-task': [];
   'quick-new-note': [];
   'quick-new-event': [];
-  'quick-feature-request': [];
   'quick-ai-delegate': [];
 }>();
 
@@ -53,7 +51,6 @@ interface PaletteItem {
     | 'theme'
     | 'density'
     | 'timer'
-    | 'request'
     | 'ai';
   external?: boolean;
   run: () => void;
@@ -119,22 +116,11 @@ const quickItems = computed<PaletteItem[]>(() => [
     id: 'act-ai-delegate',
     group: '快捷操作',
     label: '交给 AI 执行',
-    sublabel: '自然语言描述任务，预览确认后派发给 AI',
+    sublabel: '自然语言描述任务或提需求（支持附带截图），预览确认后派发给 AI',
     icon: 'ai',
     run: () => {
       close();
       emit('quick-ai-delegate');
-    },
-  },
-  {
-    id: 'act-feature-request',
-    group: '快捷操作',
-    label: '提需求 / 反馈想法',
-    sublabel: '提交需求并由开发小队自动领取',
-    icon: 'request',
-    run: () => {
-      close();
-      emit('quick-feature-request');
     },
   },
   {
@@ -445,7 +431,6 @@ function handleKeydown(e: KeyboardEvent): void {
               <Flame v-else-if="item.icon === 'habit'" :size="15" />
               <Timer v-else-if="item.icon === 'timer'" :size="15" />
               <Bot v-else-if="item.icon === 'ai'" :size="15" />
-              <MessageSquarePlus v-else-if="item.icon === 'request'" :size="15" />
               <component
                 :is="themeStore.isDark ? Sun : Moon"
                 v-else-if="item.icon === 'theme'"

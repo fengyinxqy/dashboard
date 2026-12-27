@@ -6,6 +6,7 @@ import {
   ExternalLink,
   Plus,
   RefreshCw,
+  RotateCcw,
   Sparkles,
   WifiOff,
 } from 'lucide-vue-next';
@@ -20,8 +21,11 @@ import {
 } from 'naive-ui';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
+import { api } from '@/api/endpoints';
 import AiDelegateModal from '@/components/AiDelegateModal.vue';
+import AiDelegationAttachmentGrid from '@/components/AiDelegationAttachmentGrid.vue';
 import AiDelegationDetailDrawer from '@/components/AiDelegationDetailDrawer.vue';
+import { extractImagesFromClipboard } from '@/composables/usePastedImages';
 import { getAiStatusMeta, useAiDelegationsStore } from '@/stores/aiDelegations';
 import { formatRelativeTime } from '@/utils/date';
 
@@ -35,8 +39,10 @@ const activeTab = ref<FilterTab>('active');
 const quickPrompt = ref('');
 const delegateModalOpen = ref(false);
 const delegateInitialText = ref('');
+const delegateInitialFiles = ref<File[]>([]);
 const detailDrawerOpen = ref(false);
 const activeDelegationId = ref<string | null>(null);
+const retryingIds = ref<Set<string>>(new Set());
 
 const filterTabs = computed<Array<{ key: FilterTab; label: string; count: number }>>(() => {
   const c = aiStore.counts;
@@ -86,12 +92,53 @@ async function handleManualSync(): Promise<void> {
 
 function openQuickDelegate(): void {
   delegateInitialText.value = quickPrompt.value.trim();
+  delegateInitialFiles.value = [];
   delegateModalOpen.value = true;
 }
 
 function openNewDelegate(): void {
   delegateInitialText.value = '';
+  delegateInitialFiles.value = [];
   delegateModalOpen.value = true;
+}
+
+function handleQuickPaste(event: ClipboardEvent): void {
+  const { files, unsupportedImageCount } = extractImagesFromClipboard(event.clipboardData);
+  if (files.length === 0 && unsupportedImageCount === 0) return;
+  if (files.length > 0) {
+    event.preventDefault();
+    const pastedText = event.clipboardData?.getData('text/plain')?.trim() ?? '';
+    delegateInitialText.value = [quickPrompt.value.trim(), pastedText].filter(Boolean).join('\n');
+    delegateInitialFiles.value = files;
+    delegateModalOpen.value = true;
+    if (unsupportedImageCount > 0) {
+      message.warning('仅支持 PNG、JPG、WebP、GIF 格式的图片');
+    }
+  } else if (unsupportedImageCount > 0) {
+    message.warning('仅支持 PNG、JPG、WebP、GIF 格式的图片');
+  }
+}
+
+async function handleRetryCard(item: AiDelegation): Promise<void> {
+  if (retryingIds.value.has(item.id)) return;
+  const next = new Set(retryingIds.value);
+  next.add(item.id);
+  retryingIds.value = next;
+  try {
+    const updated = await api.retryAiDelegation(item.id);
+    if (updated.status === 'failed') {
+      message.warning(`重试后仍未成功：${updated.error || '桥接暂不可用'}`);
+    } else {
+      message.success('安全重试成功，已关联远端工单');
+    }
+    await loadList(true);
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '重试失败');
+  } finally {
+    const cleaned = new Set(retryingIds.value);
+    cleaned.delete(item.id);
+    retryingIds.value = cleaned;
+  }
 }
 
 function openDetail(delegation: AiDelegation): void {
@@ -101,8 +148,16 @@ function openDetail(delegation: AiDelegation): void {
 
 function handleDelegationCreated(created: AiDelegation): void {
   quickPrompt.value = '';
+  delegateInitialFiles.value = [];
   void loadList(true);
   activeDelegationId.value = created.id;
+}
+
+function handleDelegateModalShowChange(visible: boolean): void {
+  delegateModalOpen.value = visible;
+  if (!visible) {
+    delegateInitialFiles.value = [];
+  }
 }
 
 function handleDetailUpdated(): void {
@@ -140,7 +195,7 @@ onUnmounted(() => {
       <div>
         <h1 class="page-title">AI 任务中心</h1>
         <p class="page-subtitle">
-          将调研、整理或开发任务交给 AI，集中跟踪进展、处理阻塞并验收交付成果。
+          将需求、调研或开发任务交给 AI，支持附带截图，集中跟踪进展、处理阻塞并验收交付成果。
         </p>
       </div>
       <div class="header-ops">
@@ -180,12 +235,12 @@ onUnmounted(() => {
     </NAlert>
 
     <!-- Natural Language Quick Delegate Bar -->
-    <section class="surface-card quick-delegate-card">
+    <section class="surface-card quick-delegate-card" @paste="handleQuickPaste">
       <div class="quick-delegate-row">
         <Bot :size="17" class="quick-bot-icon" aria-hidden="true" />
         <NInput
           v-model:value="quickPrompt"
-          placeholder="直接用自然语言交代任务，例如：调研三款视频生成工具，整理一张对比表…"
+          placeholder="直接用自然语言交代任务或提需求（支持 Ctrl+V 粘贴截图），例如：今日工作台增加按优先级筛选…"
           @keyup.enter="openQuickDelegate"
         />
         <NButton type="primary" secondary @click="openQuickDelegate">
@@ -263,23 +318,42 @@ onUnmounted(() => {
             期望交付：{{ item.expected_deliverable || '等待远端领取执行' }}
           </p>
 
+          <AiDelegationAttachmentGrid
+            v-if="item.attachments && item.attachments.length > 0"
+            :attachments="item.attachments"
+            size="sm"
+          />
+
           <div class="card-foot">
             <div class="foot-left">
               <NTag v-if="item.source_task_id" size="tiny" :bordered="false">关联工作台任务</NTag>
               <NTag v-if="item.has_result" size="tiny" type="success" :bordered="false">已有交付结果</NTag>
               <NTag v-if="item.last_sync_error" size="tiny" type="warning" :bordered="false">同步延迟</NTag>
             </div>
-            <a
-              v-if="item.remote_issue_url"
-              :href="item.remote_issue_url"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="card-ext-link"
-              @click.stop
-            >
-              原单
-              <ExternalLink :size="11" aria-hidden="true" />
-            </a>
+            <div class="foot-right">
+              <NButton
+                v-if="item.status === 'failed' && !item.returned_to_self_at"
+                size="tiny"
+                type="primary"
+                secondary
+                :loading="retryingIds.has(item.id)"
+                @click.stop="handleRetryCard(item)"
+              >
+                <template #icon><RotateCcw :size="12" aria-hidden="true" /></template>
+                重试
+              </NButton>
+              <a
+                v-if="item.remote_issue_url"
+                :href="item.remote_issue_url"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="card-ext-link"
+                @click.stop
+              >
+                原单
+                <ExternalLink :size="11" aria-hidden="true" />
+              </a>
+            </div>
           </div>
         </article>
       </div>
@@ -294,8 +368,10 @@ onUnmounted(() => {
     </section>
 
     <AiDelegateModal
-      v-model:show="delegateModalOpen"
+      :show="delegateModalOpen"
       :initial-text="delegateInitialText"
+      :initial-files="delegateInitialFiles"
+      @update:show="handleDelegateModalShowChange"
       @created="handleDelegationCreated"
     />
 
@@ -396,6 +472,10 @@ onUnmounted(() => {
   border-left: 3px solid var(--accent);
 }
 
+.delegation-card.status-failed {
+  border-left: 3px solid var(--danger);
+}
+
 .card-top {
   display: flex;
   align-items: center;
@@ -460,6 +540,13 @@ onUnmounted(() => {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.foot-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .card-ext-link {

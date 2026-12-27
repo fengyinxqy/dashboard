@@ -9,7 +9,6 @@ import {
   LayoutDashboard,
   LineChart,
   Menu,
-  MessageSquarePlus,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
@@ -26,7 +25,6 @@ import AiDelegateModal from '@/components/AiDelegateModal.vue';
 import CommandPalette from '@/components/CommandPalette.vue';
 import DataBackupModal from '@/components/DataBackupModal.vue';
 import EventModal from '@/components/EventModal.vue';
-import FeatureRequestDrawer from '@/components/FeatureRequestDrawer.vue';
 import GlobalPointerGlow from '@/components/GlobalPointerGlow.vue';
 import TaskModal from '@/components/TaskModal.vue';
 import { useAiDelegationsStore } from '@/stores/aiDelegations';
@@ -63,7 +61,6 @@ const collapsed = computed(() =>
 const mobileNavOpen = ref(false);
 const paletteOpen = ref(false);
 const backupOpen = ref(false);
-const featureRequestOpen = ref(false);
 const quickTaskOpen = ref(false);
 const quickEventOpen = ref(false);
 const quickAiDelegateOpen = ref(false);
@@ -113,6 +110,11 @@ function handleQuickNote(): void {
 
 function handleQuickSaved(): void {
   void dashboardStore.fetchToday({ silent: true });
+}
+
+function handleQuickAiCreated(): void {
+  void dashboardStore.fetchToday({ silent: true });
+  void aiStore.refreshList();
 }
 
 watch(
@@ -273,21 +275,6 @@ onUnmounted(() => {
             <template #trigger>
               <button
                 type="button"
-                class="utility-btn utility-btn-accent"
-                aria-label="提需求"
-                @click="featureRequestOpen = true"
-              >
-                <MessageSquarePlus :size="16" aria-hidden="true" />
-                <span :class="{ 'sr-only': collapsed }">提需求</span>
-              </button>
-            </template>
-            提交想法或问题，自动创建工单并领取处理
-          </NTooltip>
-
-          <NTooltip trigger="hover" placement="right">
-            <template #trigger>
-              <button
-                type="button"
                 class="utility-btn"
                 :aria-label="themeStore.isCompact ? '切换为舒适视图密度' : '切换为紧凑视图密度'"
                 @click="themeStore.toggleDensity()"
@@ -350,10 +337,10 @@ onUnmounted(() => {
         <NButton
           quaternary
           size="small"
-          aria-label="提需求"
-          @click="featureRequestOpen = true"
+          aria-label="发起 AI 委派"
+          @click="quickAiDelegateOpen = true"
         >
-          <template #icon><MessageSquarePlus :size="16" aria-hidden="true" /></template>
+          <template #icon><Bot :size="16" aria-hidden="true" /></template>
         </NButton>
         <NButton quaternary size="small" aria-label="全局搜索" @click="paletteOpen = true">
           <template #icon><Search :size="16" aria-hidden="true" /></template>
@@ -386,19 +373,15 @@ onUnmounted(() => {
           >
             <component :is="item.icon" :size="16" aria-hidden="true" />
             <span>{{ item.label }}</span>
+            <span
+              v-if="item.to === '/ai-tasks' && aiAttentionCount > 0"
+              class="nav-badge tabular-nums"
+              :aria-label="`${aiAttentionCount} 项 AI 任务待处理或待验收`"
+            >
+              {{ aiAttentionCount }}
+            </span>
           </RouterLink>
           <div class="mobile-divider" />
-          <button
-            type="button"
-            class="utility-btn utility-btn-accent"
-            @click="
-              mobileNavOpen = false;
-              featureRequestOpen = true;
-            "
-          >
-            <MessageSquarePlus :size="15" aria-hidden="true" />
-            <span>提需求</span>
-          </button>
           <button
             type="button"
             class="utility-btn"
@@ -432,11 +415,9 @@ onUnmounted(() => {
       @quick-new-task="quickTaskOpen = true"
       @quick-new-note="handleQuickNote"
       @quick-new-event="quickEventOpen = true"
-      @quick-feature-request="featureRequestOpen = true"
       @quick-ai-delegate="quickAiDelegateOpen = true"
     />
-    <AiDelegateModal v-model:show="quickAiDelegateOpen" @created="handleQuickSaved" />
-    <FeatureRequestDrawer v-model:show="featureRequestOpen" />
+    <AiDelegateModal v-model:show="quickAiDelegateOpen" @created="handleQuickAiCreated" />
     <DataBackupModal v-model:show="backupOpen" />
     <TaskModal v-model:show="quickTaskOpen" @saved="handleQuickSaved" />
     <EventModal v-model:show="quickEventOpen" @saved="handleQuickSaved" />
@@ -797,16 +778,6 @@ onUnmounted(() => {
 
 .utility-btn:active {
   transform: scale(0.97);
-}
-
-.utility-btn-accent {
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.utility-btn-accent:hover {
-  background: var(--accent-soft);
-  color: var(--accent);
 }
 
 .sr-only {

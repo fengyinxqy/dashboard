@@ -4,6 +4,7 @@ import {
   AlertCircle,
   Archive,
   ExternalLink,
+  Image as ImageIcon,
   Link2,
   MessageSquare,
   RefreshCw,
@@ -26,6 +27,7 @@ import {
 } from 'naive-ui';
 import { computed, ref, watch } from 'vue';
 import { api } from '@/api/endpoints';
+import AiDelegationAttachmentGrid from '@/components/AiDelegationAttachmentGrid.vue';
 import { getAiStatusMeta, useAiDelegationsStore } from '@/stores/aiDelegations';
 import { formatRelativeTime } from '@/utils/date';
 import { renderMarkdownSafe } from '@/utils/markdown';
@@ -314,12 +316,31 @@ const refTypeLabel: Record<string, string> = {
         </NAlert>
 
         <NAlert
-          v-if="detail.status === 'failed' && detail.error"
+          v-if="detail.status === 'failed'"
           type="error"
           :bordered="false"
           title="提交失败原因"
         >
-          {{ detail.error }}
+          <div class="failed-alert-body">
+            <div class="plain-multiline">
+              {{ detail.error || '远端派发失败，请点击重试重新提交' }}
+            </div>
+            <div v-if="detail.attempts > 1" class="failed-attempts tabular-nums">
+              已尝试 {{ detail.attempts }} 次
+            </div>
+            <div v-if="canRetry" class="failed-alert-actions">
+              <NButton
+                type="error"
+                secondary
+                size="tiny"
+                :loading="retrying"
+                @click="handleRetry"
+              >
+                <template #icon><RotateCcw :size="12" aria-hidden="true" /></template>
+                安全重试提交
+              </NButton>
+            </div>
+          </div>
         </NAlert>
 
         <!-- Blocking Reason (needs_user) -->
@@ -337,6 +358,18 @@ const refTypeLabel: Record<string, string> = {
         <section v-if="detail.latest_progress" class="info-block">
           <div class="block-label">最新进展</div>
           <div class="plain-multiline">{{ detail.latest_progress }}</div>
+        </section>
+
+        <!-- Submitted Image Attachments -->
+        <section
+          v-if="detail.attachments && detail.attachments.length > 0"
+          class="info-block"
+        >
+          <div class="block-label">
+            <ImageIcon :size="13" aria-hidden="true" />
+            附带图片（{{ detail.attachments.length }}）
+          </div>
+          <AiDelegationAttachmentGrid :attachments="detail.attachments" size="md" />
         </section>
 
         <!-- Result & Deliverables -->
@@ -530,6 +563,21 @@ const refTypeLabel: Record<string, string> = {
   align-items: center;
   flex-wrap: wrap;
   gap: 10px;
+}
+
+.failed-alert-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.failed-attempts {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.failed-alert-actions {
+  margin-top: 2px;
 }
 
 .remote-link-btn {

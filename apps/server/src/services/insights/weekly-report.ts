@@ -122,6 +122,7 @@ export interface WeeklyAiInput {
 }
 
 export interface WeeklyAiChannel {
+  suggestBuffer?(metrics: { samples: number; medianRatio: number; availableMinutes: number; loadMinutes: number }): Promise<unknown>;
   readonly name: string;
   generate(input: WeeklyAiInput): Promise<unknown>;
 }

@@ -100,12 +100,14 @@ watch(selectedDate, () => {
   }
 });
 
-async function applyCarryover(items: CarryoverItemInput[], tip: string): Promise<void> {
+async function applyCarryover(items: CarryoverItemInput[], tip: string, date = selectedDate.value): Promise<void> {
   if (applyingCarryover.value || items.length === 0) return;
   applyingCarryover.value = true;
   try {
-    await api.applyCarryover(selectedDate.value, items);
+    await api.applyCarryover(date, items);
+    const draft = reflection.value;
     await loadReview();
+    reflection.value = draft;
     message.success(tip);
     emit('updated');
   } catch (err) {
@@ -115,7 +117,18 @@ async function applyCarryover(items: CarryoverItemInput[], tip: string): Promise
   }
 }
 
+function acceptAdjustment(taskId: string, estimate?: number): void {
+  void applyCarryover([{
+    task_id: taskId, action: 'move', source_date: selectedDate.value,
+    target_date: tomorrowOfSelected.value, ...(estimate ? { estimate } : {}),
+  }], '已顺延至 ' + tomorrowOfSelected.value, tomorrowOfSelected.value);
+}
+
 function handleMoveTomorrow(taskId: string): void {
+  if (reviewData.value?.tomorrow?.some(item => item.task_id === taskId)) {
+    acceptAdjustment(taskId);
+    return;
+  }
   void applyCarryover(
     [{ task_id: taskId, action: 'move', target_date: tomorrowOfSelected.value }],
     `已移至 ${tomorrowOfSelected.value}（保留今日快照）`,
@@ -240,7 +253,7 @@ async function saveReview(status: 'draft' | 'final'): Promise<void> {
             实际专注
           </span>
           <strong class="kpi-val">
-            {{ reviewData.summary.focus_minutes_total > 0 ? `${reviewData.summary.focus_minutes_total}m` : '未记录' }}
+            {{ reviewData.summary.focus_minutes_total > 0 || reviewData.summary.task_comparisons.some(t => t.actual_recorded) ? `${reviewData.summary.focus_minutes_total}m` : '未记录' }}
           </strong>
           <span class="kpi-sub">
             任务 {{ reviewData.summary.actual_focus_minutes_total }}m · 独立 {{ reviewData.summary.standalone_focus_minutes }}m
@@ -249,7 +262,7 @@ async function saveReview(status: 'draft' | 'final'): Promise<void> {
 
         <div class="kpi-box">
           <span class="kpi-label">未计时任务</span>
-          <strong class="kpi-val">{{ reviewData.summary.tasks_without_time }}</strong>
+          <strong class="kpi-val">{{ reviewData.summary.task_comparisons.filter(t => !t.actual_recorded).length }}</strong>
           <span class="kpi-sub">未计时标为「未记录」；AI 不计入个人专注</span>
         </div>
       </section>
@@ -314,6 +327,26 @@ async function saveReview(status: 'draft' | 'final'): Promise<void> {
         </div>
       </section>
 
+      <section v-if="reviewData.tomorrow?.length" class="review-section">
+        <div class="sec-head">
+          <span class="sec-title">明日调整 · {{ tomorrowOfSelected }}</span>
+          <span class="sec-hint">为超时任务留出余量，确认后更新原任务日期和预计时长</span>
+        </div>
+        <div class="remaining-list">
+          <div v-for="item in reviewData.tomorrow" :key="item.task_id" class="remaining-row">
+            <div class="rem-title">
+              {{ item.title }}
+              <div class="sec-hint">
+                {{ item.delta == null ? '缺少可比数据' : item.delta > 0 ? '超出 ' + item.delta + ' 分钟' : '未超时' }}
+                · 建议预留 {{ item.estimate }} 分钟
+              </div>
+            </div>
+            <NButton size="small" secondary type="primary" :disabled="applyingCarryover"
+              @click="acceptAdjustment(item.task_id, item.estimate)">确认顺延</NButton>
+          </div>
+        </div>
+      </section>
+
       <!-- Remaining Tasks Carryover -->
       <section class="review-section">
         <div class="sec-head">
@@ -328,7 +361,9 @@ async function saveReview(status: 'draft' | 'final'): Promise<void> {
             class="remaining-row"
           >
             <span class="rem-title">{{ item.title }}</span>
-            <div class="rem-actions">
+            <span v-if="reviewData.tomorrow && !reviewData.tomorrow.some(t => t.task_id === item.task_id) && !item.is_ai_delegated"
+              class="sec-hint">已处理或日期已变更</span>
+            <div v-else class="rem-actions">
               <NButton
                 size="tiny"
                 type="primary"

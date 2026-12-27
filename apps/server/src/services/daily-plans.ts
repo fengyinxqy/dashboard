@@ -14,6 +14,7 @@ import type {
   ScheduleSuggestionUnscheduled,
   Task,
 } from '@dashboard/shared';
+import type { WeeklyAiChannel } from './insights/weekly-report';
 import type { Db } from '../db';
 import { withTransaction } from '../db';
 import {
@@ -26,6 +27,8 @@ import {
   type TaskRow,
 } from '../db/mappers';
 import {
+  addDays,
+  dayBoundsMs,
   formatLocalDate,
   localMinutesNow,
   minutesToTime,
@@ -317,6 +320,8 @@ export async function updateDailyPlan(
 export interface CarryoverItemInput {
   task_id: string;
   action: 'move' | 'keep' | 'cancel';
+  source_date?: string;
+  estimate?: number;
   target_date?: string | null;
 }
 
@@ -345,6 +350,10 @@ export async function applyCarryover(
         if (targetDate < date) throw AppError.badRequest('结转目标日期不能早于当前处理日期');
       }
 
+      if (item.source_date && (item.action !== 'move' || targetDate !== date ||
+          item.source_date !== addDays(date, -1) || (taskRow.due_date && taskRow.due_date > item.source_date))) {
+        throw AppError.conflict('任务日期已变化，请刷新复盘');
+      }
       const snapshot = mapTask(taskRow);
       const decisionId = randomUUID();
       const inserted = await tx
@@ -374,6 +383,16 @@ export async function applyCarryover(
         .run(date, item.task_id, JSON.stringify(snapshot), stamp);
 
       if (item.action === 'move') {
+        const previous = item.source_date ?? taskRow.due_date ?? formatLocalDate(new Date(taskRow.created_at));
+        if (previous < date) {
+          await tx.prepare(`INSERT INTO daily_task_snapshots (date, task_id, snapshot_json, captured_at)
+            VALUES (?, ?, ?, ?) ON CONFLICT(date, task_id) DO UPDATE
+            SET snapshot_json = excluded.snapshot_json, captured_at = excluded.captured_at`)
+            .run(previous, item.task_id, JSON.stringify(snapshot), stamp);
+        }
+        if (item.source_date && item.estimate) {
+          await tx.prepare('UPDATE tasks SET estimated_minutes = ? WHERE id = ?').run(item.estimate, item.task_id);
+        }
         await tx
           .prepare('UPDATE tasks SET due_date = @due_date, is_today_focus = 0, updated_at = @updated_at WHERE id = @id')
           .run({ id: item.task_id, due_date: targetDate, updated_at: stamp });
@@ -401,15 +420,18 @@ export async function undoCarryover(
       .prepare<CarryoverRow>('SELECT * FROM daily_plan_carryovers WHERE date = ? AND task_id = ?')
       .get(date, taskId);
     if (!decision) throw AppError.notFound('结转记录');
+    const later = await tx.prepare('SELECT id FROM daily_plan_carryovers WHERE task_id = ? AND date > ?').get(taskId, date);
+    if (later) throw AppError.conflict('此任务已有后续安排，请先撤销后续决定');
     const snapshot = parseTaskSnapshot(decision.task_snapshot);
     if (snapshot) {
       await tx
         .prepare(
-          `UPDATE tasks SET due_date = @due_date, cancelled_at = @cancelled_at, is_today_focus = @is_today_focus,
+          `UPDATE tasks SET estimated_minutes = @estimate, due_date = @due_date, cancelled_at = @cancelled_at, is_today_focus = @is_today_focus,
              updated_at = @updated_at WHERE id = @id`,
         )
         .run({
           id: taskId,
+          estimate: snapshot.estimated_minutes ?? null,
           due_date: snapshot.due_date ?? null,
           cancelled_at: snapshot.cancelled_at ?? null,
           is_today_focus: snapshot.is_today_focus ? 1 : 0,
@@ -423,6 +445,7 @@ export async function undoCarryover(
 }
 
 export interface ScheduleSuggestionInput {
+  use_ai?: boolean;
   focus_task_ids?: string[];
   work_start?: string;
   work_end?: string;
@@ -462,6 +485,7 @@ export async function createScheduleSuggestion(
   date: string,
   input: ScheduleSuggestionInput,
   now: Date = new Date(),
+  resolveModel?: () => Promise<WeeklyAiChannel | null | undefined>,
 ): Promise<ScheduleSuggestionPreviewResponse> {
   const planRow = await getPlanRow(db, date);
   const workStart = input.work_start ?? planRow?.work_start ?? DEFAULT_WORK_START;
@@ -511,7 +535,43 @@ export async function createScheduleSuggestion(
   const items: ScheduleSuggestionItem[] = [];
   const unscheduled: ScheduleSuggestionUnscheduled[] = [];
 
-  for (const task of [...focusTasks, ...otherTasks]) {
+  const skipped = new Set((await listCarryoverDecisions(db, date))
+    .filter(item => item.action === 'keep' || (item.target_date && item.target_date > date))
+    .map(item => item.task_id));
+  const tasks = [...focusTasks, ...otherTasks].filter(task => task.status === 'todo' && !skipped.has(task.id));
+  const cutoff = new Date(dayBoundsMs(date).start).toISOString();
+  const history = await db.prepare<{ estimated_minutes: number; actual: number }>(
+    `SELECT t.estimated_minutes, SUM(f.actual_minutes) AS actual
+     FROM tasks t JOIN focus_sessions f ON f.task_id = t.id
+     WHERE t.status = 'done' AND t.estimated_minutes > 0 AND t.completed_at < ?
+       AND f.mode = 'focus' AND f.status = 'completed' AND f.actual_minutes > 0 AND f.ended_at < ?
+     GROUP BY t.id, t.estimated_minutes, t.completed_at ORDER BY t.completed_at DESC, t.id LIMIT 30`,
+  ).all(cutoff, cutoff);
+  const ratios = history.map(row => Number(row.actual) / row.estimated_minutes).sort((a, b) => a - b);
+  const mid = Math.floor(ratios.length / 2);
+  const medianRatio = ratios.length ? (ratios[mid]! + ratios[ratios.length - 1 - mid]!) / 2 : 1;
+  let factor = Math.min(1.5, Math.max(0.75, medianRatio));
+  let method: ScheduleSuggestionPreviewResponse['method'] = 'local';
+  const eligible = tasks.filter(task => !scheduledIds.has(task.id) && !delegatedIds.has(task.id));
+  if (input.use_ai && eligible.length && remaining_minutes > 0) {
+    method = 'fallback';
+    try {
+      const model = await resolveModel?.();
+      const result = await model?.suggestBuffer?.({
+        samples: ratios.length, medianRatio, availableMinutes: remaining_minutes,
+        loadMinutes: eligible.reduce((sum, task) => sum + (task.estimated_minutes ?? DEFAULT_TASK_DURATION_MINUTES), 0),
+      });
+      if (result && typeof result === 'object' && 'factor' in result &&
+          typeof result.factor === 'number' && result.factor >= 0.75 && result.factor <= 1.5) {
+        factor = result.factor;
+        method = 'ai';
+      }
+    } catch {
+      // Model availability never blocks the local planner.
+    }
+  }
+
+  for (const task of tasks) {
     if (delegatedIds.has(task.id)) {
       unscheduled.push({ task_id: task.id, title: task.title, reason: '已交给 AI 执行，不自动排期' });
       continue;
@@ -520,7 +580,12 @@ export async function createScheduleSuggestion(
       unscheduled.push({ task_id: task.id, title: task.title, reason: '当日已有日程安排' });
       continue;
     }
-    const duration = task.estimated_minutes ?? DEFAULT_TASK_DURATION_MINUTES;
+    const estimate = task.estimated_minutes ?? DEFAULT_TASK_DURATION_MINUTES;
+    const duration = Math.max(1, Math.round(estimate * factor));
+    if (items.length >= 50) {
+      unscheduled.push({ task_id: task.id, title: task.title, reason: '单次最多安排 50 项' });
+      continue;
+    }
     const slot = capacities.find((candidate) => candidate.cursor + duration <= candidate.end);
     if (!slot) {
       unscheduled.push({ task_id: task.id, title: task.title, reason: '剩余空档不足' });
@@ -536,7 +601,7 @@ export async function createScheduleSuggestion(
       start_time: minutesToTime(start),
       end_time: minutesToTime(end),
       minutes: duration,
-      estimated_minutes: duration,
+      estimated_minutes: estimate,
     });
   }
 
@@ -556,7 +621,7 @@ export async function createScheduleSuggestion(
     });
   const row = await db.prepare<ScheduleSuggestionRow>('SELECT * FROM schedule_suggestions WHERE id = ?').get(suggestionId);
   if (!row) throw new AppError('INTERNAL_ERROR', 500, '创建排期建议失败');
-  return { suggestion: mapSuggestionEntity(row), free_slots, remaining_minutes };
+  return { method, history_count: ratios.length, suggestion: mapSuggestionEntity(row), free_slots, remaining_minutes };
 }
 
 export interface ConfirmItemInput {
@@ -578,36 +643,16 @@ export async function confirmScheduleSuggestion(
   if (!row) throw AppError.notFound('排期建议');
   const storedItems = parseJsonColumn<ScheduleSuggestionItem[]>(row.items_json, []);
 
-  const requested = input.items;
-  const finalItems: ScheduleSuggestionItem[] = [];
-  if (requested && requested.length > 0) {
-    for (const item of requested) {
-      const stored = storedItems.find((candidate) => candidate.task_id === item.task_id);
-      const taskRow = await db.prepare<TaskRow>('SELECT * FROM tasks WHERE id = ?').get(item.task_id);
-      if (!taskRow) throw AppError.badRequest(`任务不存在：${item.task_id}`);
-      const start = timeToMinutes(item.start_time);
-      const end = timeToMinutes(item.end_time);
-      if (end <= start) throw AppError.badRequest('结束时间必须晚于开始时间');
-      finalItems.push({
-        task_id: item.task_id,
-        title: stored?.title ?? taskRow.title,
-        date: item.date ?? date,
-        start_time: item.start_time,
-        end_time: item.end_time,
-        minutes: end - start,
-        estimated_minutes: stored?.estimated_minutes ?? taskRow.estimated_minutes ?? end - start,
-      });
-    }
-  } else {
-    for (const item of storedItems) {
-      const start = timeToMinutes(item.start_time);
-      const end = timeToMinutes(item.end_time);
-      if (end <= start) throw AppError.badRequest('结束时间必须晚于开始时间');
-      const taskRow = await db.prepare<TaskRow>('SELECT * FROM tasks WHERE id = ?').get(item.task_id);
-      if (!taskRow) throw AppError.badRequest(`任务不存在：${item.task_id}`);
-      finalItems.push({ ...item, date: item.date || date, minutes: end - start });
-    }
+  if (row.confirmed_at) {
+    return { suggestion: mapSuggestionEntity(row), created_events: parseJsonColumn<Event[]>(row.created_events_json, []), deduplicated: true };
   }
+  const finalItems = (input.items ?? storedItems).map(item => {
+    const stored = storedItems.find(candidate => candidate.task_id === item.task_id);
+    if (!stored || (item.date && item.date !== date)) throw AppError.badRequest('只能调整本次预览中的当日任务');
+    const minutes = timeToMinutes(item.end_time) - timeToMinutes(item.start_time);
+    if (minutes <= 0) throw AppError.badRequest('结束时间必须晚于开始时间');
+    return { ...stored, date, start_time: item.start_time, end_time: item.end_time, minutes };
+  });
 
   const stamp = nowIso();
   const outcome = await withTransaction(db, async (tx) => {
@@ -626,8 +671,22 @@ export async function confirmScheduleSuggestion(
       return { suggestion: mapSuggestionEntity(fresh), created_events: created, deduplicated: true };
     }
 
+    // Serialize competing confirmations and event writes on PostgreSQL. SQLite already owns the write lock.
+    if (tx.dialect === 'postgres') await tx.exec('LOCK TABLE events IN SHARE ROW EXCLUSIVE MODE');
+    const busy = await listEventsForDate(tx, date);
+    const delegated = await loadDelegatedTaskIds(tx);
+    const decisions = await listCarryoverDecisions(tx, date);
     const createdEvents: Event[] = [];
     for (const item of finalItems) {
+      const task = await tx.prepare<TaskRow>('SELECT * FROM tasks WHERE id = ?').get(item.task_id);
+      if (!task || task.status !== 'todo' || task.cancelled_at || delegated.has(task.id) ||
+          decisions.some(d => d.task_id === task.id && (d.action === 'keep' || (d.target_date && d.target_date > date)))) {
+        throw AppError.conflict('任务状态已变更，请重新生成建议');
+      }
+      if ([...busy, ...createdEvents].some(event => event.all_day || event.task_id === item.task_id ||
+          (event.start_time && event.end_time && event.start_time < item.end_time && event.end_time > item.start_time))) {
+        throw AppError.conflict('「' + item.title + '」与现有安排冲突，请调整时间或重新生成');
+      }
       const eventId = randomUUID();
       const eventDate = item.date || date;
       await tx

@@ -214,6 +214,14 @@ function buildFocusAllocations(rows: FocusSessionRow[], offsetMinutes: number): 
     .filter((row) => row.status === 'completed' && row.mode === 'focus')
     .sort((a, b) => (a.started_at ?? '').localeCompare(b.started_at ?? ''));
   for (const row of completed) {
+    if (row.actual_minutes === 0 && row.task_id) {
+      const key = localDate(row.started_at, offsetMinutes);
+      if (!key) continue;
+      const rec = result.get(key) ?? { task_minutes: new Map<string, number>(), standalone_minutes: 0, completed_sessions: 0, total_minutes: 0 };
+      if (!rec.task_minutes.has(row.task_id)) rec.task_minutes.set(row.task_id, 0);
+      result.set(key, rec);
+      continue;
+    }
     const intervals = resolveSessionIntervals(row);
     if (intervals.length === 0) continue;
     const byDay = sessionOverlapByDay(intervals, offsetMinutes);
@@ -612,10 +620,11 @@ export class InsightsEngine {
       if (row) dbTasks.set(id, mapTask(row));
     }
 
-    const movedTaskIds = new Set(carryoverRows.filter((row) => row.action === 'move').map((row) => row.task_id));
+    const movedTaskIds = new Set(carryoverRows.filter((row) => row.action === 'move' && row.target_date !== date).map((row) => row.task_id));
     const taskList: Task[] = [];
     for (const id of taskIds) {
-      const task = movedTaskIds.has(id)
+      const movedLater = (dbTasks.get(id)?.due_date ?? '') > date && snapshotByTask.has(id);
+      const task = movedTaskIds.has(id) || movedLater
         ? (snapshotByTask.get(id) ?? dbTasks.get(id))
         : (dbTasks.get(id) ?? snapshotByTask.get(id));
       if (!task) continue;

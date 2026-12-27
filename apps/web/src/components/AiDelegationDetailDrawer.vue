@@ -3,9 +3,11 @@ import type { AiDelegation } from '@dashboard/shared';
 import {
   AlertCircle,
   Archive,
+  Clock3,
   ExternalLink,
   Link2,
   MessageSquare,
+  Paperclip,
   RefreshCw,
   RotateCcw,
   Send,
@@ -17,7 +19,6 @@ import {
   NCheckbox,
   NDrawer,
   NDrawerContent,
-  NEmpty,
   NInput,
   NPopconfirm,
   NSkeleton,
@@ -27,8 +28,15 @@ import {
 import { computed, ref, watch } from 'vue';
 import { api } from '@/api/endpoints';
 import { getAiStatusMeta, useAiDelegationsStore } from '@/stores/aiDelegations';
+import {
+  formatSyncTimestamp,
+  getBlockingNotice,
+  getDelegationStatusGuidance,
+  getDeliverableRefs,
+  getMissingRemoteLinkHint,
+  normalizeExternalUrl,
+} from '@/utils/aiDelegationDetail';
 import { formatRelativeTime } from '@/utils/date';
-import { renderMarkdownSafe } from '@/utils/markdown';
 
 const props = defineProps<{
   show: boolean;
@@ -68,8 +76,30 @@ const statusMeta = computed(() =>
   detail.value ? getAiStatusMeta(detail.value.status) : null,
 );
 
-const renderedResultSummary = computed(() =>
-  detail.value?.result_summary ? renderMarkdownSafe(detail.value.result_summary) : '',
+const remoteIssueUrl = computed(() =>
+  normalizeExternalUrl(detail.value?.remote_issue_url),
+);
+
+const syncTimeText = computed(() =>
+  formatSyncTimestamp(detail.value?.last_synced_at),
+);
+
+const statusGuidance = computed(() =>
+  detail.value
+    ? getDelegationStatusGuidance(detail.value.status, Boolean(remoteIssueUrl.value))
+    : '',
+);
+
+const missingRemoteLinkHint = computed(() =>
+  detail.value && !remoteIssueUrl.value ? getMissingRemoteLinkHint(detail.value) : null,
+);
+
+const blockingNotice = computed(() =>
+  detail.value ? getBlockingNotice(detail.value, Boolean(remoteIssueUrl.value)) : null,
+);
+
+const deliverableRefs = computed(() =>
+  getDeliverableRefs(detail.value?.result_refs, remoteIssueUrl.value),
 );
 
 const canArchive = computed(
@@ -269,6 +299,7 @@ const refTypeLabel: Record<string, string> = {
               size="small"
               :type="statusMeta.tagType"
               :bordered="false"
+              class="status-tag"
             >
               {{ statusMeta.label }}
             </NTag>
@@ -278,32 +309,94 @@ const refTypeLabel: Record<string, string> = {
             <span v-if="detail.remote_issue_identifier" class="remote-id">
               {{ detail.remote_issue_identifier }}
             </span>
-            <span v-if="detail.last_synced_at">
-              最近同步：{{ formatRelativeTime(detail.last_synced_at) }}
+            <span class="meta-sync">
+              <Clock3 :size="12" aria-hidden="true" />
+              最近同步：{{ syncTimeText }}
             </span>
-            <span v-else>尚未同步远端</span>
-            <span v-if="detail.remote_status">远端状态：{{ detail.remote_status }}</span>
+            <span v-if="detail.remote_status" class="meta-remote-status">
+              远端状态：{{ detail.remote_status }}
+            </span>
           </div>
+        </div>
 
-          <div class="detail-top-actions">
+        <!-- Status Overview & Primary Multica Entry -->
+        <section class="status-portal-card" aria-label="任务状态与原单入口">
+          <div class="portal-card-head">
+            <div class="portal-state-pill">
+              <span
+                v-if="statusMeta"
+                class="status-dot"
+                :style="{ background: statusMeta.dotColor }"
+                aria-hidden="true"
+              />
+              <span class="portal-state-text">
+                当前进度：{{ statusMeta?.label ?? detail.status }}
+              </span>
+            </div>
+
             <NButton size="tiny" secondary :loading="syncingOne" @click="handleSyncOne">
               <template #icon><RefreshCw :size="12" aria-hidden="true" /></template>
               刷新同步
             </NButton>
-            <a
-              v-if="detail.remote_issue_url"
-              :href="detail.remote_issue_url"
+          </div>
+
+          <p class="status-guidance">{{ statusGuidance }}</p>
+
+          <div v-if="remoteIssueUrl" class="portal-cta-wrap">
+            <NButton
+              tag="a"
+              type="primary"
+              size="medium"
+              block
+              :href="remoteIssueUrl"
               target="_blank"
               rel="noopener noreferrer"
-              class="remote-link-btn"
+              class="multica-cta-btn"
             >
-              <ExternalLink :size="12" aria-hidden="true" />
-              查看远端原单
-            </a>
+              <template #icon><ExternalLink :size="15" aria-hidden="true" /></template>
+              <span>去 Multica 查看详情</span>
+              <span v-if="detail.remote_issue_identifier" class="cta-issue-key tabular-nums">
+                {{ detail.remote_issue_identifier }}
+              </span>
+            </NButton>
           </div>
-        </div>
 
-        <!-- Sync Delay / Error Alert -->
+          <NAlert
+            v-else-if="missingRemoteLinkHint"
+            type="warning"
+            :bordered="false"
+            title="缺少 Multica 原单链接"
+            class="missing-link-alert"
+          >
+            {{ missingRemoteLinkHint }}
+          </NAlert>
+        </section>
+
+        <!-- Blocking Notice (needs_user / blocking_reason) -->
+        <NAlert
+          v-if="blockingNotice"
+          type="error"
+          :bordered="false"
+          :title="blockingNotice.title"
+        >
+          <template #icon><AlertCircle :size="15" aria-hidden="true" /></template>
+          <div v-if="blockingNotice.detailLine" class="blocking-reason-line">
+            {{ blockingNotice.detailLine }}
+          </div>
+          <div class="blocking-summary">{{ blockingNotice.summary }}</div>
+        </NAlert>
+
+        <!-- Submission Failure Alert -->
+        <NAlert
+          v-if="detail.status === 'failed'"
+          type="error"
+          :bordered="false"
+          title="提交失败原因"
+        >
+          {{ detail.error || '委派提交失败，请重试提交或转回自己处理。' }}
+        </NAlert>
+
+        <!-- Sync Delay Alert -->
         <NAlert
           v-if="detail.last_sync_error"
           type="warning"
@@ -313,72 +406,40 @@ const refTypeLabel: Record<string, string> = {
           {{ detail.last_sync_error }}
         </NAlert>
 
-        <NAlert
-          v-if="detail.status === 'failed' && detail.error"
-          type="error"
-          :bordered="false"
-          title="提交失败原因"
-        >
-          {{ detail.error }}
-        </NAlert>
-
-        <!-- Blocking Reason (needs_user) -->
-        <NAlert
-          v-if="detail.blocking_reason"
-          type="error"
-          :bordered="false"
-          title="需要您处理 / 阻塞原因"
-        >
-          <template #icon><AlertCircle :size="15" aria-hidden="true" /></template>
-          <div class="plain-multiline">{{ detail.blocking_reason }}</div>
-        </NAlert>
-
-        <!-- Latest Progress -->
-        <section v-if="detail.latest_progress" class="info-block">
-          <div class="block-label">最新进展</div>
-          <div class="plain-multiline">{{ detail.latest_progress }}</div>
-        </section>
-
-        <!-- Result & Deliverables -->
-        <section class="info-block result-block">
-          <div class="block-label">验收成果与附件</div>
-          <template v-if="detail.has_result || detail.result_summary || detail.result_refs.length > 0">
-            <div
-              v-if="renderedResultSummary"
-              class="md-prose result-prose"
-              v-html="renderedResultSummary"
-            />
-            <div v-if="detail.result_refs.length > 0" class="result-refs">
-              <a
-                v-for="(refItem, idx) in detail.result_refs"
-                :key="`${refItem.url}-${idx}`"
-                :href="refItem.url"
-                target="_blank"
-                rel="noopener noreferrer"
-                class="ref-chip"
-              >
-                <Link2 :size="12" aria-hidden="true" />
-                <span class="ref-type">{{ refTypeLabel[refItem.type] ?? refItem.type }}</span>
-                <span class="ref-title">{{ refItem.title || refItem.url }}</span>
-                <ExternalLink :size="11" aria-hidden="true" />
-              </a>
-            </div>
-          </template>
-          <div v-else class="no-result-box">
-            <NEmpty size="small" description="暂无回传成果或附件">
-              <template v-if="detail.remote_issue_url" #extra>
-                <a
-                  :href="detail.remote_issue_url"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="remote-link-btn"
-                >
-                  <ExternalLink :size="12" aria-hidden="true" />
-                  前往原单查看
-                </a>
-              </template>
-            </NEmpty>
+        <!-- Attachments & Deliverable Links (No remote body/summary echo) -->
+        <section class="info-block attachments-block">
+          <div class="block-label">
+            <Paperclip :size="13" aria-hidden="true" />
+            <span>附件与相关链接</span>
+            <span v-if="deliverableRefs.length > 0" class="count-pill tabular-nums">
+              {{ deliverableRefs.length }}
+            </span>
           </div>
+
+          <div v-if="deliverableRefs.length > 0" class="result-refs">
+            <a
+              v-for="(refItem, idx) in deliverableRefs"
+              :key="`${refItem.safeUrl}-${idx}`"
+              :href="refItem.safeUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="ref-chip"
+            >
+              <Link2 :size="12" aria-hidden="true" class="ref-icon" />
+              <span class="ref-type">{{ refTypeLabel[refItem.type] ?? refItem.type }}</span>
+              <span class="ref-title">{{ refItem.title || refItem.safeUrl }}</span>
+              <ExternalLink :size="11" aria-hidden="true" class="ref-icon" />
+            </a>
+          </div>
+          <p v-else class="empty-inline-hint">
+            {{
+              detail.has_result
+                ? remoteIssueUrl
+                  ? '暂无单独附件，完整交付正文请通过上方「去 Multica 查看详情」查看。'
+                  : '暂无单独附件；请先「刷新同步」获取原单链接，或在 Multica 中查看交付正文。'
+                : '暂无远端附件。'
+            }}
+          </p>
         </section>
 
         <!-- Expected Deliverable & Description -->
@@ -386,7 +447,7 @@ const refTypeLabel: Record<string, string> = {
           <div class="block-label">期望交付物</div>
           <div class="plain-multiline">{{ detail.expected_deliverable || '未填写' }}</div>
           <template v-if="detail.description">
-            <div class="block-label" style="margin-top: 10px">委派说明</div>
+            <div class="block-label section-sub-label">委派说明</div>
             <div class="plain-multiline muted-text">{{ detail.description }}</div>
           </template>
         </section>
@@ -504,18 +565,34 @@ const refTypeLabel: Record<string, string> = {
 
 .detail-title {
   margin: 0;
+  min-width: 0;
   font-size: 16px;
   font-weight: 700;
   line-height: 1.4;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.status-tag {
+  flex-shrink: 0;
 }
 
 .detail-meta-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px 12px;
   font-size: 12px;
+  color: var(--text-muted);
+}
+
+.meta-sync {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.meta-remote-status {
   color: var(--text-muted);
 }
 
@@ -525,24 +602,85 @@ const refTypeLabel: Record<string, string> = {
   color: var(--accent);
 }
 
-.detail-top-actions {
+.status-portal-card {
+  padding: 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--accent-border);
+  box-shadow: var(--shadow-xs);
   display: flex;
-  align-items: center;
-  flex-wrap: wrap;
+  flex-direction: column;
   gap: 10px;
 }
 
-.remote-link-btn {
-  display: inline-flex;
+.portal-card-head {
+  display: flex;
   align-items: center;
-  gap: 5px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--accent);
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
-.remote-link-btn:hover {
-  text-decoration: underline;
+.portal-state-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.portal-state-text {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.status-guidance {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.portal-cta-wrap {
+  display: flex;
+}
+
+.multica-cta-btn {
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.cta-issue-key {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, currentColor 15%, transparent);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.missing-link-alert {
+  margin-top: 2px;
+}
+
+.blocking-reason-line {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+  margin-bottom: 4px;
+}
+
+.blocking-summary {
+  font-size: 12.5px;
+  line-height: 1.5;
 }
 
 .info-block,
@@ -556,7 +694,7 @@ const refTypeLabel: Record<string, string> = {
   gap: 8px;
 }
 
-.result-block {
+.attachments-block {
   background: var(--bg-surface);
 }
 
@@ -567,6 +705,19 @@ const refTypeLabel: Record<string, string> = {
   font-size: 12px;
   font-weight: 600;
   color: var(--text-secondary);
+}
+
+.section-sub-label {
+  margin-top: 10px;
+}
+
+.count-pill {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
 }
 
 .plain-multiline {
@@ -581,33 +732,43 @@ const refTypeLabel: Record<string, string> = {
   color: var(--text-secondary);
 }
 
-.result-prose {
-  font-size: 13.5px;
+.empty-inline-hint {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-muted);
 }
 
 .result-refs {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-top: 4px;
+  margin-top: 2px;
 }
 
 .ref-chip {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 9px;
+  padding: 5px 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background: var(--bg-subtle);
   font-size: 12px;
   color: var(--text-primary);
   max-width: 100%;
+  min-width: 0;
+  text-decoration: none;
+  transition: border-color 0.15s ease, color 0.15s ease;
 }
 
 .ref-chip:hover {
   border-color: var(--accent-border);
   color: var(--accent);
+}
+
+.ref-icon {
+  flex-shrink: 0;
 }
 
 .ref-type {
@@ -620,10 +781,7 @@ const refTypeLabel: Record<string, string> = {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.no-result-box {
-  padding: 10px 0;
+  min-width: 0;
 }
 
 .archive-box {
@@ -640,6 +798,7 @@ const refTypeLabel: Record<string, string> = {
 .action-hint {
   font-size: 11.5px;
   color: var(--text-muted);
+  line-height: 1.45;
 }
 
 .recovery-row {
@@ -684,11 +843,33 @@ const refTypeLabel: Record<string, string> = {
   font-size: 12.5px;
   color: var(--text-primary);
   white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .feedback-time {
   margin-top: 3px;
   font-size: 11px;
   color: var(--text-muted);
+}
+
+@media (max-width: 640px) {
+  .status-portal-card,
+  .info-block,
+  .action-card {
+    padding: 12px;
+  }
+
+  .ref-chip {
+    width: 100%;
+  }
+
+  .feedback-footer {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .feedback-footer :deep(.n-button) {
+    align-self: flex-end;
+  }
 }
 </style>

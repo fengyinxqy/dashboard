@@ -288,6 +288,7 @@ export interface DashboardToday {
   date_start: string;
   date_end: string;
   focus_tasks: Task[];
+  task_focus_minutes?: Record<string, number>;
   today_tasks: Task[];
   today_completed: Task[];
   habits: HabitWithStats[];
@@ -397,6 +398,7 @@ export const habitListQuerySchema = z
 
 export const focusSessionCreateSchema = z
   .object({
+    session_id: z.string().uuid().optional(),
     task_id: idSchema.nullable().optional(),
     mode: focusModeSchema.default('focus'),
     planned_minutes: z.number().int().min(1).max(600),
@@ -642,6 +644,8 @@ export const carryoverItemSchema = z
   .object({
     task_id: idSchema,
     action: carryoverActionSchema,
+    source_date: dateSchema.optional(),
+    estimate: z.number().int().min(1).max(1440).optional(),
     target_date: dateSchema.nullable().optional(),
   })
   .strict();
@@ -652,6 +656,7 @@ export const carryoverApplySchema = z
 
 export const scheduleSuggestionCreateSchema = z
   .object({
+    use_ai: z.boolean().optional(),
     focus_task_ids: z
       .array(idSchema)
       .max(3, '最多选择 3 个专注任务')
@@ -755,6 +760,8 @@ export interface ScheduleSuggestionEntity {
 }
 
 export interface ScheduleSuggestionPreviewResponse {
+  method?: 'local' | 'ai' | 'fallback';
+  history_count?: number;
   suggestion: ScheduleSuggestionEntity;
   free_slots: DailyPlanFreeSlot[];
   remaining_minutes: number;
@@ -807,6 +814,7 @@ export interface DailyReviewSummary {
 }
 
 export interface DailyReviewResponse {
+  tomorrow?: Array<{ task_id: string; title: string; estimate: number; delta: number | null }>;
   date: string;
   review: DailyReviewEntity | null;
   summary: DailyReviewSummary;

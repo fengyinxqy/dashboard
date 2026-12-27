@@ -298,7 +298,7 @@ const focusTaskIdSet = computed(() => new Set(topFocusTasks.value.map((t) => t.i
 const showPlanPromptBanner = computed(() => {
   const dp = dashboard.data?.daily_plan;
   if (!dp) return false;
-  return !dp.focus_configured && !dp.skipped_at;
+  return (!dp.focus_configured || dp.carryover_count > 0) && !dp.skipped_at;
 });
 
 const aiDelegations = computed(() => dashboard.data?.ai_delegations ?? []);
@@ -572,16 +572,14 @@ async function handleSyncAi(): Promise<void> {
 }
 
 function startFocusOnTask(task: Task): void {
+  if (focusTimer.hasActiveSession) {
+    message.info('请先结束当前计时，再开始新的专注');
+    return;
+  }
   focusTimer.setLinkedTask(task.id, task.title);
-  if (focusTimer.mode !== 'focus' && !focusTimer.isRunning) {
-    focusTimer.setModeAndDuration('focus', 25);
-  }
-  if (!focusTimer.isRunning) {
-    focusTimer.start();
-    message.success(`已关联并开始专注「${task.title}」`);
-  } else {
-    message.info(`已切换当前专注关联任务为「${task.title}」`);
-  }
+  if (focusTimer.mode !== 'focus') focusTimer.setModeAndDuration('focus', 25);
+  focusTimer.start();
+  message.success(`已关联并开始专注「${task.title}」`);
 }
 
 async function toggleHabitToday(habit: HabitWithStats): Promise<void> {
@@ -1280,6 +1278,9 @@ onUnmounted(() => {
                   <button type="button" class="task-body" @click="openEditTask(task)">
                     <span class="task-title">{{ task.title }}</span>
                     <span class="task-meta">
+                      <span v-if="dashboard.data.task_focus_minutes?.[task.id] != null" class="due-text tabular-nums">
+                        已专注 {{ dashboard.data.task_focus_minutes[task.id] }}m
+                      </span>
                       <NTag
                         v-if="delegationByTaskId.get(task.id)"
                         size="tiny"

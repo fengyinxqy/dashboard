@@ -92,6 +92,7 @@ export function registerDashboardRoutes(app: FastifyInstance, ctx: AppContext): 
       date_start: start,
       date_end: end,
       focus_tasks: focusTasks,
+      task_focus_minutes: Object.fromEntries(focusAllocation.task_minutes),
       today_tasks: todayTasks.map(mapTask),
       today_completed: todayCompleted.map(mapTask),
       habits,

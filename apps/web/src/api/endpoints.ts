@@ -82,6 +82,7 @@ export interface HabitCreateInput {
 export type HabitUpdateInput = Partial<HabitCreateInput>;
 
 export interface FocusSessionCreateInput {
+  session_id?: string;
   task_id?: string | null;
   mode?: 'focus' | 'break';
   planned_minutes: number;
@@ -176,10 +177,13 @@ export interface DailyPlanUpdateInput {
 export interface CarryoverItemInput {
   task_id: string;
   action: CarryoverAction;
+  source_date?: string;
+  estimate?: number;
   target_date?: string | null;
 }
 
 export interface ScheduleSuggestionCreateInput {
+  use_ai?: boolean;
   focus_task_ids?: string[];
   work_start?: string;
   work_end?: string;

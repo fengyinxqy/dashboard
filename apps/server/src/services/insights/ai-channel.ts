@@ -127,9 +127,7 @@ function buildUserPrompt(input: WeeklyAiInput): string {
   return `本周聚合指标快照（JSON，仅聚合值）：\n${JSON.stringify(snapshot)}`;
 }
 
-function buildRequestBody(provider: AiProvider, model: string, input: WeeklyAiInput): string {
-  const system = buildSystemPrompt();
-  const user = buildUserPrompt(input);
+function buildRequestBody(provider: AiProvider, model: string, system: string, user: string): string {
   if (provider === 'openai') {
     return JSON.stringify({
       model,
@@ -381,57 +379,67 @@ export function createModelWeeklyAiChannel(options: WeeklyAiModelChannelOptions)
 
   return {
     name: `model:${config.provider}:${config.model}`,
-    async generate(input: WeeklyAiInput): Promise<unknown> {
-      const env = options.env ?? process.env;
-      const policy = options.policy ?? createAiSecurityPolicy(env);
-
-      let apiKey: string;
-      try {
-        apiKey = await decryptAiApiKey(config.apiKeyCiphertext, env);
-      } catch (error) {
-        if (error instanceof AiSecretError) {
-          throw new WeeklyAiChannelError('config_error', error.message);
-        }
-        throw new WeeklyAiChannelError('config_error', '已保存的 API Key 无法解密，请重新保存');
-      }
-
-      let normalized: NormalizedAiBaseUrl;
-      let addresses: string[];
-      try {
-        normalized = normalizeAiBaseUrl(config.baseUrl, policy);
-        addresses = await resolveAllowedAiAddresses(normalized.hostname, policy, {
-          protocol: normalized.protocol,
-          port: normalized.port,
-        });
-      } catch (error) {
-        const message = error instanceof AiDestinationError ? error.message : '模型服务地址无效';
-        const hostname = error instanceof AiDestinationError ? error.hostname : undefined;
-        throw new WeeklyAiChannelError('invalid_destination', message, {
-          ...(error instanceof AiDestinationError ? { destinationCode: error.code } : {}),
-          ...(hostname !== undefined ? { hostname, loopbackTarget: isLoopbackHostname(hostname) } : {}),
-          ...(error instanceof AiDestinationError && error.blockedAddresses
-            ? { blockedAddresses: error.blockedAddresses }
-            : {}),
-        });
-      }
-
-      const endpoint = buildAiEndpointUrl(config.provider, normalized);
-      const body = buildRequestBody(config.provider, config.model, input);
-      const response = await sendJsonRequest({
-        endpoint,
-        address: addresses[0]!,
-        serverName: normalized.isIpLiteral ? null : normalized.hostname,
-        provider: config.provider,
-        apiKey,
-        body,
-        timeoutMs,
-        maxResponseBytes,
-        loopbackTarget: isLoopbackHostname(normalized.hostname),
-      });
-      assertSuccessStatus(response);
-      const payload = parseJsonBody(response.body);
-      const text = extractModelText(config.provider, payload);
-      return parseModelOutput(text);
+    generate(input: WeeklyAiInput) {
+      return send(buildSystemPrompt(), buildUserPrompt(input));
+    },
+    suggestBuffer(metrics) {
+      return send(
+        '根据已完成任务样本数、实际与预计耗时比中位数、可用分钟和负荷分钟，建议统一的任务时长系数。只返回 JSON {"factor":1.1}，范围 0.75 到 1.5。',
+        JSON.stringify(metrics),
+      );
     },
   };
+
+  async function send(system: string, user: string): Promise<unknown> {
+    const env = options.env ?? process.env;
+    const policy = options.policy ?? createAiSecurityPolicy(env);
+
+    let apiKey: string;
+    try {
+      apiKey = await decryptAiApiKey(config.apiKeyCiphertext, env);
+    } catch (error) {
+      if (error instanceof AiSecretError) {
+        throw new WeeklyAiChannelError('config_error', error.message);
+      }
+      throw new WeeklyAiChannelError('config_error', '已保存的 API Key 无法解密，请重新保存');
+    }
+
+    let normalized: NormalizedAiBaseUrl;
+    let addresses: string[];
+    try {
+      normalized = normalizeAiBaseUrl(config.baseUrl, policy);
+      addresses = await resolveAllowedAiAddresses(normalized.hostname, policy, {
+        protocol: normalized.protocol,
+        port: normalized.port,
+      });
+    } catch (error) {
+      const message = error instanceof AiDestinationError ? error.message : '模型服务地址无效';
+      const hostname = error instanceof AiDestinationError ? error.hostname : undefined;
+      throw new WeeklyAiChannelError('invalid_destination', message, {
+        ...(error instanceof AiDestinationError ? { destinationCode: error.code } : {}),
+        ...(hostname !== undefined ? { hostname, loopbackTarget: isLoopbackHostname(hostname) } : {}),
+        ...(error instanceof AiDestinationError && error.blockedAddresses
+          ? { blockedAddresses: error.blockedAddresses }
+          : {}),
+      });
+    }
+
+    const endpoint = buildAiEndpointUrl(config.provider, normalized);
+    const body = buildRequestBody(config.provider, config.model, system, user);
+    const response = await sendJsonRequest({
+      endpoint,
+      address: addresses[0]!,
+      serverName: normalized.isIpLiteral ? null : normalized.hostname,
+      provider: config.provider,
+      apiKey,
+      body,
+      timeoutMs,
+      maxResponseBytes,
+      loopbackTarget: isLoopbackHostname(normalized.hostname),
+    });
+    assertSuccessStatus(response);
+    const payload = parseJsonBody(response.body);
+    const text = extractModelText(config.provider, payload);
+    return parseModelOutput(text);
+  }
 }

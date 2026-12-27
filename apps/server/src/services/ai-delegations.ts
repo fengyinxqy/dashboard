@@ -416,10 +416,43 @@ export async function dispatchAiDelegation(
   const claimedRow = await requireRowById(db, row.id);
   const projectId = claimedRow.project_id ?? bridge.defaultProjectId;
   const assigneeId = claimedRow.assignee_id ?? bridge.defaultAssigneeId;
-  const assigneeType = claimedRow.assignee_type ?? bridge.defaultAssigneeType;
-  if (!projectId || !assigneeId || !assigneeType) {
+  if (!projectId || !assigneeId) {
     await markDispatchFailure(db, row.id, '缺少目标项目或执行人配置，无法提交到 Multica', now);
     return requireRowById(db, row.id);
+  }
+  let assigneeType = claimedRow.assignee_type;
+  if (!assigneeType) {
+    if (assigneeId === bridge.defaultAssigneeId && bridge.defaultAssigneeType) {
+      assigneeType = bridge.defaultAssigneeType;
+    } else {
+      // 历史迁移记录没有 assignee_type，真实桥接的默认执行人类型为空，需要反查执行人列表
+      let assignees: BridgeAssignee[];
+      try {
+        assignees = await bridge.listAssignees();
+      } catch (error) {
+        await markDispatchFailure(db, row.id, `无法获取执行人列表：${errorMessage(error)}`, now);
+        return requireRowById(db, row.id);
+      }
+      const match = assignees.find((item) => item.id === assigneeId);
+      if (!match) {
+        await markDispatchFailure(db, row.id, '执行人不存在或已不可用，无法提交到 Multica', now);
+        return requireRowById(db, row.id);
+      }
+      assigneeType = match.type;
+    }
+  }
+  if (
+    claimedRow.project_id !== projectId ||
+    claimedRow.assignee_id !== assigneeId ||
+    claimedRow.assignee_type !== assigneeType
+  ) {
+    // 回填解析出的项目/执行人，后续重试与详情不再依赖桥接默认配置
+    await db
+      .prepare(
+        `UPDATE ai_delegations SET project_id = @project_id, assignee_id = @assignee_id, assignee_type = @assignee_type
+         WHERE id = @id`,
+      )
+      .run({ id: row.id, project_id: projectId, assignee_id: assigneeId, assignee_type: assigneeType });
   }
 
   try {

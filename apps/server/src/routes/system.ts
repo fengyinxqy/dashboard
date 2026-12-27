@@ -152,6 +152,7 @@ export function registerSystemRoutes(app: FastifyInstance, ctx: AppContext): voi
           for (const table of [
             'weekly_reports',
             'ai_delegation_feedback',
+            'ai_delegation_attachments',
             'ai_delegations',
             'schedule_suggestions',
             'daily_reviews',

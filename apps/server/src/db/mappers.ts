@@ -1,5 +1,6 @@
 import type {
   AiDelegation,
+  AiDelegationAttachment,
   AiDelegationResultRef,
   AiDelegationStatus,
   AssigneeType,
@@ -339,6 +340,26 @@ export function mapAiDelegation(row: AiDelegationRow): AiDelegation {
     dispatched_at: row.dispatched_at,
     created_at: row.created_at,
     updated_at: row.updated_at,
+  };
+}
+
+export interface AiDelegationAttachmentRow {
+  id: string;
+  delegation_id: string;
+  filename: string;
+  mime_type: string;
+  size: number;
+  sort_order: number;
+  created_at: string;
+}
+
+export function mapAiDelegationAttachment(row: AiDelegationAttachmentRow): AiDelegationAttachment {
+  return {
+    id: row.id,
+    filename: row.filename,
+    mime_type: row.mime_type,
+    size: row.size,
+    url: `/api/ai-delegations/${encodeURIComponent(row.delegation_id)}/attachments/${encodeURIComponent(row.id)}`,
   };
 }
 

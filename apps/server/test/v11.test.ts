@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
@@ -12,6 +12,8 @@ import {
   BridgeRequestError,
   BridgeUnavailableError,
   delegationMarker,
+  descriptionMatchesDelegation,
+  legacyFeatureRequestMarker,
   type BridgeAssignee,
   type BridgeComment,
   type BridgeCommentAttachment,
@@ -98,9 +100,8 @@ class FakeBridge implements MulticaBridge {
       this.markerSearchFailures -= 1;
       throw new BridgeRequestError('检索超时', null, true);
     }
-    const marker = delegationMarker(delegationId);
     for (const issue of this.issues.values()) {
-      if (issue.description.includes(marker)) return { ...issue };
+      if (descriptionMatchesDelegation(issue.description, delegationId)) return { ...issue };
     }
     return null;
   }
@@ -222,6 +223,12 @@ async function createDelegation(payload: Record<string, unknown>) {
     ...payload,
   });
 }
+
+// 1x1 透明 PNG，用于校验上传类型、落盘和二进制回传
+const TINY_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+);
 
 describe('每日计划空档计算', () => {
   it('09:00-18:00、now=10:00 且两段重叠日程时剩余 390 分钟；全天日程和过去日期无空档', () => {
@@ -1088,6 +1095,482 @@ describe('AI 任务中心', () => {
       total: 3,
     });
     expect(typeof dashboard.body.data.daily_plan.remaining_minutes).toBe('number');
+  });
+
+  it('历史提需求按原工单 ID 幂等并入 AI 任务中心，保留状态/附件/权限且不新建远端工单', async () => {
+    const at = '2026-12-01T10:00:00.000Z';
+    const insertRequest = ctx.db.prepare(
+      `INSERT INTO feature_requests
+         (id, title, description, status, issue_id, issue_identifier, error, attempts, created_at, updated_at, claimed_at)
+       VALUES (@id, @title, @description, @status, @issue_id, @issue_identifier, @error, @attempts, @created_at, @updated_at, @claimed_at)`,
+    );
+    const insertLegacyAttachment = ctx.db.prepare(
+      `INSERT INTO feature_request_attachments
+         (id, request_id, filename, mime_type, size, sort_order, created_at, data)
+       VALUES (@id, @request_id, @filename, @mime_type, @size, @sort_order, @created_at, @data)`,
+    );
+
+    await insertRequest.run({
+      id: 'legacy-claimed',
+      title: '历史已领取需求',
+      description: '整理历史资料',
+      status: 'claimed',
+      issue_id: 'remote-legacy-1',
+      issue_identifier: 'ARI-900',
+      error: null,
+      attempts: 1,
+      created_at: at,
+      updated_at: at,
+      claimed_at: at,
+    });
+    await insertLegacyAttachment.run({
+      id: 'legacy-att-1',
+      request_id: 'legacy-claimed',
+      filename: '截图.png',
+      mime_type: 'image/png',
+      size: TINY_PNG.length,
+      sort_order: 0,
+      created_at: at,
+      data: TINY_PNG,
+    });
+
+    await insertRequest.run({
+      id: 'legacy-claimed-no-issue',
+      title: '缺少工单信息的历史需求',
+      description: '',
+      status: 'claimed',
+      issue_id: null,
+      issue_identifier: null,
+      error: null,
+      attempts: 1,
+      created_at: at,
+      updated_at: at,
+      claimed_at: at,
+    });
+    await insertRequest.run({
+      id: 'legacy-failed',
+      title: '历史失败需求',
+      description: '',
+      status: 'failed',
+      issue_id: null,
+      issue_identifier: null,
+      error: '旧提交超时',
+      attempts: 2,
+      created_at: at,
+      updated_at: at,
+      claimed_at: null,
+    });
+    await insertRequest.run({
+      id: 'legacy-pending',
+      title: '历史待领取需求',
+      description: '',
+      status: 'pending',
+      issue_id: null,
+      issue_identifier: null,
+      error: null,
+      attempts: 0,
+      created_at: at,
+      updated_at: at,
+      claimed_at: null,
+    });
+
+    // 历史附件只存在于旧磁盘目录（data 列为空）
+    await insertRequest.run({
+      id: 'legacy-disk',
+      title: '磁盘附件历史需求',
+      description: '',
+      status: 'claimed',
+      issue_id: 'remote-legacy-disk',
+      issue_identifier: 'ARI-901',
+      error: null,
+      attempts: 1,
+      created_at: at,
+      updated_at: at,
+      claimed_at: at,
+    });
+    await insertLegacyAttachment.run({
+      id: 'legacy-att-disk',
+      request_id: 'legacy-disk',
+      filename: '旧图.png',
+      mime_type: 'image/png',
+      size: TINY_PNG.length,
+      sort_order: 0,
+      created_at: at,
+      data: null,
+    });
+    const legacyDir = path.join(ctx.dataDir, 'attachments', 'feature-requests', 'legacy-disk');
+    mkdirSync(legacyDir, { recursive: true });
+    writeFileSync(path.join(legacyDir, 'legacy-att-disk.png'), TINY_PNG);
+
+    // 已存在同 ID 委派：保留原状态与不可见权限，已有附件不被历史附件覆盖
+    await ctx.db
+      .prepare(
+        `INSERT INTO ai_delegations
+           (id, request_id, title, description, expected_deliverable, status, result_refs, attempts, accessible, created_at, updated_at)
+         VALUES (?, ?, ?, '', '已有交付物', 'running', '[]', 1, 0, ?, ?)`,
+      )
+      .run('legacy-existing', 'legacy-existing', '已有委派', at, at);
+    await ctx.db
+      .prepare(
+        `INSERT INTO ai_delegation_attachments
+           (id, delegation_id, filename, mime_type, size, sort_order, created_at, data)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run('legacy-att-existing', 'legacy-existing', '已有附件.png', 'image/png', TINY_PNG.length, 0, at, TINY_PNG);
+    await insertRequest.run({
+      id: 'legacy-existing',
+      title: '重复历史需求',
+      description: '',
+      status: 'claimed',
+      issue_id: null,
+      issue_identifier: null,
+      error: null,
+      attempts: 1,
+      created_at: at,
+      updated_at: at,
+      claimed_at: at,
+    });
+    await insertLegacyAttachment.run({
+      id: 'legacy-att-existing',
+      request_id: 'legacy-existing',
+      filename: '旧版附件.png',
+      mime_type: 'image/png',
+      size: TINY_PNG.length,
+      sort_order: 0,
+      created_at: at,
+      data: TINY_PNG,
+    });
+
+    // 已存在相同远端工单 ID 的委派：按远端工单去重，附件补挂到已有委派
+    await ctx.db
+      .prepare(
+        `INSERT INTO ai_delegations
+           (id, request_id, title, description, expected_deliverable, status, remote_issue_id, remote_issue_identifier,
+            result_refs, attempts, accessible, created_at, updated_at)
+         VALUES (?, ?, ?, '', '已有结果', 'pending_acceptance', ?, ?, '[]', 1, 1, ?, ?)`,
+      )
+      .run('existing-by-issue', 'existing-by-issue', '已有远端工单委派', 'remote-dedupe-issue', 'ARI-777', at, at);
+    await insertRequest.run({
+      id: 'legacy-by-issue',
+      title: '历史同工单需求',
+      description: '',
+      status: 'claimed',
+      issue_id: 'remote-dedupe-issue',
+      issue_identifier: 'ARI-777',
+      error: null,
+      attempts: 1,
+      created_at: at,
+      updated_at: at,
+      claimed_at: at,
+    });
+    await insertLegacyAttachment.run({
+      id: 'legacy-att-dedupe',
+      request_id: 'legacy-by-issue',
+      filename: '同工单.png',
+      mime_type: 'image/png',
+      size: TINY_PNG.length,
+      sort_order: 0,
+      created_at: at,
+      data: TINY_PNG,
+    });
+
+    const firstSync = await call('POST', '/api/ai-delegations/sync', { ids: ['legacy-failed'] });
+    expect(firstSync.status).toBe(200);
+    expect(ctx.bridge.createCalls).toBe(0);
+    expect(ctx.bridge.issues.size).toBe(0);
+
+    const list = await call('GET', '/api/ai-delegations?limit=100');
+    expect(list.status).toBe(200);
+    const items = new Map<string, Record<string, any>>(
+      (list.body.data as Array<Record<string, any>>).map((item) => [item.id as string, item]),
+    );
+    expect(list.body.meta.total).toBe(6);
+
+    const claimed = items.get('legacy-claimed')!;
+    expect(claimed).toMatchObject({
+      request_id: 'legacy-claimed',
+      status: 'awaiting_pickup',
+      remote_issue_id: 'remote-legacy-1',
+      remote_issue_identifier: 'ARI-900',
+      error: null,
+      attempts: 1,
+      accessible: true,
+      dispatched_at: at,
+      created_at: at,
+      updated_at: at,
+    });
+    expect(claimed.expected_deliverable).toBeTruthy();
+    expect(claimed.attachments).toEqual([
+      {
+        id: 'legacy-att-1',
+        filename: '截图.png',
+        mime_type: 'image/png',
+        size: TINY_PNG.length,
+        url: '/api/ai-delegations/legacy-claimed/attachments/legacy-att-1',
+      },
+    ]);
+
+    expect(items.get('legacy-claimed-no-issue')).toMatchObject({
+      status: 'failed',
+      remote_issue_id: null,
+      error: '历史提需求记录缺少远端工单信息',
+      attempts: 1,
+    });
+    expect(items.get('legacy-failed')).toMatchObject({
+      status: 'failed',
+      error: '旧提交超时',
+      attempts: 2,
+    });
+    expect(items.get('legacy-pending')).toMatchObject({
+      status: 'failed',
+      error: '历史提需求记录未完成领取',
+      attempts: 0,
+    });
+
+    // 已有委派保持原状态与权限，附件不被覆盖
+    const existingRow = (await ctx.db
+      .prepare('SELECT id, title, status, accessible FROM ai_delegations WHERE id = ?')
+      .get('legacy-existing')) as { id: string; title: string; status: string; accessible: number };
+    expect(existingRow).toMatchObject({ title: '已有委派', status: 'running', accessible: 0 });
+    const existingAttachments = (await ctx.db
+      .prepare('SELECT id, filename FROM ai_delegation_attachments WHERE delegation_id = ?')
+      .all('legacy-existing')) as Array<{ id: string; filename: string }>;
+    expect(existingAttachments).toEqual([{ id: 'legacy-att-existing', filename: '已有附件.png' }]);
+
+    // 同远端工单去重：不新增委派，附件补挂到已有委派
+    const dedupedRow = await ctx.db
+      .prepare('SELECT id FROM ai_delegations WHERE id = ? OR request_id = ?')
+      .get('legacy-by-issue', 'legacy-by-issue');
+    expect(dedupedRow).toBeUndefined();
+    const existingByIssue = await call('GET', '/api/ai-delegations/existing-by-issue');
+    expect(existingByIssue.status).toBe(200);
+    expect(existingByIssue.body.data).toMatchObject({ status: 'pending_acceptance', accessible: true });
+    expect(existingByIssue.body.data.attachments).toEqual([
+      {
+        id: 'legacy-att-dedupe',
+        filename: '同工单.png',
+        mime_type: 'image/png',
+        size: TINY_PNG.length,
+        url: '/api/ai-delegations/existing-by-issue/attachments/legacy-att-dedupe',
+      },
+    ]);
+
+    // 附件内容回传：新目录、旧磁盘回退、不可见委派返回 404
+    const direct = await ctx.app.inject({
+      method: 'GET',
+      url: '/api/ai-delegations/legacy-claimed/attachments/legacy-att-1',
+    });
+    expect(direct.statusCode).toBe(200);
+    expect(direct.headers['content-type']).toBe('image/png');
+    expect(direct.headers['x-content-type-options']).toBe('nosniff');
+    expect(Buffer.compare(direct.rawPayload, TINY_PNG)).toBe(0);
+
+    const diskFallback = await ctx.app.inject({
+      method: 'GET',
+      url: '/api/ai-delegations/legacy-disk/attachments/legacy-att-disk',
+    });
+    expect(diskFallback.statusCode).toBe(200);
+    expect(diskFallback.headers['content-type']).toBe('image/png');
+    expect(Buffer.compare(diskFallback.rawPayload, TINY_PNG)).toBe(0);
+
+    const hidden = await ctx.app.inject({
+      method: 'GET',
+      url: '/api/ai-delegations/legacy-existing/attachments/legacy-att-existing',
+    });
+    expect(hidden.statusCode).toBe(404);
+
+    // 重复同步幂等：不新增委派/附件，不新建远端工单
+    const countDelegations = async () =>
+      Number(((await ctx.db.prepare('SELECT COUNT(*) AS total FROM ai_delegations').get()) as { total: number }).total);
+    const countAttachments = async () =>
+      Number(
+        ((await ctx.db.prepare('SELECT COUNT(*) AS total FROM ai_delegation_attachments').get()) as { total: number }).total,
+      );
+    const delegationsBefore = await countDelegations();
+    const attachmentsBefore = await countAttachments();
+    const secondSync = await call('POST', '/api/ai-delegations/sync', { ids: ['legacy-failed'] });
+    expect(secondSync.status).toBe(200);
+    expect(await countDelegations()).toBe(delegationsBefore);
+    expect(await countAttachments()).toBe(attachmentsBefore);
+    expect(ctx.bridge.createCalls).toBe(0);
+    expect(ctx.bridge.issues.size).toBe(0);
+  });
+
+  it('AI 委派支持图片上传、响应引用、失败保留与重试重传，非法图片被拦截', async () => {
+    const pngBase64 = TINY_PNG.toString('base64');
+    const created = await createDelegation({
+      request_id: 'req-img-1',
+      title: '带图委派',
+      attachments: [{ filename: '截图.png', mime_type: 'image/png', data_base64: pngBase64 }],
+    });
+    expect(created.status).toBe(201);
+    const id = created.body.data.id as string;
+    const attachments = created.body.data.attachments as Array<{
+      id: string;
+      filename: string;
+      mime_type: string;
+      size: number;
+      url: string;
+    }>;
+    expect(attachments).toHaveLength(1);
+    const attachment = attachments[0]!;
+    expect(attachment).toMatchObject({
+      filename: '截图.png',
+      mime_type: 'image/png',
+      size: TINY_PNG.length,
+      url: `/api/ai-delegations/${id}/attachments/${attachment.id}`,
+    });
+
+    expect(ctx.bridge.createCalls).toBe(1);
+    const sentAttachments = ctx.bridge.createInputs[0]!.attachments;
+    expect(sentAttachments).toHaveLength(1);
+    expect(sentAttachments![0]).toMatchObject({ filename: '截图.png', mimeType: 'image/png' });
+    expect(Buffer.compare(sentAttachments![0]!.bytes, TINY_PNG)).toBe(0);
+
+    const raw = await ctx.app.inject({ method: 'GET', url: attachment.url });
+    expect(raw.statusCode).toBe(200);
+    expect(raw.headers['content-type']).toBe('image/png');
+    expect(Buffer.compare(raw.rawPayload, TINY_PNG)).toBe(0);
+
+    const detail = await call('GET', `/api/ai-delegations/${id}`);
+    expect(detail.body.data.attachments).toEqual(attachments);
+    const list = await call('GET', '/api/ai-delegations');
+    const listed = (list.body.data as Array<{ id: string; attachments: unknown[] }>).find((item) => item.id === id);
+    expect(listed?.attachments).toEqual(attachments);
+    const dashboard = await call('GET', '/api/dashboard/today');
+    const dashItem = (
+      dashboard.body.data.ai_delegations as Array<{ id: string; attachments: unknown[] }>
+    ).find((item) => item.id === id);
+    expect(dashItem?.attachments).toEqual(attachments);
+
+    // 重复 request_id 返回已有委派与原有附件，不追加新附件、不重复提交
+    const duplicate = await createDelegation({
+      request_id: 'req-img-1',
+      title: '重复提交',
+      attachments: [{ filename: '另一张.png', mime_type: 'image/png', data_base64: pngBase64 }],
+    });
+    expect(duplicate.status).toBe(200);
+    expect(duplicate.body.meta.created).toBe(false);
+    expect(duplicate.body.data.id).toBe(id);
+    expect(duplicate.body.data.attachments).toEqual(attachments);
+    expect(ctx.bridge.createCalls).toBe(1);
+
+    const badBase64 = await createDelegation({
+      request_id: 'req-img-bad',
+      title: '非法 base64',
+      attachments: [{ filename: '坏图.png', mime_type: 'image/png', data_base64: 'not@@base64' }],
+    });
+    expect(badBase64.status).toBe(400);
+    expect(badBase64.body.error.message).toContain('Base64');
+
+    const wrongMagic = await createDelegation({
+      request_id: 'req-img-magic',
+      title: '类型不符',
+      attachments: [
+        { filename: '假图.png', mime_type: 'image/png', data_base64: Buffer.from('hello world').toString('base64') },
+      ],
+    });
+    expect(wrongMagic.status).toBe(400);
+    expect(wrongMagic.body.error.message).toContain('不一致');
+
+    const tooMany = await createDelegation({
+      request_id: 'req-img-many',
+      title: '超数量',
+      attachments: Array.from({ length: 6 }, (_, index) => ({
+        filename: `图${index + 1}.png`,
+        mime_type: 'image/png',
+        data_base64: pngBase64,
+      })),
+    });
+    expect(tooMany.status).toBe(400);
+    expect(tooMany.body.error.code).toBe('VALIDATION_ERROR');
+    expect(JSON.stringify(tooMany.body.error.details)).toContain('最多支持附带 5 张图片');
+
+    const oversize = await createDelegation({
+      request_id: 'req-img-big',
+      title: '超大图',
+      attachments: [
+        {
+          filename: '大图.png',
+          mime_type: 'image/png',
+          data_base64: Buffer.alloc(5 * 1024 * 1024 + 1, 0x89).toString('base64'),
+        },
+      ],
+    });
+    expect(oversize.status).toBe(400);
+    expect(oversize.body.error.message).toContain('5MB');
+    expect(ctx.bridge.createCalls).toBe(1);
+
+    // 提交失败保留本地图片，恢复后重试重新携带附件且只创建一次远端工单
+    ctx.bridge.offline = true;
+    const failed = await createDelegation({
+      request_id: 'req-img-offline',
+      title: '离线带图提交',
+      attachments: [{ filename: '离线图.png', mime_type: 'image/png', data_base64: pngBase64 }],
+    });
+    expect(failed.status).toBe(201);
+    expect(failed.body.data.status).toBe('failed');
+    expect(failed.body.data.error).toContain('桥接不可用');
+    expect(failed.body.data.attachments).toHaveLength(1);
+    const failedId = failed.body.data.id as string;
+    expect(ctx.bridge.createCalls).toBe(1);
+    ctx.bridge.offline = false;
+
+    const retried = await call('POST', `/api/ai-delegations/${failedId}/retry`);
+    expect(retried.status).toBe(200);
+    expect(retried.body.data).toMatchObject({ status: 'awaiting_pickup', attempts: 2 });
+    expect(retried.body.data.attachments).toHaveLength(1);
+    expect(ctx.bridge.createCalls).toBe(2);
+    const retryAttachments = ctx.bridge.createInputs[1]!.attachments;
+    expect(retryAttachments).toHaveLength(1);
+    expect(Buffer.compare(retryAttachments![0]!.bytes, TINY_PNG)).toBe(0);
+
+    // 导入覆盖模式会清理委派附件，不触发外键冲突
+    const exported = await call('GET', '/api/export');
+    expect(exported.status).toBe(200);
+    const replaced = await call('POST', '/api/import?mode=replace', exported.body);
+    expect(replaced.status).toBe(200);
+    const remaining = (await ctx.db
+      .prepare('SELECT COUNT(*) AS total FROM ai_delegation_attachments')
+      .get()) as { total: number };
+    expect(Number(remaining.total)).toBe(0);
+  });
+
+  it('迁移前的历史工单标记也能在重试时完成对账，不重复创建远端工单', async () => {
+    const at = '2026-12-03T08:00:00.000Z';
+    const legacyId = 'legacy-marker-delegation';
+    await ctx.db
+      .prepare(
+        `INSERT INTO ai_delegations
+           (id, request_id, title, description, expected_deliverable, status, result_refs, error, attempts, accessible, created_at, updated_at)
+         VALUES (?, ?, ?, '', '交付结果', 'failed', '[]', '上次提交超时', 1, 1, ?, ?)`,
+      )
+      .run(legacyId, legacyId, '历史标记对账', at, at);
+    ctx.bridge.issues.set('remote-legacy-marker', {
+      id: 'remote-legacy-marker',
+      identifier: 'ARI-950',
+      title: '历史标记对账',
+      description: `历史需求\n\n${legacyFeatureRequestMarker(legacyId)}`,
+      status: 'todo',
+      statusCategory: 'todo',
+      updatedAt: '2026-12-04T00:00:00.000Z',
+      projectId: 'proj-main',
+      assigneeId: 'mika',
+      assigneeType: 'agent',
+      url: 'https://multica.test/ws/issues/ARI-950',
+    });
+
+    const retried = await call('POST', `/api/ai-delegations/${legacyId}/retry`);
+    expect(retried.status).toBe(200);
+    expect(retried.body.data).toMatchObject({
+      status: 'awaiting_pickup',
+      remote_issue_id: 'remote-legacy-marker',
+      remote_issue_identifier: 'ARI-950',
+      error: null,
+      attempts: 1,
+    });
+    expect(ctx.bridge.createCalls).toBe(0);
+    expect(ctx.bridge.issues.size).toBe(1);
   });
 });
 

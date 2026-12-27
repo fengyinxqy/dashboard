@@ -9,8 +9,9 @@ import type {
   AiDelegationSummary,
   AiDelegationSyncResult,
   AssigneeType,
+  FeatureRequestAttachmentInput,
 } from '@dashboard/shared';
-import type { Db } from '../db';
+import { withTransaction, type Db } from '../db';
 import {
   mapAiDelegation,
   type AiDelegationFeedbackRow,
@@ -18,6 +19,15 @@ import {
   type TaskRow,
 } from '../db/mappers';
 import { AppError } from '../errors';
+import {
+  listAiDelegationAttachments,
+  listAiDelegationAttachmentsByDelegation,
+  loadAiDelegationAttachmentPayloads,
+  saveAiDelegationAttachments,
+} from './ai-delegation-attachments';
+import { deriveExpectedDeliverable } from './delegation-text';
+import { decodeAttachments } from './feature-request-attachments';
+import { syncLegacyFeatureRequests } from './legacy-feature-requests';
 import {
   BridgeRequestError,
   buildDelegationDescription,
@@ -122,25 +132,6 @@ function deriveTitle(text: string): string {
   const first = line.split(/[，。；;,.!?！？]/)[0]?.trim() ?? '';
   const candidate = first || line;
   return candidate.length > 40 ? candidate.slice(0, 40) : candidate;
-}
-
-const DELIVERABLE_RULES: Array<{ pattern: RegExp; deliverable: string }> = [
-  { pattern: /对比表|比较表|对照表/, deliverable: '一张可对比的表格' },
-  { pattern: /表格/, deliverable: '一张结构化表格' },
-  { pattern: /清单|列表/, deliverable: '一份可勾选的清单' },
-  { pattern: /报告|总结|调研/, deliverable: '一份调研/分析报告' },
-  { pattern: /方案|设计|规划/, deliverable: '一份可执行的方案说明' },
-  { pattern: /代码|实现|开发|修复|接口|页面|功能|组件|脚本/, deliverable: '可运行的代码改动与验证说明' },
-];
-
-function deriveExpectedDeliverable(title: string, text: string): string {
-  const combined = `${title}\n${text}`;
-  const explicit = /(?:期望交付物|交付物|预期产出|产出物|产出|交付结果)\s*[:：]\s*([^\n]+)/.exec(combined);
-  if (explicit?.[1]?.trim()) return explicit[1].trim();
-  for (const rule of DELIVERABLE_RULES) {
-    if (rule.pattern.test(combined)) return rule.deliverable;
-  }
-  return `完成「${title}」并提交可验收的结果说明`;
 }
 
 const FRONTEND_PATTERN =
@@ -298,6 +289,7 @@ export interface CreateAiDelegationInput {
   project_id?: string | null;
   assignee_id?: string | null;
   assignee_type?: AssigneeType | null;
+  attachments?: FeatureRequestAttachmentInput[];
 }
 
 export interface CreateAiDelegationResult {
@@ -309,6 +301,18 @@ async function requireRowById(db: Db, id: string): Promise<AiDelegationRow> {
   const row = await db.prepare<AiDelegationRow>('SELECT * FROM ai_delegations WHERE id = ?').get(id);
   if (!row) throw AppError.notFound('AI 委派');
   return row;
+}
+
+async function withAttachments(db: Db, delegation: AiDelegation): Promise<AiDelegation> {
+  return { ...delegation, attachments: await listAiDelegationAttachments(db, delegation.id) };
+}
+
+async function withAttachmentsBatch(db: Db, delegations: AiDelegation[]): Promise<AiDelegation[]> {
+  const grouped = await listAiDelegationAttachmentsByDelegation(
+    db,
+    delegations.map((item) => item.id),
+  );
+  return delegations.map((item) => ({ ...item, attachments: grouped.get(item.id) ?? [] }));
 }
 
 async function requireAccessibleRow(db: Db, id: string): Promise<AiDelegationRow> {
@@ -376,6 +380,7 @@ export async function dispatchAiDelegation(
   db: Db,
   bridge: MulticaBridge,
   row: AiDelegationRow,
+  dataDir: string,
   now: Date = new Date(),
 ): Promise<AiDelegationRow> {
   if (row.remote_issue_id) return row;
@@ -418,6 +423,7 @@ export async function dispatchAiDelegation(
   }
 
   try {
+    const attachments = await loadAiDelegationAttachmentPayloads(db, dataDir, claimedRow.id);
     const created = await bridge.createIssue({
       title: claimedRow.title,
       description: buildDelegationDescription({
@@ -430,6 +436,7 @@ export async function dispatchAiDelegation(
       projectId,
       assigneeId,
       assigneeType,
+      ...(attachments.length > 0 ? { attachments } : {}),
     });
     await applyCreatedRemoteIssue(db, row.id, created, now);
     return requireRowById(db, row.id);
@@ -452,13 +459,18 @@ export async function createAiDelegation(
   db: Db,
   bridge: MulticaBridge,
   input: CreateAiDelegationInput,
+  dataDir: string,
   now: Date = new Date(),
 ): Promise<CreateAiDelegationResult> {
   const requestId = input.request_id ?? randomUUID();
   const existing = await db
     .prepare<AiDelegationRow>('SELECT * FROM ai_delegations WHERE request_id = ?')
     .get(requestId);
-  if (existing) return { delegation: mapAiDelegation(existing), created: false };
+  if (existing) {
+    return { delegation: await withAttachments(db, mapAiDelegation(existing)), created: false };
+  }
+
+  const attachments = decodeAttachments(input.attachments);
 
   const sourceTaskId = input.source_task_id ?? null;
   if (sourceTaskId) {
@@ -504,45 +516,52 @@ export async function createAiDelegation(
     input.expected_deliverable?.trim() || deriveExpectedDeliverable(input.title, description);
   const id = randomUUID();
   const stamp = now.toISOString();
-  const inserted = await db
-    .prepare(
-      `INSERT INTO ai_delegations
-         (id, request_id, source_task_id, title, description, expected_deliverable, project_id, assignee_id, assignee_type,
-          status, result_refs, attempts, accessible, created_at, updated_at)
-       VALUES
-         (@id, @request_id, @source_task_id, @title, @description, @expected_deliverable, @project_id, @assignee_id, @assignee_type,
-          'awaiting_pickup', '[]', 0, 1, @created_at, @updated_at)
-       ON CONFLICT(request_id) DO NOTHING`,
-    )
-    .run({
-      id,
-      request_id: requestId,
-      source_task_id: sourceTaskId,
-      title: input.title,
-      description,
-      expected_deliverable: expectedDeliverable,
-      project_id: projectId,
-      assignee_id: assigneeId,
-      assignee_type: assigneeType,
-      created_at: stamp,
-      updated_at: stamp,
-    });
+  const inserted = await withTransaction(db, async (tx) => {
+    const result = await tx
+      .prepare(
+        `INSERT INTO ai_delegations
+           (id, request_id, source_task_id, title, description, expected_deliverable, project_id, assignee_id, assignee_type,
+            status, result_refs, attempts, accessible, created_at, updated_at)
+         VALUES
+           (@id, @request_id, @source_task_id, @title, @description, @expected_deliverable, @project_id, @assignee_id, @assignee_type,
+            'awaiting_pickup', '[]', 0, 1, @created_at, @updated_at)
+         ON CONFLICT(request_id) DO NOTHING`,
+      )
+      .run({
+        id,
+        request_id: requestId,
+        source_task_id: sourceTaskId,
+        title: input.title,
+        description,
+        expected_deliverable: expectedDeliverable,
+        project_id: projectId,
+        assignee_id: assigneeId,
+        assignee_type: assigneeType,
+        created_at: stamp,
+        updated_at: stamp,
+      });
+    if (result.changes > 0) {
+      await saveAiDelegationAttachments(tx, dataDir, id, attachments);
+    }
+    return result;
+  });
   if (inserted.changes === 0) {
     const raced = await db
       .prepare<AiDelegationRow>('SELECT * FROM ai_delegations WHERE request_id = ?')
       .get(requestId);
     if (!raced) throw new AppError('INTERNAL_ERROR', 500, '创建 AI 委派失败');
-    return { delegation: mapAiDelegation(raced), created: false };
+    return { delegation: await withAttachments(db, mapAiDelegation(raced)), created: false };
   }
   const row = await requireRowById(db, id);
-  const finalRow = await dispatchAiDelegation(db, bridge, row, now);
-  return { delegation: mapAiDelegation(finalRow), created: true };
+  const finalRow = await dispatchAiDelegation(db, bridge, row, dataDir, now);
+  return { delegation: await withAttachments(db, mapAiDelegation(finalRow)), created: true };
 }
 
 export async function retryAiDelegation(
   db: Db,
   bridge: MulticaBridge,
   id: string,
+  dataDir: string,
   now: Date = new Date(),
 ): Promise<AiDelegation> {
   const row = await requireAccessibleRow(db, id);
@@ -552,9 +571,9 @@ export async function retryAiDelegation(
   if (row.remote_issue_id) {
     await syncDelegations(db, bridge, { ids: [id] }, now);
   } else {
-    await dispatchAiDelegation(db, bridge, row, now);
+    await dispatchAiDelegation(db, bridge, row, dataDir, now);
   }
-  return mapAiDelegation(await requireRowById(db, id));
+  return withAttachments(db, mapAiDelegation(await requireRowById(db, id)));
 }
 
 export async function returnAiDelegationToSelf(
@@ -574,7 +593,7 @@ export async function returnAiDelegationToSelf(
        WHERE id = @id AND returned_to_self_at IS NULL`,
     )
     .run({ id, returned_to_self_at: stamp, updated_at: stamp });
-  return mapAiDelegation(await requireRowById(db, id));
+  return withAttachments(db, mapAiDelegation(await requireRowById(db, id)));
 }
 
 export async function archiveAiDelegation(
@@ -602,7 +621,7 @@ export async function archiveAiDelegation(
       )
       .run({ id: row.source_task_id, completed_at: stamp, updated_at: stamp });
   }
-  return mapAiDelegation(await requireRowById(db, id));
+  return withAttachments(db, mapAiDelegation(await requireRowById(db, id)));
 }
 
 function mapFeedbackRow(row: AiDelegationFeedbackRow): AiDelegationFeedback {
@@ -724,6 +743,8 @@ export async function syncDelegations(
   input: { ids?: string[] } = {},
   now: Date = new Date(),
 ): Promise<AiDelegationSyncResult> {
+  // 每次同步先幂等并入历史提需求记录：只读写本地库，不新建远端工单、不触发执行
+  await syncLegacyFeatureRequests(db);
   const result: AiDelegationSyncResult = { synced: 0, changed: 0, skipped: 0, offline: false, errors: [] };
   const ids = input.ids;
   const rows =
@@ -976,7 +997,10 @@ export async function listAiDelegations(db: Db, input: AiDelegationListInput): P
     )
     .all({ ...params, limit: input.limit, offset: input.offset });
   return {
-    items: rows.map(mapAiDelegation),
+    items: await withAttachmentsBatch(
+      db,
+      rows.map(mapAiDelegation),
+    ),
     total: Number(totalRow?.total ?? 0),
     counts: await getAiDelegationStatusCounts(db),
   };
@@ -989,7 +1013,11 @@ export async function getAiDelegationDetail(db: Db, id: string): Promise<AiDeleg
       'SELECT * FROM ai_delegation_feedback WHERE delegation_id = ? ORDER BY created_at ASC, id ASC',
     )
     .all(id);
-  return { ...mapAiDelegation(row), feedbacks: feedbackRows.map(mapFeedbackRow) };
+  return {
+    ...mapAiDelegation(row),
+    feedbacks: feedbackRows.map(mapFeedbackRow),
+    attachments: await listAiDelegationAttachments(db, id),
+  };
 }
 
 /** 首页展示：需要我处理 → 待验收 → 执行中 → 待领取 → 失败 → 取消 */
@@ -1007,5 +1035,8 @@ export async function listDashboardDelegations(db: Db): Promise<AiDelegation[]> 
          ELSE 6 END, updated_at DESC, id ASC LIMIT 20`,
     )
     .all();
-  return rows.map(mapAiDelegation);
+  return withAttachmentsBatch(
+    db,
+    rows.map(mapAiDelegation),
+  );
 }

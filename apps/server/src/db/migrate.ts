@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { nowIso } from '../dates';
+import { syncLegacyFeatureRequests } from '../services/legacy-feature-requests';
 import { seedDefaultQuickLinks } from './default-links';
 import { withTransaction, type Db } from './types';
 
@@ -17,6 +18,13 @@ const MIGRATIONS: Migration[] = [
   { version: 7, file: '007_v11_daily_planning_ai.sql' },
   { version: 8, file: '008_v12_weekly_reports.sql' },
   { version: 9, file: '009_v12_ai_model_config.sql' },
+  { version: 10, file: '010_ai_delegation_attachments.sql' },
+  {
+    version: 11,
+    run: async (db) => {
+      await syncLegacyFeatureRequests(db);
+    },
+  },
 ];
 
 /**

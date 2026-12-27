@@ -52,6 +52,7 @@ class FakeBridge implements MulticaBridge {
   createCalls = 0;
   addCommentCalls: Array<{ issueId: string; content: string; idempotencyKey?: string }> = [];
   deniedIssueIds = new Set<string>();
+  listCommentsHook?: (issueId: string) => Promise<void> | void;
   markerSearchFailures = 0;
   getIssueHook?: (issueId: string) => Promise<void> | void;
   onCreated?: (issue: BridgeRemoteIssue) => void;
@@ -120,6 +121,7 @@ class FakeBridge implements MulticaBridge {
 
   async listComments(issueId: string): Promise<BridgeComment[]> {
     this.guard();
+    if (this.listCommentsHook) await this.listCommentsHook(issueId);
     if (this.deniedIssueIds.has(issueId)) throw new BridgeRequestError('无权访问该 issue', 403);
     return [...(this.comments.get(issueId) ?? [])];
   }
@@ -1271,6 +1273,147 @@ describe('AI 任务中心', () => {
     for (const row of rows) {
       expect(row.status).toBe('archived');
       expect(row.archived_at).toBeTruthy();
+    }
+  });
+
+  it('并发归档期间远端 403/404 不把已归档记录置为不可访问，归档列表与详情仍可见', async () => {
+    const scenarios = ['403', '404'] as const;
+    for (const [index, code] of scenarios.entries()) {
+      const created = await createDelegation({
+        request_id: `req-race-denied-${code}`,
+        title: `并发归档-${code}`,
+      });
+      expect(created.status).toBe(201);
+      const id = created.body.data.id as string;
+      const remoteId = created.body.data.remote_issue_id as string;
+      if (code === '403') {
+        ctx.bridge.deniedIssueIds.add(remoteId);
+      } else {
+        ctx.bridge.issues.delete(remoteId);
+      }
+
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let entered!: () => void;
+      const enteredPromise = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      ctx.bridge.getIssueHook = async () => {
+        entered();
+        await gate;
+      };
+
+      const syncPromise = call('POST', '/api/ai-delegations/sync', { ids: [id] });
+      await enteredPromise;
+      const archived = await call('POST', `/api/ai-delegations/${id}/archive`, {});
+      expect(archived.status).toBe(200);
+      release();
+      const synced = await syncPromise;
+      ctx.bridge.getIssueHook = undefined;
+
+      expect(synced.status).toBe(200);
+      expect(synced.body.data).toMatchObject({ synced: 0, changed: 0, skipped: 1, offline: false, errors: [] });
+      const row = await ctx.db
+        .prepare<{ status: string; archived_at: string | null; accessible: number; last_sync_error: string | null }>(
+          'SELECT status, archived_at, accessible, last_sync_error FROM ai_delegations WHERE id = ?',
+        )
+        .get(id);
+      expect(row).toMatchObject({ status: 'archived', accessible: 1, last_sync_error: null });
+      expect(row?.archived_at).toBeTruthy();
+
+      const detail = await call('GET', `/api/ai-delegations/${id}`);
+      expect(detail.status).toBe(200);
+      expect(detail.body.data).toMatchObject({
+        status: 'archived',
+        accessible: true,
+        last_sync_error: null,
+      });
+
+      const archivedList = await call('GET', '/api/ai-delegations?status=archived&include_archived=true');
+      expect((archivedList.body.data as Array<{ id: string }>).map((item) => item.id)).toContain(id);
+      expect(archivedList.body.meta.counts).toMatchObject({ archived: index + 1, awaiting_pickup: 0 });
+    }
+  });
+
+  it('并发归档期间远端 502/500 不向已归档记录写入同步错误，也不误报离线', async () => {
+    const scenarios = [
+      {
+        name: 'getIssue-502',
+        install: (signal: { entered: () => void; gate: Promise<void> }) => {
+          ctx.bridge.getIssueHook = async () => {
+            signal.entered();
+            await signal.gate;
+            throw new BridgeRequestError('Bad Gateway (502)', 502);
+          };
+        },
+        cleanup: () => {
+          ctx.bridge.getIssueHook = undefined;
+        },
+      },
+      {
+        name: 'listComments-500',
+        install: (signal: { entered: () => void; gate: Promise<void> }) => {
+          ctx.bridge.listCommentsHook = async () => {
+            signal.entered();
+            await signal.gate;
+            throw new BridgeRequestError('Comments API 500', 500);
+          };
+        },
+        cleanup: () => {
+          ctx.bridge.listCommentsHook = undefined;
+        },
+      },
+    ];
+
+    for (const [index, scenario] of scenarios.entries()) {
+      const created = await createDelegation({
+        request_id: `req-race-offline-${scenario.name}`,
+        title: `并发归档-${scenario.name}`,
+      });
+      expect(created.status).toBe(201);
+      const id = created.body.data.id as string;
+
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let entered!: () => void;
+      const enteredPromise = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      scenario.install({ entered, gate });
+
+      const syncPromise = call('POST', '/api/ai-delegations/sync', { ids: [id] });
+      await enteredPromise;
+      const archived = await call('POST', `/api/ai-delegations/${id}/archive`, {});
+      expect(archived.status).toBe(200);
+      release();
+      const synced = await syncPromise;
+      scenario.cleanup();
+
+      expect(synced.status).toBe(200);
+      expect(synced.body.data).toMatchObject({ synced: 0, changed: 0, skipped: 1, offline: false, errors: [] });
+      const row = await ctx.db
+        .prepare<{ status: string; archived_at: string | null; accessible: number; last_sync_error: string | null }>(
+          'SELECT status, archived_at, accessible, last_sync_error FROM ai_delegations WHERE id = ?',
+        )
+        .get(id);
+      expect(row).toMatchObject({ status: 'archived', accessible: 1, last_sync_error: null });
+      expect(row?.archived_at).toBeTruthy();
+
+      const detail = await call('GET', `/api/ai-delegations/${id}`);
+      expect(detail.status).toBe(200);
+      expect(detail.body.data).toMatchObject({
+        status: 'archived',
+        accessible: true,
+        last_sync_error: null,
+      });
+
+      const archivedList = await call('GET', '/api/ai-delegations?status=archived&include_archived=true');
+      expect((archivedList.body.data as Array<{ id: string }>).map((item) => item.id)).toContain(id);
+      expect(archivedList.body.meta.counts).toMatchObject({ archived: index + 1, awaiting_pickup: 0 });
     }
   });
 

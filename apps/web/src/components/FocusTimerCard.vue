@@ -6,6 +6,10 @@ import { computed, watch } from 'vue';
 import { api } from '@/api/endpoints';
 import { useDashboardStore } from '@/stores/dashboard';
 import { type TimerMode, useFocusTimerStore } from '@/stores/focusTimer';
+import {
+  getFocusTimerPresetLockMessage,
+  getFocusTimerStatusLabel,
+} from '@/utils/focusTimerUi';
 
 const props = defineProps<{
   tasks: Task[];
@@ -40,17 +44,22 @@ const ringDashOffset = computed(() => {
   return RING_CIRCUMFERENCE * (1 - ratio);
 });
 
-const statusLabel = computed(() => {
-  if (timer.hasActiveSession) {
-    return timer.mode === 'focus' ? '专注中' : '休息中';
-  }
-  if (timer.startedAt) return '已暂停';
-  return timer.mode === 'focus' ? '待开始' : '休息档';
-});
+const timerUiState = computed(() => ({
+  mode: timer.mode,
+  isRunning: timer.isRunning,
+  hasActiveSession: timer.hasActiveSession,
+  startedAt: timer.startedAt,
+  saving: timer.saving,
+  saveError: timer.saveError,
+}));
+
+const statusLabel = computed(() => getFocusTimerStatusLabel(timerUiState.value));
+
+const presetLockMessage = computed(() => getFocusTimerPresetLockMessage(timerUiState.value));
 
 function selectPreset(preset: (typeof PRESETS)[number]): void {
-  if (timer.isRunning) {
-    message.info('请先结束或重置当前计时');
+  if (presetLockMessage.value) {
+    message.info(presetLockMessage.value);
     return;
   }
   timer.setModeAndDuration(preset.mode, preset.minutes);
@@ -66,8 +75,13 @@ function handleTaskChange(taskId: string | null): void {
 }
 
 async function handleFinishEarly(): Promise<void> {
+  if (timer.saving) return;
   await timer.completeEarly();
-  if (!timer.saveError) message.success('已记录本次专注时段');
+  if (!timer.saveError) {
+    message.success('已记录本次专注时段');
+  } else {
+    message.error('保存专注记录失败，请点击 ✓ 重试');
+  }
 }
 
 async function handleReset(): Promise<void> {
@@ -139,7 +153,7 @@ watch(
           >
             {{ timer.formattedRemaining }}
           </div>
-          <div class="dial-status">
+          <div class="dial-status" :class="{ 'is-error': timer.saveError }">
             <span v-if="timer.isRunning" class="status-dot" aria-hidden="true" />
             <span>{{ statusLabel }}</span>
           </div>
@@ -156,9 +170,11 @@ watch(
             class="segmented-btn preset-pill"
             :class="{
               active: timer.mode === preset.mode && timer.plannedMinutes === preset.minutes,
+              locked: Boolean(presetLockMessage),
             }"
             :aria-pressed="timer.mode === preset.mode && timer.plannedMinutes === preset.minutes"
-            :title="preset.label"
+            :aria-disabled="Boolean(presetLockMessage) || undefined"
+            :title="presetLockMessage ?? preset.label"
             @click="selectPreset(preset)"
           >
             <span class="preset-full">{{ preset.label }}</span>
@@ -168,7 +184,7 @@ watch(
 
         <div class="focus-task-row">
           <NSelect
-            :disabled="timer.hasActiveSession"
+            :disabled="timer.hasActiveSession || timer.saving || timer.saveError"
             :value="timer.linkedTaskId"
             :options="taskOptions"
             size="small"
@@ -179,7 +195,9 @@ watch(
           />
         </div>
 
-        <span v-if="timer.saveError" role="alert">保存失败，已暂停。点 ✓ 重试</span>
+        <span v-if="timer.saveError" class="save-error-alert" role="alert">
+          保存失败，已暂停。点 ✓ 重试
+        </span>
         <div class="focus-actions">
           <NButton
             size="small"
@@ -201,14 +219,15 @@ watch(
               <NButton
                 size="small"
                 quaternary
-                aria-label="提前完成并记入今日专注"
+                :type="timer.saveError ? 'error' : 'default'"
+                :aria-label="timer.saveError ? '重试保存本次专注记录' : '提前完成并记入今日专注'"
                 :loading="timer.saving"
                 @click="handleFinishEarly"
               >
                 <template #icon><Check :size="14" aria-hidden="true" /></template>
               </NButton>
             </template>
-            提前完成并记入今日专注
+            {{ timer.saveError ? '重试保存本次专注记录' : '提前完成并记入今日专注' }}
           </NTooltip>
 
           <NTooltip trigger="hover">
@@ -217,7 +236,7 @@ watch(
                 size="small"
                 quaternary
                 aria-label="重置计时"
-                :disabled="!timer.startedAt && !timer.isRunning"
+                :disabled="timer.saving || (!timer.startedAt && !timer.isRunning)"
                 @click="handleReset"
               >
                 <template #icon><RotateCcw :size="14" aria-hidden="true" /></template>
@@ -351,6 +370,10 @@ watch(
   color: var(--text-muted);
 }
 
+.dial-status.is-error {
+  color: var(--danger);
+}
+
 .status-dot {
   width: 5px;
   height: 5px;
@@ -378,6 +401,10 @@ watch(
   min-height: 24px;
 }
 
+.preset-pill.locked {
+  opacity: 0.72;
+}
+
 .preset-full {
   display: none;
 }
@@ -389,6 +416,12 @@ watch(
 
 .focus-task-row {
   min-width: 0;
+}
+
+.save-error-alert {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--danger);
 }
 
 .focus-actions {

@@ -332,6 +332,7 @@ export const useFocusTimerStore = defineStore('focusTimer', () => {
     if (recordAbandoned && hadSession) {
       await persistSession('abandoned', new Date().toISOString());
     }
+    sessionId = null;
     startedAt.value = null;
     intervals.value = [];
     currentIntervalStart.value = null;
@@ -341,7 +342,7 @@ export const useFocusTimerStore = defineStore('focusTimer', () => {
   }
 
   function setModeAndDuration(nextMode: TimerMode, minutes: number): void {
-    if (hasActiveSession.value) return;
+    if (hasActiveSession.value || saving.value || saveError.value) return;
     clearTicker();
     isRunning.value = false;
     targetEndMs.value = null;
@@ -356,7 +357,7 @@ export const useFocusTimerStore = defineStore('focusTimer', () => {
   }
 
   function setLinkedTask(taskId: string | null, title = ''): void {
-    if (hasActiveSession.value) return;
+    if (hasActiveSession.value || saving.value || saveError.value) return;
     linkedTaskId.value = taskId;
     linkedTaskTitle.value = title;
     persistLocal();

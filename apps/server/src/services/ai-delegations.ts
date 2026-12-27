@@ -340,7 +340,7 @@ async function applyCreatedRemoteIssue(
          remote_status = @remote_status,
          remote_status_category = @remote_status_category,
          remote_updated_at = COALESCE(@remote_updated_at, remote_updated_at),
-         status = @status,
+         status = CASE WHEN archived_at IS NOT NULL THEN 'archived' ELSE @status END,
          error = NULL,
          accessible = 1,
          dispatched_at = COALESCE(dispatched_at, @dispatched_at),
@@ -366,7 +366,8 @@ async function markDispatchFailure(db: Db, id: string, message: string, now: Dat
   const stamp = now.toISOString();
   await db
     .prepare(
-      `UPDATE ai_delegations SET status = 'failed', error = @error, dispatch_lock_until = NULL, updated_at = @updated_at
+      `UPDATE ai_delegations SET status = CASE WHEN archived_at IS NOT NULL THEN 'archived' ELSE 'failed' END,
+         error = @error, dispatch_lock_until = NULL, updated_at = @updated_at
        WHERE id = @id`,
     )
     .run({ id, error: clip(message, ERROR_MAX) || '提交失败', updated_at: stamp });
@@ -918,7 +919,7 @@ export async function syncDelegations(
       current.accessible !== 1;
 
     const stamp = now.toISOString();
-    await db
+    const updated = await db
       .prepare(
         `UPDATE ai_delegations SET
            status = @status,
@@ -937,7 +938,7 @@ export async function syncDelegations(
            error = CASE WHEN @status = 'failed' THEN error ELSE NULL END,
            accessible = 1,
            updated_at = CASE WHEN @changed = 1 THEN @updated_at ELSE updated_at END
-         WHERE id = @id`,
+         WHERE id = @id AND archived_at IS NULL AND returned_to_self_at IS NULL`,
       )
       .run({
         id: current.id,
@@ -956,6 +957,11 @@ export async function syncDelegations(
         changed: changed ? 1 : 0,
         updated_at: stamp,
       });
+    // 在途同步期间记录已被归档或收回：不覆盖其状态，按跳过统计
+    if (updated.changes === 0) {
+      result.skipped += 1;
+      continue;
+    }
     result.synced += 1;
     if (changed) result.changed += 1;
   }
@@ -963,9 +969,13 @@ export async function syncDelegations(
 }
 
 export async function getAiDelegationStatusCounts(db: Db): Promise<AiDelegationStatusCounts> {
+  // 与列表口径一致：已归档行（archived_at 非空）只计入 archived，不再计入活跃状态
   const rows = await db
     .prepare<{ status: AiDelegationStatus; total: number }>(
-      'SELECT status, COUNT(*) AS total FROM ai_delegations WHERE accessible = 1 GROUP BY status',
+      `SELECT CASE WHEN archived_at IS NOT NULL OR status = 'archived' THEN 'archived' ELSE status END AS status,
+              COUNT(*) AS total
+       FROM ai_delegations WHERE accessible = 1
+       GROUP BY 1`,
     )
     .all();
   const counts: AiDelegationStatusCounts = { ...EMPTY_COUNTS };
@@ -1010,14 +1020,21 @@ export async function listAiDelegations(db: Db, input: AiDelegationListInput): P
   const where = ['accessible = 1'];
   const params: Record<string, string | number> = {};
   if (input.status) {
-    where.push('status = @status');
-    params.status = input.status;
+    if (input.status === 'archived') {
+      where.push("(archived_at IS NOT NULL OR status = 'archived')");
+    } else {
+      where.push('status = @status');
+      params.status = input.status;
+    }
   }
   if (input.source_task_id) {
     where.push('source_task_id = @source_task_id');
     params.source_task_id = input.source_task_id;
   }
-  if (!input.include_archived && input.status !== 'archived') where.push('archived_at IS NULL');
+  if (input.status !== 'archived' && !input.include_archived) {
+    where.push('archived_at IS NULL');
+    if (!input.status) where.push("status <> 'archived'");
+  }
   const whereSql = `WHERE ${where.join(' AND ')}`;
 
   const hasFilterParams = Object.keys(params).length > 0;
@@ -1057,7 +1074,7 @@ export async function getAiDelegationDetail(db: Db, id: string): Promise<AiDeleg
 export async function listDashboardDelegations(db: Db): Promise<AiDelegation[]> {
   const rows = await db
     .prepare<AiDelegationRow>(
-      `SELECT * FROM ai_delegations WHERE accessible = 1 AND archived_at IS NULL
+      `SELECT * FROM ai_delegations WHERE accessible = 1 AND archived_at IS NULL AND status <> 'archived'
        ORDER BY CASE status
          WHEN 'needs_user' THEN 0
          WHEN 'pending_acceptance' THEN 1

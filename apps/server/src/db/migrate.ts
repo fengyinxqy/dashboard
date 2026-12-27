@@ -25,6 +25,15 @@ const MIGRATIONS: Migration[] = [
       await syncLegacyFeatureRequests(db);
     },
   },
+  {
+    // 修复并发同步覆写已归档记录产生的脏数据：archived_at 非空但 status 被改回活跃状态
+    version: 12,
+    run: async (db) => {
+      await db.exec(
+        "UPDATE ai_delegations SET status = 'archived' WHERE archived_at IS NOT NULL AND status <> 'archived'",
+      );
+    },
+  },
 ];
 
 /**

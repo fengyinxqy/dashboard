@@ -6,7 +6,8 @@ import type { AssigneeType } from '@dashboard/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { getInsightsTimeExecution } from '../src/services/insights/time-execution';
 import { buildApp } from '../src/app';
-import { openDb, type Db } from '../src/db';
+import { openDb, createSqliteDb, type Db } from '../src/db';
+import { runMigrations } from '../src/db/migrate';
 import { addDays, localDateTimeMs, todayLocal } from '../src/dates';
 import { computeFreeSlots, createScheduleSuggestion } from '../src/services/daily-plans';
 import {
@@ -52,6 +53,7 @@ class FakeBridge implements MulticaBridge {
   addCommentCalls: Array<{ issueId: string; content: string; idempotencyKey?: string }> = [];
   deniedIssueIds = new Set<string>();
   markerSearchFailures = 0;
+  getIssueHook?: (issueId: string) => Promise<void> | void;
   onCreated?: (issue: BridgeRemoteIssue) => void;
   private seq = 0;
   private commentSeq = 0;
@@ -109,6 +111,7 @@ class FakeBridge implements MulticaBridge {
 
   async getIssue(issueId: string): Promise<BridgeRemoteIssue> {
     this.guard();
+    if (this.getIssueHook) await this.getIssueHook(issueId);
     if (this.deniedIssueIds.has(issueId)) throw new BridgeRequestError('无权访问该 issue', 403);
     const issue = this.issues.get(issueId);
     if (!issue) throw new BridgeRequestError('issue 不存在', 404);
@@ -1186,6 +1189,148 @@ describe('AI 任务中心', () => {
       total: 3,
     });
     expect(typeof dashboard.body.data.daily_plan.remaining_minutes).toBe('number');
+  });
+
+  it('并发归档期间在途同步不覆写已归档状态，计数、列表与首页口径一致', async () => {
+    const first = await createDelegation({ request_id: 'req-race-1', title: '并发归档 1' });
+    const second = await createDelegation({ request_id: 'req-race-2', title: '并发归档 2' });
+    expect(first.status).toBe(201);
+    expect(second.status).toBe(201);
+    const firstId = first.body.data.id as string;
+    const secondId = second.body.data.id as string;
+    ctx.bridge.updateRemote(first.body.data.remote_issue_id as string, { status: 'done', statusCategory: 'done' });
+    ctx.bridge.updateRemote(second.body.data.remote_issue_id as string, { status: 'done', statusCategory: 'done' });
+    await call('POST', '/api/ai-delegations/sync', {});
+    const pendingBefore = await call('GET', '/api/ai-delegations?status=pending_acceptance');
+    expect((pendingBefore.body.data as Array<{ id: string }>).map((item) => item.id).sort()).toEqual(
+      [firstId, secondId].sort(),
+    );
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let entered!: () => void;
+    const enteredPromise = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let hookCalls = 0;
+    ctx.bridge.getIssueHook = async () => {
+      hookCalls += 1;
+      if (hookCalls === 1) {
+        entered();
+        await gate;
+      }
+    };
+
+    const syncPromise = call('POST', '/api/ai-delegations/sync', {});
+    await enteredPromise;
+    const archiveFirst = await call('POST', `/api/ai-delegations/${firstId}/archive`, {});
+    const archiveSecond = await call('POST', `/api/ai-delegations/${secondId}/archive`, {});
+    expect(archiveFirst.status).toBe(200);
+    expect(archiveSecond.status).toBe(200);
+    release();
+    const synced = await syncPromise;
+    ctx.bridge.getIssueHook = undefined;
+    expect(synced.status).toBe(200);
+    expect(synced.body.data).toMatchObject({ synced: 0, changed: 0, skipped: 2 });
+
+    const pending = await call('GET', '/api/ai-delegations?status=pending_acceptance');
+    expect(pending.body.data).toEqual([]);
+    expect(pending.body.meta.total).toBe(0);
+    expect(pending.body.meta.counts).toMatchObject({ pending_acceptance: 0, archived: 2 });
+
+    const active = await call('GET', '/api/ai-delegations');
+    expect(active.body.data).toEqual([]);
+    expect(active.body.meta.counts).toMatchObject({ pending_acceptance: 0, archived: 2 });
+
+    const archivedList = await call('GET', '/api/ai-delegations?status=archived&include_archived=true');
+    expect((archivedList.body.data as Array<{ id: string }>).map((item) => item.id).sort()).toEqual(
+      [firstId, secondId].sort(),
+    );
+    expect(archivedList.body.meta.total).toBe(2);
+    expect(archivedList.body.meta.counts.archived).toBe(2);
+
+    const dashboard = await call('GET', '/api/dashboard/today');
+    expect(dashboard.body.data.ai_delegations).toEqual([]);
+    expect(dashboard.body.data.ai_delegations_summary).toMatchObject({
+      pending_acceptance: 0,
+      awaiting_pickup: 0,
+      running: 0,
+      failed: 0,
+      cancelled: 0,
+      total: 0,
+    });
+
+    const rows = await ctx.db
+      .prepare<{ id: string; status: string; archived_at: string | null }>(
+        'SELECT id, status, archived_at FROM ai_delegations WHERE id IN (?, ?)',
+      )
+      .all(firstId, secondId);
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.status).toBe('archived');
+      expect(row.archived_at).toBeTruthy();
+    }
+  });
+
+  it('archived_at 非空的脏数据只计入已归档，列表/计数/首页不出现幽灵待验收', async () => {
+    const created = await createDelegation({ request_id: 'req-dirty-1', title: '脏数据委派' });
+    expect(created.status).toBe(201);
+    const id = created.body.data.id as string;
+    ctx.bridge.updateRemote(created.body.data.remote_issue_id as string, { status: 'done', statusCategory: 'done' });
+    await call('POST', '/api/ai-delegations/sync', {});
+    await ctx.db
+      .prepare("UPDATE ai_delegations SET status = 'pending_acceptance', archived_at = ? WHERE id = ?")
+      .run('2026-12-27T14:26:16.740Z', id);
+
+    const pending = await call('GET', '/api/ai-delegations?status=pending_acceptance');
+    expect(pending.body.data).toEqual([]);
+    expect(pending.body.meta.total).toBe(0);
+    expect(pending.body.meta.counts).toMatchObject({ pending_acceptance: 0, archived: 1 });
+
+    const active = await call('GET', '/api/ai-delegations');
+    expect(active.body.data).toEqual([]);
+    expect(active.body.meta.counts).toMatchObject({ pending_acceptance: 0, archived: 1 });
+
+    const archived = await call('GET', '/api/ai-delegations?status=archived&include_archived=true');
+    expect((archived.body.data as Array<{ id: string }>).map((item) => item.id)).toContain(id);
+    expect(archived.body.meta.counts.archived).toBe(1);
+
+    const dashboard = await call('GET', '/api/dashboard/today');
+    expect(dashboard.body.data.ai_delegations).toEqual([]);
+    expect(dashboard.body.data.ai_delegations_summary).toMatchObject({ pending_acceptance: 0, total: 0 });
+  });
+
+  it('迁移 v12 将 archived_at 非空但状态被覆写回活跃的脏数据修正为 archived', async () => {
+    const upgradeDir = mkdtempSync(path.join(os.tmpdir(), 'dashboard-migration-'));
+    const dbPath = path.join(upgradeDir, 'dashboard.db');
+    const at = '2026-12-27T14:26:16.740Z';
+    try {
+      const legacyDb = createSqliteDb(dbPath);
+      await runMigrations(legacyDb, 11);
+      const insert = legacyDb.prepare(
+        `INSERT INTO ai_delegations (id, request_id, title, status, archived_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      await insert.run('dirty-1', 'req-dirty-migration', '被覆写的归档委派', 'pending_acceptance', at, at, at);
+      await insert.run('clean-1', 'req-clean-migration', '正常活跃委派', 'running', null, at, at);
+      await legacyDb.close();
+
+      const upgraded = await openDb(dbPath);
+      try {
+        const rows = await upgraded
+          .prepare<{ id: string; status: string }>("SELECT id, status FROM ai_delegations WHERE id IN ('dirty-1', 'clean-1')")
+          .all();
+        const byId = new Map(rows.map((row) => [row.id, row.status]));
+        expect(byId.get('dirty-1')).toBe('archived');
+        expect(byId.get('clean-1')).toBe('running');
+      } finally {
+        await upgraded.close();
+      }
+    } finally {
+      rmSync(upgradeDir, { recursive: true, force: true });
+    }
   });
 
   it('历史提需求按原工单 ID 幂等并入 AI 任务中心，保留状态/附件/权限且不新建远端工单', async () => {

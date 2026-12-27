@@ -90,4 +90,5 @@ npm run build:vercel   # 构建前端并把函数与静态资源写入 .vercel/o
 - 配置 `DATABASE_URL` 指向 Neon 等 PostgreSQL 后，业务数据（任务、便签、日程、习惯、导航等）持久化在数据库中；首次启动自动执行迁移并写入默认高频导航。
 - 提需求附件的二进制与元数据均保存在数据库（`feature_request_attachments.data`，PostgreSQL `BYTEA`），`/tmp/dashboard/attachments` 仅作为当前实例的临时缓存，冷启动或重试时会自动从数据库回填；`GET /api/export` / `POST /api/import` 可备份和恢复任务、便签等数据，不含这些附件。
 - 页面提需求自动领取：配置 `MULTICA_API_TOKEN` 后由服务端直接调用 Multica HTTP API（解析领取人、上传附件、创建 issue），不再依赖本机 `multica` CLI；未配置令牌时提交的需求会被记录为 `failed` 并提示配置令牌，可后续点击「重试领取」。本地开发未设置 `MULTICA_API_TOKEN` 时仍沿用本机 `multica` CLI。
+- AI 任务中心支持随委派上传最多 5 张 5MB 图片（png/jpeg/webp/gif），二进制同时落库（`ai_delegation_attachments.data`）并缓存到 `DATA_DIR/attachments/ai-delegations/<委派ID>`，通过 `GET /api/ai-delegations/:id/attachments/:attachmentId` 读取；服务启动迁移与每次同步会按原需求 ID 幂等并入历史提需求记录（保留状态、附件与可见性，不新建远端工单），已有记录重复同步不会重复迁移。
 - 函数临时目录无法保证跨实例持久化。上线前检查访问保护，避免公开个人数据和可派单的接口。

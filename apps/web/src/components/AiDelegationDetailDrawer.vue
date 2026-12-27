@@ -5,6 +5,7 @@ import {
   Archive,
   Clock3,
   ExternalLink,
+  Image as ImageIcon,
   Link2,
   MessageSquare,
   Paperclip,
@@ -27,6 +28,7 @@ import {
 } from 'naive-ui';
 import { computed, ref, watch } from 'vue';
 import { api } from '@/api/endpoints';
+import AiDelegationAttachmentGrid from '@/components/AiDelegationAttachmentGrid.vue';
 import { getAiStatusMeta, useAiDelegationsStore } from '@/stores/aiDelegations';
 import {
   formatSyncTimestamp,
@@ -393,7 +395,26 @@ const refTypeLabel: Record<string, string> = {
           :bordered="false"
           title="提交失败原因"
         >
-          {{ detail.error || '委派提交失败，请重试提交或转回自己处理。' }}
+          <div class="failed-alert-body">
+            <div class="plain-multiline">
+              {{ detail.error || '委派提交失败，请重试提交或转回自己处理。' }}
+            </div>
+            <div v-if="detail.attempts > 1" class="failed-attempts tabular-nums">
+              已尝试 {{ detail.attempts }} 次
+            </div>
+            <div v-if="canRetry" class="failed-alert-actions">
+              <NButton
+                type="error"
+                secondary
+                size="tiny"
+                :loading="retrying"
+                @click="handleRetry"
+              >
+                <template #icon><RotateCcw :size="12" aria-hidden="true" /></template>
+                安全重试提交
+              </NButton>
+            </div>
+          </div>
         </NAlert>
 
         <!-- Sync Delay Alert -->
@@ -405,6 +426,19 @@ const refTypeLabel: Record<string, string> = {
         >
           {{ detail.last_sync_error }}
         </NAlert>
+
+        <!-- Submitted Image Attachments -->
+        <section
+          v-if="detail.attachments && detail.attachments.length > 0"
+          class="info-block"
+        >
+          <div class="block-label">
+            <ImageIcon :size="13" aria-hidden="true" />
+            <span>附带图片</span>
+            <span class="count-pill tabular-nums">{{ detail.attachments.length }}</span>
+          </div>
+          <AiDelegationAttachmentGrid :attachments="detail.attachments" size="md" />
+        </section>
 
         <!-- Attachments & Deliverable Links (No remote body/summary echo) -->
         <section class="info-block attachments-block">
@@ -611,6 +645,21 @@ const refTypeLabel: Record<string, string> = {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.failed-alert-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.failed-attempts {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.failed-alert-actions {
+  margin-top: 2px;
 }
 
 .portal-card-head {

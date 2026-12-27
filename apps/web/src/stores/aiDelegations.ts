@@ -92,6 +92,7 @@ export const useAiDelegationsStore = defineStore('aiDelegations', () => {
   let lastSyncRunMs = 0;
   let pollingRefs = 0;
   let visibilityBound = false;
+  let lastListFilter: { status?: AiDelegationStatus; include_archived?: boolean } | null = null;
 
   function recordKnownStatuses(list: readonly AiDelegation[], notifyTransitions: boolean): void {
     for (const item of list) {
@@ -114,6 +115,10 @@ export const useAiDelegationsStore = defineStore('aiDelegations', () => {
     silent?: boolean;
     notifyTransitions?: boolean;
   }): Promise<void> {
+    lastListFilter = {
+      status: options?.status,
+      include_archived: options?.include_archived,
+    };
     if (!options?.silent) loading.value = true;
     try {
       const res = await api.listAiDelegations({
@@ -223,6 +228,15 @@ export const useAiDelegationsStore = defineStore('aiDelegations', () => {
     }
   }
 
+  async function refreshList(): Promise<void> {
+    if (!lastListFilter) return;
+    await fetchList({
+      status: lastListFilter.status,
+      include_archived: lastListFilter.include_archived,
+      silent: true,
+    });
+  }
+
   function clearNewResultNotice(): void {
     newResultNotice.value = null;
   }
@@ -238,6 +252,7 @@ export const useAiDelegationsStore = defineStore('aiDelegations', () => {
     lastSyncError,
     newResultNotice,
     fetchList,
+    refreshList,
     syncNow,
     startPolling,
     stopPolling,

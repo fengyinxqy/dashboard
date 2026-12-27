@@ -101,6 +101,30 @@ vi.mock('naive-ui', () => ({
         ]);
     },
   }),
+  NImage: defineComponent({
+    name: 'NImage',
+    props: {
+      src: String,
+      alt: String,
+      objectFit: String,
+      lazy: Boolean,
+      showToolbarTooltip: Boolean,
+    },
+    setup(props, { slots, attrs }) {
+      return () =>
+        h('div', { ...attrs, class: ['n-image-stub'] }, [
+          h('img', { src: props.src, alt: props.alt }),
+          slots.error ? h('div', { class: 'n-image-error-slot-stub' }, [slots.error()]) : null,
+        ]);
+    },
+  }),
+  NImageGroup: defineComponent({
+    name: 'NImageGroup',
+    props: { showToolbarTooltip: Boolean },
+    setup(_props, { slots }) {
+      return () => h('div', { class: 'n-image-group-stub' }, [slots.default?.()]);
+    },
+  }),
   NInput: defineComponent({
     name: 'NInput',
     props: { value: String, type: String, placeholder: String },
@@ -453,5 +477,73 @@ describe('AiDelegationDetailDrawer rendered template', () => {
     expect(unsafeFailedHtml).toContain('安全重试提交');
     expect(unsafeFailedHtml).toContain('转回自己处理');
     expect(extractHrefs(unsafeFailedHtml)).toHaveLength(0);
+  });
+
+  it('renders submitted image attachments with error fallback while still omitting remote Markdown echo', async () => {
+    const html = await renderHydratedDrawerHtml(
+      makeDelegation({
+        id: 'del-with-images',
+        status: 'pending_acceptance',
+        attachments: [
+          {
+            id: 'att-1',
+            filename: 'bug-shot.png',
+            mime_type: 'image/png',
+            size: 2048,
+            url: '/api/ai-delegations/del-with-images/attachments/att-1',
+          },
+          {
+            id: 'att-2',
+            filename: 'mobile-view.webp',
+            mime_type: 'image/webp',
+            size: 4096,
+            url: '/api/ai-delegations/del-with-images/attachments/att-2',
+          },
+        ],
+      }),
+    );
+
+    expect(html).toContain('附带图片');
+    expect(html).toContain('/api/ai-delegations/del-with-images/attachments/att-1');
+    expect(html).toContain('alt="bug-shot.png"');
+    expect(html).toContain('/api/ai-delegations/del-with-images/attachments/att-2');
+    expect(html).toContain('alt="mobile-view.webp"');
+    expect(html).toContain('加载失败');
+    expect(html).toContain('去 Multica 查看详情');
+    expect(html).not.toContain('## 一、评估对象界定');
+    expect(html).not.toContain('BYOS / ...');
+  });
+
+  it('shows attempts count, fallback error copy, and quick retry button in failed state', async () => {
+    const html = await renderHydratedDrawerHtml(
+      makeDelegation({
+        id: 'del-failed-retries',
+        status: 'failed',
+        remote_issue_id: null,
+        remote_issue_identifier: null,
+        remote_issue_url: null,
+        error: null,
+        attempts: 3,
+        result_refs: [],
+        attachments: [
+          {
+            id: 'att-failed',
+            filename: 'retry-shot.png',
+            mime_type: 'image/png',
+            size: 1024,
+            url: '/api/ai-delegations/del-failed-retries/attachments/att-failed',
+          },
+        ],
+      }),
+    );
+
+    expect(html).toContain('提交失败原因');
+    expect(html).toContain('委派提交失败，请重试提交或转回自己处理。');
+    expect(html).toContain('已尝试 3 次');
+    expect(html).toContain('安全重试提交');
+    expect(html).toContain('转回自己处理');
+    expect(html).toContain('/api/ai-delegations/del-failed-retries/attachments/att-failed');
+    expect(html).toContain('缺少 Multica 原单链接');
+    expect(extractHrefs(html)).toHaveLength(0);
   });
 });

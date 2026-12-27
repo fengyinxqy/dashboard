@@ -533,6 +533,15 @@ export function buildInsightsTimeExecutionFromSource(
 
   // 按日/任务/时段汇总
   const dayFocusByTask = new Map<string, Map<string, number>>();
+  for (const row of source.focusSessions) {
+    if (row.mode !== 'focus' || row.status !== 'completed' || row.actual_minutes !== 0 || !row.task_id) continue;
+    const start = toMs(row.started_at);
+    if (start === null) continue;
+    const date = localDateFromMs(start, engine.offsetMinutes);
+    const tasks = dayFocusByTask.get(date) ?? new Map<string, number>();
+    tasks.set(row.task_id, 0);
+    dayFocusByTask.set(date, tasks);
+  }
   const dayCrossMidnightMinutes = new Map<string, number>();
   const slotMinutes = new Map<InsightsFocusSlotKey, number>();
   const slotSessions = new Map<InsightsFocusSlotKey, Set<string>>();
@@ -769,7 +778,7 @@ export function buildInsightsTimeExecutionFromSource(
         if (comp.planned_minutes !== null && comp.planned_minutes > 0) {
           acc.planned_minutes = (acc.planned_minutes ?? 0) + comp.planned_minutes;
         }
-        if (comp.actual_minutes !== null && comp.actual_minutes > 0) {
+        if (comp.actual_minutes !== null && comp.actual_minutes >= 0) {
           acc.focus_minutes = (acc.focus_minutes ?? 0) + comp.actual_minutes;
         }
         const segs = daySegmentsByTask.get(comp.task_id);
@@ -809,12 +818,13 @@ export function buildInsightsTimeExecutionFromSource(
     for (const c of dayCarryovers) taskIds.add(c.task_id);
     for (const id of snapshotMap.keys()) taskIds.add(id);
 
-    const movedTaskIds = new Set(dayCarryovers.filter((c) => c.action === 'move').map((c) => c.task_id));
+    const movedTaskIds = new Set(dayCarryovers.filter((c) => c.action === 'move' && c.target_date !== date).map((c) => c.task_id));
 
     for (const id of taskIds) {
       const dbRow = taskById.get(id);
       const dbTask = dbRow ? mapTask(dbRow) : undefined;
-      const task = movedTaskIds.has(id)
+      const movedLater = (dbTask?.due_date ?? '') > date && snapshotMap.has(id);
+      const task = movedTaskIds.has(id) || movedLater
         ? (snapshotMap.get(id) ?? dbTask)
         : (dbTask ?? snapshotMap.get(id));
       if (!task || task.status === 'cancelled') continue;
@@ -843,7 +853,7 @@ export function buildInsightsTimeExecutionFromSource(
       if (segs) acc.planned_segments.push(...segs);
 
       const actual = dayFocusMap.get(id) ?? null;
-      if (actual !== null && actual > 0) {
+      if (actual !== null && actual >= 0) {
         acc.focus_minutes = (acc.focus_minutes ?? 0) + actual;
       }
 

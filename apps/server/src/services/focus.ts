@@ -114,6 +114,10 @@ export async function getFocusForDate(db: Db, date: string): Promise<FocusDayAll
   let completedSessions = 0;
 
   for (const row of rows) {
+    if (row.actual_minutes === 0 && row.task_id && isWithinDay(row.started_at, date)) {
+      if (!taskMinutes.has(row.task_id)) taskMinutes.set(row.task_id, 0);
+      continue;
+    }
     const intervals = resolveSessionIntervals(row);
     if (intervals.length === 0) continue;
 

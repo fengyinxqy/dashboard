@@ -18,7 +18,7 @@ import {
   type EventRow,
   type TaskRow,
 } from '../db/mappers';
-import { nowIso, timeToMinutes } from '../dates';
+import { addDays, nowIso, timeToMinutes } from '../dates';
 import { getFocusForDate, isWithinDay } from './focus';
 import { getPlanRow } from './daily-plans';
 
@@ -166,11 +166,12 @@ export async function computeLiveReviewSummary(db: Db, date: string): Promise<Da
     for (const row of rows) dbTasks.set(row.id, mapTask(row));
   }
 
-  const movedTaskIds = new Set(carryoverRows.filter((row) => row.action === 'move').map((row) => row.task_id));
+  const movedTaskIds = new Set(carryoverRows.filter((row) => row.action === 'move' && row.target_date !== date).map((row) => row.task_id));
   const tasks: Task[] = [];
   for (const id of taskIds) {
     // 已移走的任务固定使用当日快照，保留当天视角而不随原任务后续变更漂移
-    const task = movedTaskIds.has(id) ? (snapshotByTask.get(id) ?? dbTasks.get(id)) : (dbTasks.get(id) ?? snapshotByTask.get(id));
+    const movedLater = (dbTasks.get(id)?.due_date ?? '') > date && snapshotByTask.has(id);
+    const task = movedTaskIds.has(id) || movedLater ? (snapshotByTask.get(id) ?? dbTasks.get(id)) : (dbTasks.get(id) ?? snapshotByTask.get(id));
     if (!task) continue;
     if (task.status === 'cancelled') continue;
     tasks.push(task);
@@ -255,7 +256,20 @@ export async function getDailyReview(db: Db, date: string): Promise<DailyReviewR
   if (!summary) {
     summary = await computeLiveReviewSummary(db, date);
   }
-  return { date, review: row ? mapReviewEntity(row) : null, summary };
+  // A saved review stays immutable. Only propose changes for tasks that are still actionable.
+  const pending = await db.prepare<TaskRow>(`SELECT * FROM tasks WHERE status = 'todo' AND cancelled_at IS NULL
+    AND (due_date IS NULL OR due_date <= ?) AND id NOT IN
+    (SELECT task_id FROM daily_plan_carryovers WHERE date = ?)`).all(date, addDays(date, 1));
+  const byId = new Map(pending.map(task => [task.id, task]));
+  const tomorrow = (summary.remaining_tasks ?? []).flatMap(item => {
+    const task = byId.get(item.task_id);
+    if (!task || item.is_ai_delegated) return [];
+    const planned = item.planned_minutes ?? task.estimated_minutes;
+    const delta = planned == null || item.actual_minutes == null ? null : item.actual_minutes - planned;
+    const estimate = Math.min(1440, (planned ?? 30) + Math.max(0, delta ?? 0));
+    return [{ task_id: task.id, title: task.title, estimate, delta }];
+  });
+  return { date, review: row ? mapReviewEntity(row) : null, summary, tomorrow };
 }
 
 export async function updateDailyReview(
@@ -295,5 +309,5 @@ export async function updateDailyReview(
       created_at: row.created_at,
       updated_at: row.updated_at,
     });
-  return { date, review: mapReviewEntity(row), summary };
+  return getDailyReview(db, date);
 }

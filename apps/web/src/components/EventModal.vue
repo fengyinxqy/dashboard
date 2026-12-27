@@ -102,16 +102,14 @@ const overlappingEvents = computed(() => {
 
 function handleStartFocusFromEvent(): void {
   if (!props.event?.task_id) return;
+  if (focusTimer.hasActiveSession) {
+    message.info('请先结束当前计时，再开始新的专注');
+    return;
+  }
   focusTimer.setLinkedTask(props.event.task_id, props.event.title);
-  if (focusTimer.mode !== 'focus' && !focusTimer.isRunning) {
-    focusTimer.setModeAndDuration('focus', 25);
-  }
-  if (!focusTimer.isRunning) {
-    focusTimer.start();
-    message.success(`已从关联日程启动专注「${props.event.title}」`);
-  } else {
-    message.info(`当前活跃专注已切换关联为「${props.event.title}」`);
-  }
+  if (focusTimer.mode !== 'focus') focusTimer.setModeAndDuration('focus', 25);
+  focusTimer.start();
+  message.success(`已从关联日程启动专注「${props.event.title}」`);
   emit('update:show', false);
 }
 const syncTaskLabel = computed(() =>

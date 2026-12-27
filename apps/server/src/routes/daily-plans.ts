@@ -17,6 +17,7 @@ import {
   undoCarryover,
   updateDailyPlan,
 } from '../services/daily-plans';
+import { resolveDashboardUserId } from '../services/insights/weekly-report';
 import { parseOrThrow } from '../validate';
 
 export function registerDailyPlanRoutes(app: FastifyInstance, ctx: AppContext): void {
@@ -47,7 +48,10 @@ export function registerDailyPlanRoutes(app: FastifyInstance, ctx: AppContext): 
   app.post('/api/daily-plans/:date/suggestions', async (request, reply) => {
     const { date } = parseOrThrow(dailyDateParamSchema, request.params);
     const body = parseOrThrow(scheduleSuggestionCreateSchema, request.body ?? {});
-    const data = await createScheduleSuggestion(db, date, body);
+    const data = await createScheduleSuggestion(db, date, body, new Date(), async () => {
+      if (ctx.weeklyAiChannel !== undefined) return ctx.weeklyAiChannel;
+      return ctx.weeklyAiChannelResolver?.(resolveDashboardUserId(request.headers));
+    });
     return reply.code(201).send({ data });
   });
 

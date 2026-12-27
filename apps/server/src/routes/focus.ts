@@ -64,12 +64,12 @@ export function registerFocusRoutes(app: FastifyInstance, ctx: AppContext): void
       ? [...body.intervals].sort((a, b) => Date.parse(a.start_at) - Date.parse(b.start_at))
       : null;
 
-    const id = randomUUID();
+    const id = body.session_id ?? randomUUID();
     const now = nowIso();
     await db
       .prepare(
         `INSERT INTO focus_sessions (id, task_id, mode, planned_minutes, actual_minutes, status, started_at, ended_at, intervals, created_at)
-         VALUES (@id, @task_id, @mode, @planned_minutes, @actual_minutes, @status, @started_at, @ended_at, @intervals, @created_at)`,
+         VALUES (@id, @task_id, @mode, @planned_minutes, @actual_minutes, @status, @started_at, @ended_at, @intervals, @created_at) ON CONFLICT(id) DO NOTHING`,
       )
       .run({
         id,
@@ -84,6 +84,9 @@ export function registerFocusRoutes(app: FastifyInstance, ctx: AppContext): void
         created_at: now,
       });
     const row = await db.prepare<FocusSessionRow>('SELECT * FROM focus_sessions WHERE id = ?').get(id);
+    if (row?.started_at !== body.started_at || row.task_id !== (body.task_id ?? null)) {
+      throw AppError.conflict('本次计时已关联其他记录');
+    }
     return reply.code(201).send({ data: mapFocusSession(row!) });
   });
 }

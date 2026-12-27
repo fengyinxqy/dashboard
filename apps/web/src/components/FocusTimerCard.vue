@@ -41,7 +41,7 @@ const ringDashOffset = computed(() => {
 });
 
 const statusLabel = computed(() => {
-  if (timer.isRunning) {
+  if (timer.hasActiveSession) {
     return timer.mode === 'focus' ? '专注中' : '休息中';
   }
   if (timer.startedAt) return '已暂停';
@@ -50,7 +50,7 @@ const statusLabel = computed(() => {
 
 function selectPreset(preset: (typeof PRESETS)[number]): void {
   if (timer.isRunning) {
-    message.info('请先暂停或重置当前计时');
+    message.info('请先结束或重置当前计时');
     return;
   }
   timer.setModeAndDuration(preset.mode, preset.minutes);
@@ -67,7 +67,7 @@ function handleTaskChange(taskId: string | null): void {
 
 async function handleFinishEarly(): Promise<void> {
   await timer.completeEarly();
-  message.success('已记录本次专注时段');
+  if (!timer.saveError) message.success('已记录本次专注时段');
 }
 
 async function handleReset(): Promise<void> {
@@ -168,6 +168,7 @@ watch(
 
         <div class="focus-task-row">
           <NSelect
+            :disabled="timer.hasActiveSession"
             :value="timer.linkedTaskId"
             :options="taskOptions"
             size="small"
@@ -178,12 +179,14 @@ watch(
           />
         </div>
 
+        <span v-if="timer.saveError" role="alert">保存失败，已暂停。点 ✓ 重试</span>
         <div class="focus-actions">
           <NButton
             size="small"
             type="primary"
             :secondary="timer.isRunning"
             style="flex: 1"
+            :disabled="timer.saving || timer.saveError"
             @click="timer.toggle()"
           >
             <template #icon>
@@ -199,6 +202,7 @@ watch(
                 size="small"
                 quaternary
                 aria-label="提前完成并记入今日专注"
+                :loading="timer.saving"
                 @click="handleFinishEarly"
               >
                 <template #icon><Check :size="14" aria-hidden="true" /></template>

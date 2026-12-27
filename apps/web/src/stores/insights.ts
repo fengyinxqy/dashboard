@@ -236,6 +236,11 @@ export const useInsightsStore = defineStore('insights', () => {
     }
   }
 
+  function invalidateFocusData(): void {
+    periodLoadedKey.value = null;
+    heatmapLoadedYear.value = null;
+  }
+
   async function init(): Promise<void> {
     await Promise.all([fetchPeriod(), fetchHeatmapYear(heatmapYear.value)]);
   }
@@ -414,6 +419,7 @@ export const useInsightsStore = defineStore('insights', () => {
 
     // actions
     init,
+    invalidateFocusData,
     fetchPeriod,
     fetchHeatmapYear,
     selectPeriod,

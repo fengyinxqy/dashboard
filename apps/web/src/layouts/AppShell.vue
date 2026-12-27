@@ -65,11 +65,7 @@ const quickTaskOpen = ref(false);
 const quickEventOpen = ref(false);
 const quickAiDelegateOpen = ref(false);
 
-const aiAttentionCount = computed(() => {
-  const s = dashboardStore.data?.ai_delegations_summary;
-  if (s) return s.needs_user + s.pending_acceptance;
-  return aiStore.counts.needs_user + aiStore.counts.pending_acceptance;
-});
+const aiAttentionCount = computed(() => aiStore.attentionCount);
 
 const navItems = [
   { to: '/', label: '今日工作台', icon: LayoutDashboard },
@@ -133,6 +129,9 @@ watch(
 onMounted(() => {
   window.addEventListener('keydown', handleGlobalKeydown);
   aiStore.startPolling();
+  if (!aiStore.hasLoadedCounts && !dashboardStore.loading && !aiStore.loading) {
+    void aiStore.ensureCountsLoaded();
+  }
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
     mediumMediaQuery = window.matchMedia('(max-width: 1180px)');
     handleMediumMediaChange();

@@ -755,19 +755,24 @@ async function markSyncError(
   message: string,
   options: { markInaccessible: boolean },
   now: Date,
-): Promise<void> {
+): Promise<number> {
   const clipped = clip(message, ERROR_MAX) || '同步失败';
   if (options.markInaccessible) {
-    await db
+    const updated = await db
       .prepare(
-        'UPDATE ai_delegations SET accessible = 0, last_sync_error = @error, updated_at = @updated_at WHERE id = @id',
+        `UPDATE ai_delegations SET accessible = 0, last_sync_error = @error, updated_at = @updated_at
+         WHERE id = @id AND archived_at IS NULL AND returned_to_self_at IS NULL`,
       )
       .run({ id, error: clipped, updated_at: now.toISOString() });
-    return;
+    return updated.changes;
   }
-  await db
-    .prepare('UPDATE ai_delegations SET last_sync_error = @error WHERE id = @id')
+  const updated = await db
+    .prepare(
+      `UPDATE ai_delegations SET last_sync_error = @error
+       WHERE id = @id AND archived_at IS NULL AND returned_to_self_at IS NULL`,
+    )
     .run({ id, error: clipped });
+  return updated.changes;
 }
 
 /** 从 Multica 同步委派状态与结果；显式 ids 也会尝试按标记对账尚未落库的远端 issue */
@@ -814,10 +819,11 @@ export async function syncDelegations(
         current = await requireRowById(db, current.id);
       } catch (error) {
         const message = errorMessage(error);
-        if (isOfflineError(error)) result.offline = true;
-        await markSyncError(db, current.id, message, { markInaccessible: false }, now);
-        result.errors.push({ id: current.id, message });
+        const updated = await markSyncError(db, current.id, message, { markInaccessible: false }, now);
         result.skipped += 1;
+        if (updated === 0) continue;
+        if (isOfflineError(error)) result.offline = true;
+        result.errors.push({ id: current.id, message });
         continue;
       }
     }
@@ -831,12 +837,17 @@ export async function syncDelegations(
       issue = await bridge.getIssue(current.remote_issue_id);
     } catch (error) {
       const message = errorMessage(error);
-      if (isBridgeAccessError(error)) {
-        await markSyncError(db, current.id, message, { markInaccessible: true }, now);
+      const inaccessible = isBridgeAccessError(error);
+      const updated = await markSyncError(db, current.id, message, { markInaccessible: inaccessible }, now);
+      // 在途同步期间记录已被归档或收回：不写入错误/不可访问状态，按跳过统计
+      if (updated === 0) {
+        result.skipped += 1;
+        continue;
+      }
+      if (inaccessible) {
         result.changed += 1;
-      } else {
-        if (isOfflineError(error)) result.offline = true;
-        await markSyncError(db, current.id, message, { markInaccessible: false }, now);
+      } else if (isOfflineError(error)) {
+        result.offline = true;
       }
       result.errors.push({ id: current.id, message });
       continue;
@@ -853,8 +864,12 @@ export async function syncDelegations(
       comments = await bridge.listComments(issue.id);
     } catch (error) {
       const message = errorMessage(error);
+      const updated = await markSyncError(db, current.id, message, { markInaccessible: false }, now);
+      if (updated === 0) {
+        result.skipped += 1;
+        continue;
+      }
       if (isOfflineError(error)) result.offline = true;
-      await markSyncError(db, current.id, message, { markInaccessible: false }, now);
       result.errors.push({ id: current.id, message });
       continue;
     }

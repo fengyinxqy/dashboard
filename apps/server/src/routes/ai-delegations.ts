@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import {
   aiDelegationArchiveSchema,
+  aiDelegationAttachmentParamSchema,
   aiDelegationCreateSchema,
   aiDelegationFeedbackCreateSchema,
   aiDelegationListQuerySchema,
@@ -9,6 +10,7 @@ import {
   idParamSchema,
 } from '@dashboard/shared';
 import type { AppContext } from '../context';
+import { AppError } from '../errors';
 import {
   addAiDelegationFeedback,
   archiveAiDelegation,
@@ -20,10 +22,11 @@ import {
   returnAiDelegationToSelf,
   syncDelegations,
 } from '../services/ai-delegations';
+import { resolveAiDelegationAttachment } from '../services/ai-delegation-attachments';
 import { parseOrThrow } from '../validate';
 
 export function registerAiDelegationRoutes(app: FastifyInstance, ctx: AppContext): void {
-  const { db, bridge } = ctx;
+  const { db, bridge, dataDir } = ctx;
 
   app.post('/api/ai-delegations/preview', async (request) => {
     const body = parseOrThrow(aiDelegationPreviewSchema, request.body ?? {});
@@ -32,7 +35,7 @@ export function registerAiDelegationRoutes(app: FastifyInstance, ctx: AppContext
 
   app.post('/api/ai-delegations', async (request, reply) => {
     const body = parseOrThrow(aiDelegationCreateSchema, request.body ?? {});
-    const result = await createAiDelegation(db, bridge, body);
+    const result = await createAiDelegation(db, bridge, body, dataDir);
     return reply.code(result.created ? 201 : 200).send({
       data: result.delegation,
       meta: { created: result.created },
@@ -63,6 +66,17 @@ export function registerAiDelegationRoutes(app: FastifyInstance, ctx: AppContext
     return { data: await getAiDelegationDetail(db, id) };
   });
 
+  app.get('/api/ai-delegations/:id/attachments/:attachmentId', async (request, reply) => {
+    const { id, attachmentId } = parseOrThrow(aiDelegationAttachmentParamSchema, request.params);
+    const file = await resolveAiDelegationAttachment(db, dataDir, id, attachmentId);
+    if (!file) throw AppError.notFound('附件');
+    return reply
+      .header('Content-Type', file.mimeType)
+      .header('X-Content-Type-Options', 'nosniff')
+      .header('Cache-Control', 'private, max-age=3600')
+      .send(file.bytes);
+  });
+
   app.post('/api/ai-delegations/:id/archive', async (request) => {
     const { id } = parseOrThrow(idParamSchema, request.params);
     const body = parseOrThrow(aiDelegationArchiveSchema, request.body ?? {});
@@ -76,7 +90,7 @@ export function registerAiDelegationRoutes(app: FastifyInstance, ctx: AppContext
 
   app.post('/api/ai-delegations/:id/retry', async (request) => {
     const { id } = parseOrThrow(idParamSchema, request.params);
-    return { data: await retryAiDelegation(db, bridge, id) };
+    return { data: await retryAiDelegation(db, bridge, id, dataDir) };
   });
 
   app.post('/api/ai-delegations/:id/feedback', async (request, reply) => {

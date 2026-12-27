@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { AssigneeType } from '@dashboard/shared';
 import {
@@ -69,12 +69,19 @@ export interface BridgeComment {
   attachments: BridgeCommentAttachment[];
 }
 
+export interface BridgeAttachmentInput {
+  filename: string;
+  mimeType?: string;
+  bytes: Buffer;
+}
+
 export interface BridgeCreateIssueInput {
   title: string;
   description: string;
   projectId: string;
   assigneeId: string;
   assigneeType: AssigneeType;
+  attachments?: BridgeAttachmentInput[];
 }
 
 export interface BridgeCreatedIssue {
@@ -130,6 +137,19 @@ export function isBridgeUnavailableError(error: unknown): boolean {
 
 export function delegationMarker(delegationId: string): string {
   return `委派 ID：${delegationId}`;
+}
+
+/** 历史提需求工单在远端描述中使用的标记；迁移后委派 ID 与原需求 ID 相同 */
+export function legacyFeatureRequestMarker(requestId: string): string {
+  return `需求 ID：${requestId}`;
+}
+
+/** 远端 issue 是否属于该委派：兼容新委派标记与迁移前的历史提需求标记 */
+export function descriptionMatchesDelegation(description: string, delegationId: string): boolean {
+  return (
+    description.includes(delegationMarker(delegationId)) ||
+    description.includes(legacyFeatureRequestMarker(delegationId))
+  );
 }
 
 export interface DelegationDescriptionInput {
@@ -393,7 +413,7 @@ class ApiMulticaBridge implements MulticaBridge {
 
   private async request(
     pathname: string,
-    init: { method: string; headers?: Record<string, string>; body?: string },
+    init: { method: string; headers?: Record<string, string>; body?: string | FormData },
   ): Promise<unknown> {
     try {
       return await requestMulticaJson(this.config, pathname, init);
@@ -408,17 +428,66 @@ class ApiMulticaBridge implements MulticaBridge {
     }
   }
 
+  private async uploadAttachment(attachment: BridgeAttachmentInput): Promise<{ id: string; markdown: string }> {
+    const filename = attachment.filename.trim() || 'attachment';
+    const form = new FormData();
+    form.append(
+      'file',
+      new Blob([new Uint8Array(attachment.bytes)], { type: attachment.mimeType || 'application/octet-stream' }),
+      filename,
+    );
+    let json: unknown;
+    try {
+      json = await this.request('/api/upload-file', { method: 'POST', body: form });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const status = error instanceof BridgeRequestError ? error.status : null;
+      const transient = error instanceof BridgeRequestError ? error.transient : true;
+      throw new BridgeRequestError(`上传附件失败（${filename}）：${message}`, status, transient);
+    }
+    let record: Record<string, unknown> | null = null;
+    if (isRecord(json)) {
+      const data = isRecord(json.data) ? json.data : null;
+      for (const candidate of [json.attachment, data?.attachment, data, json]) {
+        if (isRecord(candidate)) {
+          record = candidate;
+          break;
+        }
+      }
+    }
+    const id = record ? asString(record.id) : null;
+    if (!record || !id) {
+      throw new BridgeRequestError(
+        `无法解析附件上传响应：${truncate(JSON.stringify(json ?? ''), MAX_ERROR_LENGTH)}`,
+        null,
+      );
+    }
+    const markdownUrl =
+      asString(record.markdown_url) ?? asString(record.download_url) ?? `/api/attachments/${encodeURIComponent(id)}/download`;
+    return { id, markdown: `![${filename}](${markdownUrl})` };
+  }
+
   async createIssue(input: BridgeCreateIssueInput): Promise<BridgeCreatedIssue> {
+    const uploaded: Array<{ id: string; markdown: string }> = [];
+    for (const attachment of input.attachments ?? []) {
+      uploaded.push(await this.uploadAttachment(attachment));
+    }
+    const description =
+      uploaded.length > 0
+        ? `${input.description}\n\n${uploaded.map((item) => item.markdown).join('\n')}`
+        : input.description;
+    const payload: Record<string, unknown> = {
+      title: input.title,
+      description,
+      project_id: input.projectId,
+      assignee_id: input.assigneeId,
+      assignee_type: input.assigneeType,
+    };
+    if (uploaded.length > 0) payload.attachment_ids = uploaded.map((item) => item.id);
     const json = await this.request('/api/issues', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        title: input.title,
-        description: input.description,
-        project_id: input.projectId,
-        assignee_id: input.assigneeId,
-        assignee_type: input.assigneeType,
-      }),
+      body: JSON.stringify(payload),
     });
     const issue = parseIssuePayload(json);
     if (!issue) {
@@ -431,7 +500,6 @@ class ApiMulticaBridge implements MulticaBridge {
   }
 
   async findIssueByMarker(delegationId: string): Promise<BridgeRemoteIssue | null> {
-    const marker = delegationMarker(delegationId);
     const json = await this.request(
       `/api/issues/search?include_closed=true&limit=10&q=${encodeURIComponent(delegationId)}`,
       { method: 'GET' },
@@ -439,7 +507,7 @@ class ApiMulticaBridge implements MulticaBridge {
     const items = unwrapList(json, ['issues']);
     for (const item of items) {
       if (!isRecord(item)) continue;
-      if (typeof item.description === 'string' && item.description.includes(marker)) {
+      if (typeof item.description === 'string' && descriptionMatchesDelegation(item.description, delegationId)) {
         const issue = issueFromRecord(item);
         if (issue) return issue;
       }
@@ -557,11 +625,37 @@ class CliMulticaBridge implements MulticaBridge {
     }
   }
 
+  private async writeAttachmentFiles(attachments: BridgeAttachmentInput[]): Promise<{
+    dirName: string;
+    relativePaths: string[];
+  }> {
+    const dirName = `.delegation-attachments-${randomUUID()}`;
+    const dir = path.join(this.config.workDir, dirName);
+    mkdirSync(dir, { recursive: true });
+    const relativePaths: string[] = [];
+    for (let index = 0; index < attachments.length; index += 1) {
+      const attachment = attachments[index]!;
+      const base = path.basename(attachment.filename.trim() || `attachment-${index + 1}`).replace(/[^\w.\-]+/g, '_');
+      const fileName = `${index + 1}-${base || `attachment-${index + 1}`}`;
+      writeFileSync(path.join(dir, fileName), attachment.bytes);
+      relativePaths.push(path.join(dirName, fileName));
+    }
+    return { dirName, relativePaths };
+  }
+
   async createIssue(input: BridgeCreateIssueInput): Promise<BridgeCreatedIssue> {
     const fileName = `.delegation-issue-${randomUUID()}.md`;
-    const stdout = await this.withTempFile(fileName, input.description, (file) =>
-      this.run(
-        [
+    const attachments = input.attachments ?? [];
+    let attachmentDir: string | null = null;
+    let attachmentPaths: string[] = [];
+    if (attachments.length > 0) {
+      const written = await this.writeAttachmentFiles(attachments);
+      attachmentDir = written.dirName;
+      attachmentPaths = written.relativePaths;
+    }
+    try {
+      const stdout = await this.withTempFile(fileName, input.description, (file) => {
+        const args = [
           'issue',
           'create',
           '--title',
@@ -574,24 +668,33 @@ class CliMulticaBridge implements MulticaBridge {
           input.assigneeId,
           '--output',
           'json',
-        ],
-        CLI_CREATE_TIMEOUT_MS,
-        '创建 Multica issue',
-      ),
-    );
-    const json = parseJsonOutput<unknown>(stdout, 'multica issue create');
-    const issue = parseIssuePayload(json);
-    if (!issue) {
-      throw new BridgeRequestError(
-        `无法解析 multica issue create 输出：${truncate(stdout, MAX_ERROR_LENGTH)}`,
-        null,
-      );
+        ];
+        for (const attachmentPath of attachmentPaths) {
+          args.push('--attachment', attachmentPath);
+        }
+        return this.run(args, CLI_CREATE_TIMEOUT_MS, '创建 Multica issue');
+      });
+      const json = parseJsonOutput<unknown>(stdout, 'multica issue create');
+      const issue = parseIssuePayload(json);
+      if (!issue) {
+        throw new BridgeRequestError(
+          `无法解析 multica issue create 输出：${truncate(stdout, MAX_ERROR_LENGTH)}`,
+          null,
+        );
+      }
+      return { id: issue.id, identifier: issue.identifier, url: issue.url };
+    } finally {
+      if (attachmentDir) {
+        try {
+          rmSync(path.join(this.config.workDir, attachmentDir), { recursive: true, force: true });
+        } catch {
+          // 临时附件清理失败不影响结果
+        }
+      }
     }
-    return { id: issue.id, identifier: issue.identifier, url: issue.url };
   }
 
   async findIssueByMarker(delegationId: string): Promise<BridgeRemoteIssue | null> {
-    const marker = delegationMarker(delegationId);
     const stdout = await this.run(
       ['issue', 'search', delegationId, '--include-closed', '--limit', '10', '--output', 'json'],
       CLI_ISSUE_TIMEOUT_MS,
@@ -600,7 +703,7 @@ class CliMulticaBridge implements MulticaBridge {
     const json = parseJsonOutput<unknown>(stdout, 'multica issue search');
     for (const item of unwrapList(json, ['issues'])) {
       if (!isRecord(item)) continue;
-      if (typeof item.description === 'string' && item.description.includes(marker)) {
+      if (typeof item.description === 'string' && descriptionMatchesDelegation(item.description, delegationId)) {
         const issue = issueFromRecord(item);
         if (issue) return issue;
       }

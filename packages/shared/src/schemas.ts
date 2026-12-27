@@ -836,6 +836,14 @@ export const aiDelegationFeedbackEntitySchema = z.object({
   created_at: datetimeSchema,
 });
 
+export const aiDelegationAttachmentSchema = z.object({
+  id: z.string(),
+  filename: z.string(),
+  mime_type: z.string(),
+  size: z.number().int().nonnegative(),
+  url: z.string(),
+});
+
 export const aiDelegationEntitySchema = z.object({
   id: z.string(),
   request_id: z.string(),
@@ -869,10 +877,12 @@ export const aiDelegationEntitySchema = z.object({
   created_at: z.string(),
   updated_at: z.string(),
   feedbacks: z.array(aiDelegationFeedbackEntitySchema).optional(),
+  attachments: z.array(aiDelegationAttachmentSchema).optional(),
 });
 
 export type AiDelegationResultRef = z.infer<typeof aiDelegationResultRefSchema>;
 export type AiDelegationFeedback = z.infer<typeof aiDelegationFeedbackEntitySchema>;
+export type AiDelegationAttachment = z.infer<typeof aiDelegationAttachmentSchema>;
 export type AiDelegation = z.infer<typeof aiDelegationEntitySchema>;
 
 export const aiDelegationPreviewSchema = z
@@ -893,6 +903,10 @@ export const aiDelegationCreateSchema = z
     project_id: idSchema.nullable().optional(),
     assignee_id: idSchema.nullable().optional(),
     assignee_type: assigneeTypeSchema.nullable().optional(),
+    attachments: z
+      .array(featureRequestAttachmentInputSchema)
+      .max(FEATURE_REQUEST_MAX_ATTACHMENTS, `最多支持附带 ${FEATURE_REQUEST_MAX_ATTACHMENTS} 张图片`)
+      .optional(),
   })
   .strict();
 
@@ -982,6 +996,13 @@ export const habitDateParamSchema = z.object({ id: idSchema, date: dateSchema })
 export const featureRequestAttachmentParamSchema = z
   .object({
     id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, '需求 ID 格式非法'),
+    attachmentId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, '附件 ID 格式非法'),
+  })
+  .strict();
+
+export const aiDelegationAttachmentParamSchema = z
+  .object({
+    id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, '委派 ID 格式非法'),
     attachmentId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, '附件 ID 格式非法'),
   })
   .strict();

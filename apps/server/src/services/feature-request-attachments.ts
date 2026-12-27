@@ -12,7 +12,7 @@ import { mapFeatureRequestAttachment, type FeatureRequestAttachmentRow } from '.
 import { nowIso } from '../dates';
 import { AppError } from '../errors';
 
-const EXT_BY_MIME: Record<FeatureRequestAttachmentMimeType, string> = {
+export const EXT_BY_MIME: Record<FeatureRequestAttachmentMimeType, string> = {
   'image/png': 'png',
   'image/jpeg': 'jpg',
   'image/webp': 'webp',

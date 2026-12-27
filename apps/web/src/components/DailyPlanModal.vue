@@ -19,6 +19,7 @@ import {
 } from 'lucide-vue-next';
 import {
   NAlert,
+  NCheckbox,
   NButton,
   NDatePicker,
   NEmpty,
@@ -82,6 +83,8 @@ interface EditableSuggestionRow {
   end_time: string;
   estimated_minutes: number;
 }
+const useAi = ref(false);
+const basis = ref('');
 const suggestionEntity = ref<ScheduleSuggestionEntity | null>(null);
 const editableSuggestions = ref<EditableSuggestionRow[]>([]);
 
@@ -116,7 +119,7 @@ const groupedCarryover = computed(() => {
     groups.set(item.original_date, arr);
   }
   return [...groups.entries()]
-    .sort((a, b) => a[0].localeCompare(b[0]))
+    .sort((a, b) => b[0].localeCompare(a[0]))
     .map(([originalDate, items]) => ({ originalDate, items }));
 });
 
@@ -154,6 +157,7 @@ watch(
   () => [props.show, activeDate.value] as const,
   ([visible]) => {
     if (!visible) return;
+    useAi.value = false;
     pendingReplaceTask.value = null;
     suggestionEntity.value = null;
     editableSuggestions.value = [];
@@ -167,6 +171,7 @@ async function applyCarryoverItems(items: CarryoverItemInput[], successText: str
   applyingCarryover.value = true;
   try {
     planData.value = await api.applyCarryover(activeDate.value, items);
+    cancelSuggestionPreview();
     const tasksRes = await api.listTasks({ scope: 'todo', date: activeDate.value, limit: 200 });
     candidateTasks.value = tasksRes.data;
     message.success(successText);
@@ -346,11 +351,16 @@ async function handleGenerateSuggestions(): Promise<void> {
   }
   generatingSuggestion.value = true;
   try {
+    const authorized = useAi.value;
+    useAi.value = false;
     const res = await api.createScheduleSuggestion(activeDate.value, {
+      use_ai: authorized,
       focus_task_ids: focusIds.value,
       work_start: workStart.value,
       work_end: workEnd.value,
     });
+    const method = res.method === 'ai' ? 'AI 辅助' : res.method === 'fallback' ? '模型不可用，已切换本地规则' : '本地规则';
+    basis.value = method + ' · ' + (res.history_count ? '参考近期 ' + res.history_count + ' 项实际耗时' : '暂无历史样本，按预估时长安排');
     suggestionEntity.value = res.suggestion;
     editableSuggestions.value = res.suggestion.items.map((item) => ({
       task_id: item.task_id,
@@ -488,14 +498,14 @@ async function handleSkipToday(): Promise<void> {
               全部移到今天
             </NButton>
             <NButton size="tiny" quaternary :loading="applyingCarryover" @click="handleBatchKeep">
-              全部保留
+              全部跳过
             </NButton>
           </div>
         </div>
 
         <div v-if="groupedCarryover.length > 0" class="carryover-groups">
           <div v-for="group in groupedCarryover" :key="group.originalDate" class="carryover-group">
-            <div class="group-date-label tabular-nums">原计划日期：{{ group.originalDate }}</div>
+            <div class="group-date-label tabular-nums">{{ group.originalDate === addDays(activeDate, -1) ? '昨日未完成' : '更早未完成' }} · {{ group.originalDate }}</div>
             <div v-for="cand in group.items" :key="cand.task.id" class="carryover-row">
               <div class="carryover-main">
                 <span class="carryover-title">{{ cand.task.title }}</span>
@@ -534,7 +544,7 @@ async function handleSkipToday(): Promise<void> {
                   :disabled="applyingCarryover"
                   @click="handleKeepTask(cand.task.id)"
                 >
-                  保留
+                  今日跳过
                 </NButton>
                 <NPopconfirm @positive-click="handleCancelTask(cand.task.id)">
                   <template #trigger>
@@ -598,7 +608,6 @@ async function handleSkipToday(): Promise<void> {
             size="small"
             format="HH:mm"
             value-format="HH:mm"
-            :minutes="15"
             style="width: 108px"
           />
           <span class="window-sep">–</span>
@@ -607,7 +616,6 @@ async function handleSkipToday(): Promise<void> {
             size="small"
             format="HH:mm"
             value-format="HH:mm"
-            :minutes="15"
             style="width: 108px"
           />
           <NButton size="small" secondary @click="handleApplyWorkWindow">刷新空档</NButton>
@@ -766,17 +774,20 @@ async function handleSkipToday(): Promise<void> {
           </NButton>
         </div>
 
+        <NCheckbox v-model:checked="useAi" :disabled="generatingSuggestion">
+          本次允许已配置的 AI 调整时长，仅发送样本数、耗时比、空闲与预计总分钟
+        </NCheckbox>
         <div v-if="suggestionEntity" class="suggestion-preview">
+          <span class="group-date-label">{{ basis }}</span>
           <div v-if="editableSuggestions.length > 0" class="suggestion-list">
             <div v-for="(row, idx) in editableSuggestions" :key="`${row.task_id}-${idx}`" class="suggestion-row">
-              <span class="sug-title">{{ row.title }}</span>
+              <span class="sug-title">{{ row.title }} · 预计 {{ row.estimated_minutes }}m</span>
               <div class="sug-times">
                 <NTimePicker
                   v-model:formatted-value="row.start_time"
                   size="small"
                   format="HH:mm"
                   value-format="HH:mm"
-                  :minutes="5"
                   style="width: 98px"
                 />
                 <span>–</span>
@@ -785,7 +796,6 @@ async function handleSkipToday(): Promise<void> {
                   size="small"
                   format="HH:mm"
                   value-format="HH:mm"
-                  :minutes="5"
                   style="width: 98px"
                 />
                 <NButton size="tiny" quaternary type="error" @click="removeSuggestionRow(idx)">
@@ -1205,6 +1215,7 @@ async function handleSkipToday(): Promise<void> {
 }
 
 .sug-times {
+  flex-wrap: wrap;
   display: inline-flex;
   align-items: center;
   gap: 6px;

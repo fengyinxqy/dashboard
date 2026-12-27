@@ -4,10 +4,11 @@ import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type { AssigneeType } from '@dashboard/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { getInsightsTimeExecution } from '../src/services/insights/time-execution';
 import { buildApp } from '../src/app';
 import { openDb, type Db } from '../src/db';
 import { addDays, localDateTimeMs, todayLocal } from '../src/dates';
-import { computeFreeSlots } from '../src/services/daily-plans';
+import { computeFreeSlots, createScheduleSuggestion } from '../src/services/daily-plans';
 import {
   BridgeRequestError,
   BridgeUnavailableError,
@@ -362,6 +363,96 @@ describe('每日计划与结转', () => {
     const reopen = await call('PUT', `/api/daily-plans/${date}`, { skipped: false });
     expect(reopen.body.data.plan.skipped_at).toBeNull();
     expect(reopen.body.data.plan.work_start).toBe('10:00');
+  });
+});
+
+describe('v1.3 智能规划', () => {
+  const day = addDays(todayLocal(), 1);
+  const tomorrow = addDays(day, 1);
+  const path = '/api/daily-plans/' + day;
+  const session = (task_id: string, actual_minutes: number, date = day) => ({
+    task_id, actual_minutes, mode: 'focus', status: 'completed', planned_minutes: 30,
+    started_at: localIso(date, '09:00'), ended_at: localIso(date, '09:45'),
+  });
+
+  it('历史耗时、授权边界、模型异常与无配置降级', async () => {
+    const old = await createTask('私人标题', { estimated_minutes: 30 });
+    await call('POST', '/api/focus-sessions', session(old, 45, todayLocal()));
+    await call('PATCH', '/api/tasks/' + old, { status: 'done' });
+    await createTask('新任务', { estimated_minutes: 20, due_date: day });
+    let metrics: unknown;
+    const model = async () => ({
+      name: 'mock', generate: async () => null,
+      suggestBuffer: async (input: unknown) => { metrics = input; return { factor: 1.25 }; },
+    });
+    const preview = (use_ai: boolean, resolve = model) =>
+      createScheduleSuggestion(ctx.db, day, { use_ai }, new Date(), resolve);
+    expect((await preview(false)).suggestion.items[0]?.minutes).toBe(30);
+    expect(metrics).toBeUndefined();
+    expect((await preview(true)).suggestion.items[0]?.minutes).toBe(25);
+    expect(metrics).toEqual({ samples: 1, medianRatio: 1.5, loadMinutes: 20, availableMinutes: 540 });
+    expect((await preview(true, async () => { throw Error('offline'); })).method).toBe('fallback');
+    expect((await call('POST', path + '/suggestions', { use_ai: true })).body.data.method).toBe('fallback');
+  });
+
+  it('冲突整批回滚，修正后并发确认仅写一次', async () => {
+    const a = await createTask('A', { due_date: day });
+    const b = await createTask('B', { due_date: day });
+    const res = await call('POST', path + '/suggestions', { focus_task_ids: [a, b] });
+    const url = path + '/suggestions/' + res.body.data.suggestion.id + '/confirm';
+    const block = (task_id: string, start_time: string, end_time: string) => ({ task_id, start_time, end_time });
+    const first = block(a, '09:00', '09:30');
+    expect((await call('POST', url, { items: [first, block(b, '09:15', '10:00')] })).status).toBe(409);
+    await call('POST', '/api/events', { title: '临时会议', date: day, start_time: '09:30', end_time: '10:00' });
+    expect((await call('POST', url, {})).status).toBe(409);
+    expect(await ctx.db.prepare('SELECT id FROM events').all()).toHaveLength(1);
+    const confirm = () => call('POST', url, { items: [first, block(b, '10:00', '10:30')] });
+    const results = await Promise.all([confirm(), confirm()]);
+    expect(results.map(r => r.body.data.deduplicated).sort()).toEqual([false, true]);
+    expect(await ctx.db.prepare('SELECT id FROM events').all()).toHaveLength(3);
+  });
+
+  it('昨日顺延与跳过、专注去重、零与缺失、晚间确认后次晨不重复', async () => {
+    const id = await createTask('设计', { due_date: todayLocal(), estimated_minutes: 30 });
+    const skip = await createTask('跳过', { due_date: todayLocal() });
+    const zero = await createTask('零分钟', { due_date: day });
+    await call('POST', path + '/carryover', { items: [
+      { task_id: id, action: 'move' }, { task_id: skip, action: 'keep' },
+    ] });
+    const preview = await call('POST', path + '/suggestions', { focus_task_ids: [id] });
+    expect(preview.body.data.suggestion.items.map((i: {task_id: string}) => i.task_id)).toEqual([id, zero]);
+    await call('POST', path + '/suggestions/' + preview.body.data.suggestion.id + '/confirm', {});
+    const payload = { ...session(id, 45), session_id: 'f6f064ff-309a-4fdf-93de-61bd67325da1' };
+    await call('POST', '/api/focus-sessions', payload);
+    await call('POST', '/api/focus-sessions', payload);
+    await call('POST', '/api/focus-sessions', session(zero, 0));
+    const review = async () => (await call('GET', '/api/daily-reviews/' + day)).body.data;
+    const data = await review();
+    const insights = await getInsightsTimeExecution(ctx.db, { period: 'this_week' }, { today: day });
+    expect(insights.tasks).toContainEqual(expect.objectContaining({ task_id: zero, focus_minutes: 0, untimed: false }));
+    expect(insights.tasks).toContainEqual(expect.objectContaining({ task_id: id, focus_minutes: 45 }));
+    expect(data.summary.task_comparisons).toEqual(expect.arrayContaining([
+      expect.objectContaining({ task_id: id, actual_minutes: 45 }),
+      expect.objectContaining({ task_id: zero, actual_minutes: 0, actual_recorded: true }),
+      expect.objectContaining({ task_id: skip, actual_minutes: null }),
+    ]));
+    expect(data.tomorrow).toContainEqual({ task_id: id, title: '设计', estimate: 45, delta: 15 });
+    const move = () => call('POST', '/api/daily-plans/' + tomorrow + '/carryover', {
+      items: [{ task_id: id, action: 'move', source_date: day, estimate: 45 }],
+    });
+    await move();
+    const next = (await move()).body.data;
+    expect(next.carryover_decisions).toHaveLength(1);
+    expect(next.carryover_candidates.some((c: {task: {id: string}}) => c.task.id === id)).toBe(false);
+    expect((await review()).tomorrow.some((i: {task_id: string}) => i.task_id === id)).toBe(false);
+    expect(await ctx.db.prepare('SELECT due_date, estimated_minutes FROM tasks WHERE id = ?').get(id))
+      .toEqual({ due_date: tomorrow, estimated_minutes: 45 });
+    await call('PATCH', '/api/tasks/' + id, { status: 'done', title: '次日修改' });
+    expect((await review()).summary.remaining_tasks).toContainEqual(
+      expect.objectContaining({ task_id: id, title: '设计', due_date: day }),
+    );
+    expect((await call('GET', '/api/daily-reviews/' + todayLocal())).body.data.summary.remaining_tasks)
+      .toContainEqual(expect.objectContaining({ task_id: id, title: '设计', due_date: todayLocal() }));
   });
 });
 

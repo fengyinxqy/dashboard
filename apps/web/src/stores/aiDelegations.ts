@@ -2,10 +2,11 @@ import type {
   AiDelegation,
   AiDelegationStatus,
   AiDelegationStatusCounts,
+  AiDelegationSummary,
   AiDelegationSyncResult,
 } from '@dashboard/shared';
 import { defineStore } from 'pinia';
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import { api } from '@/api/endpoints';
 import { useDashboardStore } from './dashboard';
 
@@ -83,16 +84,92 @@ export const useAiDelegationsStore = defineStore('aiDelegations', () => {
   const loading = ref(false);
   const syncing = ref(false);
   const offline = ref(false);
+  const hasLoadedCounts = ref(false);
   const lastSyncedAt = ref<string | null>(null);
   const lastSyncError = ref<string | null>(null);
   const newResultNotice = ref<AiDelegation | null>(null);
+
+  const attentionCount = computed(
+    () => counts.value.needs_user + counts.value.pending_acceptance,
+  );
 
   const knownStatuses = new Map<string, AiDelegationStatus>();
   let pollTimer: number | null = null;
   let lastSyncRunMs = 0;
   let pollingRefs = 0;
+  let listViewRefs = 0;
   let visibilityBound = false;
+  let countsSeq = 0;
+  let appliedCountsSeq = 0;
+  let fetchListSeq = 0;
+  let pendingCountsRefresh: Promise<void> | null = null;
   let lastListFilter: { status?: AiDelegationStatus; include_archived?: boolean } | null = null;
+
+  function nextCountsToken(): number {
+    countsSeq += 1;
+    return countsSeq;
+  }
+
+  function applyCounts(nextCounts: AiDelegationStatusCounts, token?: number): boolean {
+    if (token !== undefined) {
+      if (token < appliedCountsSeq) return false;
+      appliedCountsSeq = token;
+    } else {
+      countsSeq += 1;
+      appliedCountsSeq = countsSeq;
+    }
+    counts.value = { ...nextCounts };
+    hasLoadedCounts.value = true;
+    const dashboard = useDashboardStore();
+    dashboard.syncAiDelegationSummary(counts.value);
+    return true;
+  }
+
+  function applyDashboardSummary(summary: AiDelegationSummary, token?: number): boolean {
+    if (token !== undefined) {
+      if (token < appliedCountsSeq) return false;
+      appliedCountsSeq = token;
+    } else {
+      countsSeq += 1;
+      appliedCountsSeq = countsSeq;
+    }
+    counts.value = {
+      ...counts.value,
+      needs_user: summary.needs_user,
+      pending_acceptance: summary.pending_acceptance,
+      running: summary.running,
+      awaiting_pickup: summary.awaiting_pickup,
+      failed: summary.failed,
+      cancelled: summary.cancelled,
+    };
+    hasLoadedCounts.value = true;
+    return true;
+  }
+
+  function setListViewActive(active: boolean): void {
+    listViewRefs = active ? listViewRefs + 1 : Math.max(0, listViewRefs - 1);
+  }
+
+  async function ensureCountsLoaded(): Promise<void> {
+    if (hasLoadedCounts.value || loading.value) return;
+    if (pendingCountsRefresh) {
+      await pendingCountsRefresh;
+      return;
+    }
+    const token = nextCountsToken();
+    pendingCountsRefresh = api
+      .listAiDelegations({ limit: 1 })
+      .then((res) => {
+        applyCounts(res.counts, token);
+      })
+      .catch(() => {
+        // Non-blocking initial badge probe; polling or view load will populate counts later
+      })
+      .finally(() => {
+        pendingCountsRefresh = null;
+      });
+    await pendingCountsRefresh;
+  }
 
   function recordKnownStatuses(list: readonly AiDelegation[], notifyTransitions: boolean): void {
     for (const item of list) {
@@ -119,6 +196,8 @@ export const useAiDelegationsStore = defineStore('aiDelegations', () => {
       status: options?.status,
       include_archived: options?.include_archived,
     };
+    const reqSeq = ++fetchListSeq;
+    const countsToken = nextCountsToken();
     if (!options?.silent) loading.value = true;
     try {
       const res = await api.listAiDelegations({
@@ -126,9 +205,11 @@ export const useAiDelegationsStore = defineStore('aiDelegations', () => {
         include_archived: options?.include_archived,
         limit: 200,
       });
-      items.value = res.data;
-      total.value = res.total;
-      counts.value = res.counts;
+      if (reqSeq === fetchListSeq) {
+        items.value = res.data;
+        total.value = res.total;
+      }
+      applyCounts(res.counts, countsToken);
       recordKnownStatuses(res.data, Boolean(options?.notifyTransitions));
       const latestSync = res.data
         .map((d) => d.last_synced_at)
@@ -139,7 +220,9 @@ export const useAiDelegationsStore = defineStore('aiDelegations', () => {
         lastSyncedAt.value = latestSync;
       }
     } finally {
-      loading.value = false;
+      if (reqSeq === fetchListSeq) {
+        loading.value = false;
+      }
     }
   }
 
@@ -171,10 +254,20 @@ export const useAiDelegationsStore = defineStore('aiDelegations', () => {
           recordKnownStatuses(dashboard.data.ai_delegations, true);
         }
       }
-      if (options?.refreshList) {
+      const shouldRefreshList =
+        options?.refreshList ?? (listViewRefs > 0 && lastListFilter !== null);
+      if (shouldRefreshList) {
+        const targetStatus =
+          options?.refreshList !== undefined
+            ? options.currentStatusFilter
+            : lastListFilter?.status;
+        const targetIncludeArchived =
+          options?.refreshList !== undefined
+            ? options.currentStatusFilter === 'archived'
+            : lastListFilter?.include_archived;
         await fetchList({
-          status: options.currentStatusFilter,
-          include_archived: options.currentStatusFilter === 'archived',
+          status: targetStatus,
+          include_archived: targetIncludeArchived,
           silent: true,
           notifyTransitions: true,
         });
@@ -245,12 +338,19 @@ export const useAiDelegationsStore = defineStore('aiDelegations', () => {
     items,
     total,
     counts,
+    attentionCount,
+    hasLoadedCounts,
     loading,
     syncing,
     offline,
     lastSyncedAt,
     lastSyncError,
     newResultNotice,
+    nextCountsToken,
+    applyCounts,
+    applyDashboardSummary,
+    setListViewActive,
+    ensureCountsLoaded,
     fetchList,
     refreshList,
     syncNow,

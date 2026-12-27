@@ -180,11 +180,13 @@ watch(
 );
 
 onMounted(() => {
+  aiStore.setListViewActive(true);
   void loadList();
   aiStore.startPolling();
 });
 
 onUnmounted(() => {
+  aiStore.setListViewActive(false);
   aiStore.stopPolling();
 });
 </script>

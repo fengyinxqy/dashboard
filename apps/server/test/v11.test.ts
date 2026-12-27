@@ -35,7 +35,7 @@ interface TestContext {
 class FakeBridge implements MulticaBridge {
   readonly mode = 'cli' as const;
   readonly defaultProjectId: string | null = 'proj-main';
-  readonly defaultAssigneeId: string | null = null;
+  defaultAssigneeId: string | null = null;
   readonly defaultAssigneeType: AssigneeType | null = null;
   offline = false;
   projects: BridgeProject[] = [{ id: 'proj-main', name: '个人工作台' }];
@@ -1662,6 +1662,64 @@ describe('AI 任务中心', () => {
     });
     expect(ctx.bridge.createCalls).toBe(0);
     expect(ctx.bridge.issues.size).toBe(1);
+  });
+
+  it('真实桥接配置（defaultAssigneeType 为空）下历史失败提需求重试可解析执行人类型并携带附件', async () => {
+    const at = '2026-12-05T09:00:00.000Z';
+    const legacyId = 'legacy-retry-config';
+    await ctx.db
+      .prepare(
+        `INSERT INTO feature_requests
+           (id, title, description, status, issue_id, issue_identifier, error, attempts, created_at, updated_at, claimed_at)
+         VALUES (?, ?, ?, 'failed', NULL, NULL, '历史提交时 Multica 不可达', 2, ?, ?, NULL)`,
+      )
+      .run(legacyId, '历史失败带图需求', '请补充说明', at, at);
+    await ctx.db
+      .prepare(
+        `INSERT INTO feature_request_attachments
+           (id, request_id, filename, mime_type, size, sort_order, created_at, data)
+         VALUES (?, ?, ?, 'image/png', ?, 0, ?, ?)`,
+      )
+      .run('legacy-retry-att', legacyId, '历史截图.png', TINY_PNG.length, at, TINY_PNG);
+
+    const migrated = await call('POST', '/api/ai-delegations/sync', { ids: [legacyId] });
+    expect(migrated.status).toBe(200);
+    expect(ctx.bridge.createCalls).toBe(0);
+    const migratedDetail = await call('GET', `/api/ai-delegations/${legacyId}`);
+    expect(migratedDetail.body.data).toMatchObject({
+      status: 'failed',
+      error: '历史提交时 Multica 不可达',
+      attempts: 2,
+      project_id: null,
+      assignee_id: null,
+      assignee_type: null,
+    });
+    expect(migratedDetail.body.data.attachments).toHaveLength(1);
+
+    // 与真实 Api/Cli 桥接一致：默认项目与默认执行人已配置，但 defaultAssigneeType 恒为 null
+    ctx.bridge.defaultAssigneeId = 'mika';
+
+    const retried = await call('POST', `/api/ai-delegations/${legacyId}/retry`);
+    expect(retried.status).toBe(200);
+    expect(retried.body.data).toMatchObject({
+      status: 'awaiting_pickup',
+      project_id: 'proj-main',
+      assignee_id: 'mika',
+      assignee_type: 'agent',
+      error: null,
+      attempts: 3,
+      accessible: true,
+    });
+    expect(retried.body.data.remote_issue_id).toBeTruthy();
+    expect(retried.body.data.attachments).toHaveLength(1);
+    expect(ctx.bridge.createCalls).toBe(1);
+    expect(ctx.bridge.issues.size).toBe(1);
+    const sent = ctx.bridge.createInputs[0]!;
+    expect(sent).toMatchObject({ projectId: 'proj-main', assigneeId: 'mika', assigneeType: 'agent' });
+    expect(sent.attachments).toHaveLength(1);
+    expect(sent.attachments![0]).toMatchObject({ filename: '历史截图.png', mimeType: 'image/png' });
+    expect(Buffer.compare(sent.attachments![0]!.bytes, TINY_PNG)).toBe(0);
+    expect([...ctx.bridge.issues.values()][0]!.description).toContain(delegationMarker(legacyId));
   });
 });
 

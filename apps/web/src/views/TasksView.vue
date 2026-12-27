@@ -36,11 +36,12 @@ import AiDelegationDetailDrawer from '@/components/AiDelegationDetailDrawer.vue'
 import EventModal from '@/components/EventModal.vue';
 import HabitModal from '@/components/HabitModal.vue';
 import TaskModal from '@/components/TaskModal.vue';
-import { getAiStatusMeta } from '@/stores/aiDelegations';
+import { getAiStatusMeta, useAiDelegationsStore } from '@/stores/aiDelegations';
 import { formatLocalDate, formatShortDate, getRecentDates, getWeekdayLabel } from '@/utils/date';
 
 const route = useRoute();
 const message = useMessage();
+const aiStore = useAiDelegationsStore();
 
 const MOBILE_BREAKPOINT_QUERY = '(max-width: 767px)';
 const isMobileViewport = ref(
@@ -100,12 +101,14 @@ const delegationByTaskId = computed(() => {
 });
 
 async function loadAuxiliary(): Promise<void> {
+  const countsToken = aiStore.nextCountsToken();
   try {
     const [delRes, evRes] = await Promise.all([
       api.listAiDelegations({ limit: 200 }),
       api.listEvents({ from: todayStr.value, to: todayStr.value }),
     ]);
     activeDelegations.value = delRes.data;
+    aiStore.applyCounts(delRes.counts, countsToken);
     todayEvents.value = evRes;
   } catch {
     // non-blocking auxiliary data

@@ -571,6 +571,16 @@ async function handleSyncAi(): Promise<void> {
   }
 }
 
+watch(
+  () => dashboard.data?.today_tasks,
+  (tasks) => {
+    if (tasks) {
+      focusTimer.reconcileLinkedTask(tasks);
+    }
+  },
+  { immediate: true },
+);
+
 function startFocusOnTask(task: Task): void {
   if (focusTimer.hasActiveSession) {
     message.info('请先结束当前计时，再开始新的专注');

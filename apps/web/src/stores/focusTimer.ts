@@ -363,6 +363,23 @@ export const useFocusTimerStore = defineStore('focusTimer', () => {
     persistLocal();
   }
 
+  function reconcileLinkedTask(availableTasks: readonly { id: string; title: string }[]): void {
+    if (!linkedTaskId.value) return;
+    const matched = availableTasks.find((task) => task.id === linkedTaskId.value);
+    if (matched) {
+      if (matched.title !== linkedTaskTitle.value) {
+        linkedTaskTitle.value = matched.title;
+        persistLocal();
+      }
+      return;
+    }
+    if (!hasActiveSession.value && !saving.value && !saveError.value) {
+      linkedTaskId.value = null;
+      linkedTaskTitle.value = '';
+      persistLocal();
+    }
+  }
+
   function dismissCompletedNotice(): void {
     lastCompletedNotice.value = null;
   }
@@ -439,6 +456,7 @@ export const useFocusTimerStore = defineStore('focusTimer', () => {
     reset,
     setModeAndDuration,
     setLinkedTask,
+    reconcileLinkedTask,
     dismissCompletedNotice,
   };
 });

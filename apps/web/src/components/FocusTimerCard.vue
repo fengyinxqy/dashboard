@@ -7,8 +7,10 @@ import { api } from '@/api/endpoints';
 import { useDashboardStore } from '@/stores/dashboard';
 import { type TimerMode, useFocusTimerStore } from '@/stores/focusTimer';
 import {
+  getFocusTaskFallbackLabel,
   getFocusTimerPresetLockMessage,
   getFocusTimerStatusLabel,
+  resolveFocusTaskSelectState,
 } from '@/utils/focusTimerUi';
 
 const props = defineProps<{
@@ -32,11 +34,33 @@ const PRESETS: Array<{ label: string; shortLabel: string; mode: TimerMode; minut
   { label: '长休 15m', shortLabel: '15m', mode: 'break', minutes: 15 },
 ];
 
-const taskOptions = computed(() =>
-  props.tasks.map((t) => ({
-    label: t.title,
-    value: t.id,
-  })),
+const isTaskLocked = computed(() => timer.hasActiveSession || timer.saving || timer.saveError);
+
+const taskSelectState = computed(() =>
+  resolveFocusTaskSelectState({
+    tasks: props.tasks,
+    linkedTaskId: timer.linkedTaskId,
+    linkedTaskTitle: timer.linkedTaskTitle,
+    isLocked: isTaskLocked.value,
+  }),
+);
+
+const taskOptions = computed(() => taskSelectState.value.options);
+const selectedTaskValue = computed(() => taskSelectState.value.value);
+
+function fallbackTaskOption(value: string | number) {
+  return {
+    label: getFocusTaskFallbackLabel(timer.linkedTaskTitle),
+    value,
+  };
+}
+
+watch(
+  [() => props.tasks, () => timer.linkedTaskId, isTaskLocked],
+  ([tasks]) => {
+    timer.reconcileLinkedTask(tasks);
+  },
+  { immediate: true },
 );
 
 const ringDashOffset = computed(() => {
@@ -95,6 +119,9 @@ async function handleCompleteLinkedTask(): Promise<void> {
     await api.updateTask(notice.taskId, { status: 'done' });
     message.success(`已将「${notice.taskTitle || '关联任务'}」标记为完成`);
     timer.dismissCompletedNotice();
+    if (timer.linkedTaskId === notice.taskId && !isTaskLocked.value) {
+      timer.setLinkedTask(null, '');
+    }
     void dashboard.fetchToday({ silent: true });
   } catch (err) {
     message.error(err instanceof Error ? err.message : '标记任务完成失败');
@@ -184,9 +211,10 @@ watch(
 
         <div class="focus-task-row">
           <NSelect
-            :disabled="timer.hasActiveSession || timer.saving || timer.saveError"
-            :value="timer.linkedTaskId"
+            :disabled="isTaskLocked"
+            :value="selectedTaskValue"
             :options="taskOptions"
+            :fallback-option="fallbackTaskOption"
             size="small"
             clearable
             filterable

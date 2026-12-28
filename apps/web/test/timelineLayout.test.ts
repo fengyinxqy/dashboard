@@ -139,4 +139,117 @@ describe('computeTimelineOverlapLayout', () => {
     expect(byId.get('d')).toMatchObject({ column: 1, totalColumns: 3, colSpan: 1 });
     expect(byId.get('c')).toMatchObject({ column: 2, totalColumns: 3, colSpan: 1 });
   });
+
+  it('separates adjacent short events whose min-height visual boxes would overlap (e.g. 10:00-10:15 & 10:20-11:45)', () => {
+    const events = [
+      makeEvent('drop-off', '08:45', '09:00', { title: '送老婆上班' }),
+      makeEvent('hospital', '09:00', '10:00', { title: '去医院' }),
+      makeEvent('breakfast', '10:00', '10:15', { title: '吃早饭' }),
+      makeEvent('resume', '10:20', '11:45', { title: '投简历' }),
+    ];
+
+    const todayOpts = {
+      startHour: 8,
+      endHour: 22,
+      hourHeight: 52,
+      minHeightPx: 24,
+      insetLeftPx: 48,
+      insetRightPx: 2,
+      columnGapPx: 4,
+    };
+
+    const laidOut = computeTimelineOverlapLayout(events, todayOpts);
+    const byId = new Map(laidOut.map((item) => [item.event.id, item]));
+
+    // 08:45-09:00 (24px min-height) visually reaches into 09:00-10:00 -> split into 2 columns
+    expect(byId.get('drop-off')).toMatchObject({ column: 0, totalColumns: 2, colSpan: 1, isOverlapped: true });
+    expect(byId.get('hospital')).toMatchObject({ column: 1, totalColumns: 2, colSpan: 1, isOverlapped: true });
+
+    // 09:00-10:00 ends cleanly 2px above 10:00-10:15 -> independent cluster
+    // 10:00-10:15 (24px min-height) visually reaches into 10:20-11:45 -> split into 2 columns
+    expect(byId.get('breakfast')).toMatchObject({ column: 0, totalColumns: 2, colSpan: 1, isOverlapped: true });
+    expect(byId.get('resume')).toMatchObject({ column: 1, totalColumns: 2, colSpan: 1, isOverlapped: true });
+
+    // CalendarView metrics (48px/h, 22px minHeight) also avoid visual occlusion
+    const calLaidOut = computeTimelineOverlapLayout(events, DEFAULT_OPTS);
+    const calById = new Map(calLaidOut.map((item) => [item.event.id, item]));
+    expect(calById.get('breakfast')).toMatchObject({ column: 0, totalColumns: 2, isOverlapped: true });
+    expect(calById.get('resume')).toMatchObject({ column: 1, totalColumns: 2, isOverlapped: true });
+  });
+
+  it('keeps back-to-back 30-minute events full width when proportional height meets minHeightPx', () => {
+    const events = [
+      makeEvent('m1', '09:00', '09:30'),
+      makeEvent('m2', '09:30', '10:00'),
+    ];
+
+    const todayOpts = {
+      startHour: 8,
+      endHour: 22,
+      hourHeight: 52,
+      minHeightPx: 24,
+      insetLeftPx: 48,
+      insetRightPx: 2,
+      columnGapPx: 4,
+    };
+
+    const laidOut = computeTimelineOverlapLayout(events, todayOpts);
+    expect(laidOut[0]).toMatchObject({ column: 0, totalColumns: 1, isOverlapped: false });
+    expect(laidOut[1]).toMatchObject({ column: 0, totalColumns: 1, isOverlapped: false });
+  });
+
+  it('reuses freed column below a min-height short event and prevents colSpan from occluding visual neighbors', () => {
+    const events = [
+      makeEvent('breakfast', '10:00', '10:15'),
+      makeEvent('resume', '10:20', '11:45'),
+      makeEvent('call', '10:30', '11:00'),
+    ];
+
+    const todayOpts = {
+      startHour: 8,
+      endHour: 22,
+      hourHeight: 52,
+      minHeightPx: 24,
+      insetLeftPx: 48,
+      insetRightPx: 2,
+      columnGapPx: 4,
+    };
+
+    const laidOut = computeTimelineOverlapLayout(events, todayOpts);
+    const byId = new Map(laidOut.map((item) => [item.event.id, item]));
+
+    // 10:00-10:15 occupies y=[104, 128]; 10:30-11:00 starts at y=130 -> reuses col 0 cleanly
+    expect(byId.get('breakfast')).toMatchObject({ column: 0, totalColumns: 2, colSpan: 1 });
+    expect(byId.get('resume')).toMatchObject({ column: 1, totalColumns: 2, colSpan: 1 });
+    expect(byId.get('call')).toMatchObject({ column: 0, totalColumns: 2, colSpan: 1 });
+
+    // No two events sharing a column may overlap visually
+    for (let i = 0; i < laidOut.length; i++) {
+      for (let j = i + 1; j < laidOut.length; j++) {
+        const a = laidOut[i]!;
+        const b = laidOut[j]!;
+        const colsOverlap = a.column < b.column + b.colSpan && b.column < a.column + a.colSpan;
+        if (!colsOverlap) continue;
+        const aBottom = a.topPx + a.heightPx;
+        const bBottom = b.topPx + b.heightPx;
+        expect(a.topPx >= bBottom || b.topPx >= aBottom).toBe(true);
+      }
+    }
+  });
+
+  it('separates events clamped to the same grid boundary', () => {
+    const events = [
+      makeEvent('early1', '06:00', '06:30'),
+      makeEvent('early2', '06:30', '07:00'),
+    ];
+
+    const laidOut = computeTimelineOverlapLayout(events, {
+      ...DEFAULT_OPTS,
+      startHour: 8,
+    });
+    expect(laidOut).toHaveLength(2);
+    expect(laidOut[0]!.totalColumns).toBe(2);
+    expect(laidOut[1]!.totalColumns).toBe(2);
+    expect(laidOut[0]!.column).not.toBe(laidOut[1]!.column);
+  });
 });

@@ -33,7 +33,7 @@ const emit = defineEmits<{
 
 const START_HOUR = 8;
 const END_HOUR = 22;
-const HOUR_HEIGHT = 34;
+const HOUR_HEIGHT = 52;
 const MIN_EVENT_HEIGHT = 24;
 
 const timelineScrollRef = ref<HTMLElement | null>(null);
@@ -196,11 +196,18 @@ function isEventBeingDragged(eventId: string): boolean {
   return activeEventDrag.value?.event.id === eventId;
 }
 
-function displayEventTime(item: PositionedTimelineEvent): string {
+function displayEventStartTime(item: PositionedTimelineEvent): string {
   if (isEventBeingDragged(item.event.id) && activeEventDrag.value) {
-    return `${activeEventDrag.value.startTime}–${activeEventDrag.value.endTime}`;
+    return activeEventDrag.value.startTime;
   }
-  return `${item.event.start_time}–${item.event.end_time}`;
+  return item.event.start_time ?? '';
+}
+
+function displayEventEndTime(item: PositionedTimelineEvent): string {
+  if (isEventBeingDragged(item.event.id) && activeEventDrag.value) {
+    return activeEventDrag.value.endTime;
+  }
+  return item.event.end_time ?? '';
 }
 
 function effectiveEventHeight(item: PositionedTimelineEvent): number {
@@ -408,7 +415,9 @@ onUnmounted(() => {
           :data-overlap-total="item.totalColumns"
           :class="{
             'is-overlapped': item.isOverlapped,
-            'is-stacked': item.isOverlapped && effectiveEventHeight(item) >= 38,
+            'is-dense': item.totalColumns >= 3,
+            'is-stacked': item.isOverlapped && effectiveEventHeight(item) >= 34,
+            'is-tall-stacked': item.isOverlapped && effectiveEventHeight(item) >= 54,
             'is-dragging-source': isEventBeingDragged(item.event.id),
             'is-saving': Boolean(savingEventIds?.has(item.event.id)),
             'is-past-event': isPastEvent(item.event, todayStr),
@@ -431,8 +440,12 @@ onUnmounted(() => {
           >
             {{ activeEventDrag.startTime }}–{{ activeEventDrag.endTime }}
           </span>
-          <span class="event-time tabular-nums">{{ displayEventTime(item) }}</span>
-          <Link2 v-if="item.event.task_id" :size="10" class="event-link-icon" aria-hidden="true" />
+          <span class="event-meta">
+            <span class="event-time tabular-nums">
+              <span class="event-time-start">{{ displayEventStartTime(item) }}</span><span class="event-time-end">–{{ displayEventEndTime(item) }}</span>
+            </span>
+            <Link2 v-if="item.event.task_id" :size="10" class="event-link-icon" aria-hidden="true" />
+          </span>
           <span class="event-title">{{ item.event.title }}</span>
         </button>
       </div>
@@ -690,12 +703,27 @@ onUnmounted(() => {
 }
 
 .event-block.is-overlapped {
-  padding: 3px 6px;
-  gap: 5px;
+  container-type: inline-size;
+  padding: 2px 5px;
+  gap: 4px;
   border-color: color-mix(in srgb, var(--ev-color) 36%, var(--border-subtle));
   box-shadow:
     0 0 0 1px color-mix(in srgb, var(--bg-surface) 85%, transparent),
     0 1px 2px rgba(15, 23, 42, 0.06);
+}
+
+.event-block.is-dense {
+  padding: 2px 4px;
+}
+
+.event-block.is-overlapped .event-time {
+  font-size: 9.5px;
+  letter-spacing: -0.02em;
+}
+
+.event-block.is-overlapped .event-title {
+  font-size: 11.5px;
+  line-height: 1.25;
 }
 
 .event-block.is-stacked {
@@ -703,9 +731,23 @@ onUnmounted(() => {
   align-items: flex-start;
   justify-content: flex-start;
   gap: 1px;
+  padding: 3px 6px;
+}
+
+.event-block.is-stacked .event-meta {
+  width: 100%;
+}
+
+.event-block.is-tall-stacked .event-title {
+  white-space: normal;
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
 }
 
 .event-block.is-dragging-source {
+  container-type: normal;
   z-index: 12;
   cursor: grabbing;
   overflow: visible;
@@ -747,6 +789,16 @@ onUnmounted(() => {
   top: calc(100% + 4px);
 }
 
+.event-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
 .event-time {
   font-family: var(--font-mono);
   font-size: 10.5px;
@@ -754,12 +806,28 @@ onUnmounted(() => {
   color: var(--ev-color);
   flex-shrink: 0;
   line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
 }
 
 .event-link-icon {
   color: var(--ev-color);
   opacity: 0.8;
   flex-shrink: 0;
+}
+
+@container (max-width: 120px) {
+  .event-block.is-overlapped:not(.is-stacked) .event-link-icon {
+    display: none;
+  }
+}
+
+@container (max-width: 102px) {
+  .event-block.is-overlapped:not(.is-stacked) .event-time-end {
+    display: none;
+  }
 }
 
 .timeline-canvas.is-drop-target {

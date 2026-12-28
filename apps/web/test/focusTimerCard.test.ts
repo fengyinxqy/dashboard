@@ -1,6 +1,7 @@
+import type { Task } from '@dashboard/shared';
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createRenderer, createSSRApp, defineComponent, h, nextTick, ssrContextKey, unref, type Ref } from 'vue';
+import { createRenderer, createSSRApp, defineComponent, h, nextTick, ref, ssrContextKey, unref, type Ref } from 'vue';
 import { renderToString } from 'vue/server-renderer';
 import { api } from '@/api/endpoints';
 import { useFocusTimerStore, type TimerMode } from '@/stores/focusTimer';
@@ -50,14 +51,38 @@ vi.mock('naive-ui', () => ({
       disabled: Boolean,
       value: { type: [String, null], default: null },
       options: { type: Array, default: () => [] },
+      placeholder: { type: String, default: '' },
+      fallbackOption: { type: [Function, Boolean], default: undefined },
     },
     emits: ['update:value'],
     setup(props) {
-      return () =>
-        h('div', {
-          class: 'n-select-stub',
-          'data-disabled': props.disabled ? 'true' : 'false',
-        });
+      return () => {
+        const opts = props.options as Array<{ label?: string; value?: string }>;
+        const matched = props.value ? opts.find((o) => o.value === props.value) : null;
+        let displayLabel = props.placeholder || '';
+        if (props.value) {
+          if (matched?.label) {
+            displayLabel = matched.label;
+          } else if (typeof props.fallbackOption === 'function') {
+            const fb = props.fallbackOption(props.value) as { label?: string } | undefined;
+            displayLabel = fb?.label ?? String(props.value);
+          } else if (props.fallbackOption === false) {
+            displayLabel = props.placeholder || '';
+          } else {
+            // Mirrors Naive UI's default fallbackOption: renders raw value (UUID) when not in options
+            displayLabel = String(props.value);
+          }
+        }
+        return h(
+          'div',
+          {
+            class: 'n-select-stub',
+            'data-disabled': props.disabled ? 'true' : 'false',
+            'data-value': props.value ?? '',
+          },
+          displayLabel,
+        );
+      };
     },
   }),
   NTooltip: defineComponent({
@@ -172,9 +197,30 @@ const FocusTimerCardWithRender = {
     const presets = ($setup.PRESETS as PresetOption[]) ?? [];
     const selectPreset = $setup.selectPreset as (preset: PresetOption) => void;
     const handleFinishEarly = $setup.handleFinishEarly as () => Promise<void>;
+    const handleTaskChange = $setup.handleTaskChange as (taskId: string | null) => void;
+    const handleCompleteLinkedTask = $setup.handleCompleteLinkedTask as () => Promise<void>;
+    const taskOptions = unref($setup.taskOptions as Ref<Array<{ label: string; value: string; disabled?: boolean }>> | undefined) ?? [];
+    const selectedTaskId = unref(
+      ($setup.selectedTaskValue as Ref<string | null> | undefined) ?? timer.linkedTaskId,
+    );
+    const matchedOption = selectedTaskId
+      ? taskOptions.find((option) => option.value === selectedTaskId)
+      : null;
+    const selectDisplayText = selectedTaskId
+      ? (matchedOption?.label ?? String(selectedTaskId))
+      : '关联一项今日任务（可选）';
 
     return h('section', { class: 'focus-card-test-root' }, [
       h('div', { class: 'dial-status' }, statusLabel),
+      h(
+        'div',
+        {
+          class: 'task-select-readout',
+          'data-value': selectedTaskId ?? '',
+          onSelectTask: handleTaskChange,
+        },
+        selectDisplayText,
+      ),
       h(
         'div',
         { class: 'preset-bar' },
@@ -204,6 +250,17 @@ const FocusTimerCardWithRender = {
               onClick: () => void handleFinishEarly(),
             },
             '✓',
+          )
+        : null,
+      timer.lastCompletedNotice?.mode === 'focus' && timer.lastCompletedNotice?.taskId
+        ? h(
+            'button',
+            {
+              type: 'button',
+              class: 'complete-linked-task-btn',
+              onClick: () => void handleCompleteLinkedTask(),
+            },
+            '标记完成',
           )
         : null,
     ]);
@@ -247,9 +304,30 @@ describe('FocusTimerCard status labels, retry flow, and preset locking', () => {
     vi.unstubAllGlobals();
   });
 
-  function mountCard() {
+  function makeTask(id: string, title: string): Task {
+    return {
+      id,
+      title,
+      description: '',
+      status: 'todo',
+      priority: 'medium',
+      is_today_focus: false,
+      due_date: '2026-12-28',
+      sort_order: 0,
+      estimated_minutes: null,
+      completed_at: null,
+      cancelled_at: null,
+      source_note_id: null,
+      source_event_id: null,
+      created_at: '2026-12-28T00:00:00.000Z',
+      updated_at: '2026-12-28T00:00:00.000Z',
+    };
+  }
+
+  function mountCard(initialTasks: Task[] = []) {
     const pinia = createPinia();
     setActivePinia(pinia);
+    const tasksRef = ref<Task[]>(initialTasks);
     const root: FakeNode = {
       type: 'el',
       tag: 'root',
@@ -259,11 +337,17 @@ describe('FocusTimerCard status labels, retry flow, and preset locking', () => {
       parent: null,
     };
     const { createApp } = createFakeRenderer();
-    const app = createApp(FocusTimerCardWithRender, {
-      tasks: [],
-      completedSessions: 0,
-      focusMinutes: 0,
+    const Host = defineComponent({
+      setup() {
+        return () =>
+          h(FocusTimerCardWithRender, {
+            tasks: tasksRef.value,
+            completedSessions: 0,
+            focusMinutes: 0,
+          });
+      },
     });
+    const app = createApp(Host);
     app.provide(ssrContextKey, { modules: new Set() });
     app.use(pinia);
     app.mount(root);
@@ -278,6 +362,19 @@ describe('FocusTimerCard status labels, retry flow, and preset locking', () => {
       findNodes(root, (n) => n.type === 'el' && n.tag === 'button' && hasClass(n, 'preset-pill'));
     const getRetryOrFinishButton = () =>
       findNodes(root, (n) => n.type === 'el' && hasClass(n, 'finish-or-retry-btn'))[0];
+    const getCompleteLinkedTaskButton = () =>
+      findNodes(root, (n) => n.type === 'el' && hasClass(n, 'complete-linked-task-btn'))[0];
+    const getTaskSelectReadout = () => {
+      const node = findNodes(root, (n) => n.type === 'el' && hasClass(n, 'task-select-readout'))[0];
+      return {
+        text: node ? collectText(node).trim() : '',
+        value: String(node?.props['data-value'] ?? ''),
+        select: (taskId: string | null) => {
+          const fn = node?.props.onSelectTask as ((id: string | null) => void) | undefined;
+          fn?.(taskId);
+        },
+      };
+    };
     const getAlertText = () => {
       const alertNode = findNodes(root, (n) => n.type === 'el' && n.props.role === 'alert')[0];
       return alertNode ? collectText(alertNode).trim() : '';
@@ -286,9 +383,12 @@ describe('FocusTimerCard status labels, retry flow, and preset locking', () => {
     return {
       root,
       timer,
+      tasksRef,
       getStatusText,
       getPresetButtons,
       getRetryOrFinishButton,
+      getCompleteLinkedTaskButton,
+      getTaskSelectReadout,
       getAlertText,
     };
   }
@@ -649,5 +749,197 @@ describe('FocusTimerCard status labels, retry flow, and preset locking', () => {
     expect(errorHtml).not.toContain('专注中');
     expect(errorHtml).toContain('role="alert"');
     expect(errorHtml).toContain('重试保存本次专注记录');
+  });
+
+  it('clears stale linkedTaskId immediately when the selected task is completed and removed from candidate tasks, allowing task switching and starting focus', async () => {
+    const taskA = makeTask('d56562b1-3619-4f2c-a6ff-b53565767cde', '整理周报与复盘数据');
+    const taskB = makeTask('84f3bbbc-39d0-4a5e-896d-7f7412f6631e', '评审前端交互细节');
+
+    const ctx = mountCard([taskA, taskB]);
+    ctx.getTaskSelectReadout().select(taskA.id);
+    await nextTick();
+
+    expect(ctx.timer.linkedTaskId).toBe(taskA.id);
+    expect(ctx.getTaskSelectReadout().text).toBe('整理周报与复盘数据');
+
+    // Simulate taskA being completed and removed from today_tasks
+    ctx.tasksRef.value = [taskB];
+    await flushMicrotasks();
+
+    expect(ctx.timer.linkedTaskId).toBeNull();
+    expect(ctx.timer.linkedTaskTitle).toBe('');
+    expect(ctx.getTaskSelectReadout().value).toBe('');
+    expect(ctx.getTaskSelectReadout().text).toBe('关联一项今日任务（可选）');
+    expect(ctx.getTaskSelectReadout().text).not.toContain(taskA.id);
+
+    // Persisted localStorage state is also cleared so a subsequent reload stays clean
+    const persisted = JSON.parse(storage.get('daily-cockpit-focus-timer-v1') ?? '{}') as {
+      linkedTaskId?: string | null;
+      linkedTaskTitle?: string;
+    };
+    expect(persisted.linkedTaskId).toBeNull();
+    expect(persisted.linkedTaskTitle).toBe('');
+
+    // User can immediately switch to taskB and start focusing
+    ctx.getTaskSelectReadout().select(taskB.id);
+    await nextTick();
+    expect(ctx.timer.linkedTaskId).toBe(taskB.id);
+    expect(ctx.getTaskSelectReadout().text).toBe('评审前端交互细节');
+
+    ctx.timer.start();
+    await nextTick();
+    expect(ctx.timer.isRunning).toBe(true);
+    expect(ctx.getStatusText()).toBe('专注中');
+  });
+
+  it('never renders a raw UUID after reload when localStorage holds a stale completed task ID', async () => {
+    const staleId = 'd56562b1-3619-4f2c-a6ff-b53565767cde';
+    const remainingTask = makeTask('84f3bbbc-39d0-4a5e-896d-7f7412f6631e', '评审前端交互细节');
+
+    storage.set(
+      'daily-cockpit-focus-timer-v1',
+      JSON.stringify({
+        sessionId: null,
+        pendingEnd: null,
+        mode: 'focus',
+        plannedMinutes: 50,
+        remainingSeconds: 3000,
+        isRunning: false,
+        startedAt: null,
+        targetEndMs: null,
+        currentIntervalStart: null,
+        intervals: [],
+        linkedTaskId: staleId,
+        linkedTaskTitle: '已完成的任务',
+      }),
+    );
+
+    // 1. Real SFC SSR template check (NSelect receives null, not stale UUID)
+    const ssrPinia = createPinia();
+    setActivePinia(ssrPinia);
+    const app = createSSRApp(FocusTimerCard, {
+      tasks: [remainingTask],
+      completedSessions: 1,
+      focusMinutes: 50,
+    });
+    app.use(ssrPinia);
+    const html = await renderToString(app, { modules: new Set() });
+    expect(html).not.toContain(staleId);
+    expect(html).toContain('关联一项今日任务（可选）');
+
+    // 2. Mounted client check clears store & localStorage even when today_tasks is empty
+    storage.set(
+      'daily-cockpit-focus-timer-v1',
+      JSON.stringify({
+        sessionId: null,
+        pendingEnd: null,
+        mode: 'focus',
+        plannedMinutes: 50,
+        remainingSeconds: 3000,
+        isRunning: false,
+        startedAt: null,
+        targetEndMs: null,
+        currentIntervalStart: null,
+        intervals: [],
+        linkedTaskId: staleId,
+        linkedTaskTitle: '已完成的任务',
+      }),
+    );
+    const ctx = mountCard([]);
+    await flushMicrotasks();
+
+    expect(ctx.timer.linkedTaskId).toBeNull();
+    expect(ctx.getTaskSelectReadout().text).toBe('关联一项今日任务（可选）');
+    expect(ctx.getTaskSelectReadout().text).not.toContain(staleId);
+    const persisted = JSON.parse(storage.get('daily-cockpit-focus-timer-v1') ?? '{}') as {
+      linkedTaskId?: string | null;
+    };
+    expect(persisted.linkedTaskId).toBeNull();
+  });
+
+  it('clears linked task when completing from the post-focus banner', async () => {
+    const taskA = makeTask('d56562b1-3619-4f2c-a6ff-b53565767cde', '完成设计稿走查');
+    vi.spyOn(api, 'createFocusSession').mockResolvedValue({ id: 'sess-1' } as never);
+    vi.spyOn(api, 'updateTask').mockResolvedValue({ ...taskA, status: 'done' } as never);
+    vi.spyOn(api, 'getDashboardToday').mockResolvedValue({} as never);
+
+    const ctx = mountCard([taskA]);
+    ctx.getTaskSelectReadout().select(taskA.id);
+    ctx.timer.start();
+    await ctx.timer.completeEarly();
+    await flushMicrotasks();
+
+    const completeBtn = ctx.getCompleteLinkedTaskButton();
+    expect(completeBtn).toBeDefined();
+
+    clickNode(completeBtn!);
+    await flushMicrotasks();
+
+    expect(ctx.timer.linkedTaskId).toBeNull();
+    expect(ctx.timer.linkedTaskTitle).toBe('');
+    expect(ctx.getTaskSelectReadout().text).toBe('关联一项今日任务（可选）');
+  });
+
+  it('keeps human-readable task title (never raw UUID) during an active session if the task leaves candidate tasks, and clears once the session ends', async () => {
+    const taskA = makeTask('d56562b1-3619-4f2c-a6ff-b53565767cde', '整理周报与复盘数据');
+    const ctx = mountCard([taskA]);
+    ctx.getTaskSelectReadout().select(taskA.id);
+    ctx.timer.start();
+    await nextTick();
+
+    // Task leaves today_tasks while session is still active
+    ctx.tasksRef.value = [];
+    await flushMicrotasks();
+
+    // Active session must keep linkedTaskId for persistence, and UI must show readable title instead of raw UUID
+    expect(ctx.timer.linkedTaskId).toBe(taskA.id);
+    expect(ctx.getTaskSelectReadout().text).toBe('整理周报与复盘数据');
+    expect(ctx.getTaskSelectReadout().text).not.toContain(taskA.id);
+
+    // Once session resets (idle), stale linkedTaskId is cleared automatically
+    await ctx.timer.reset(false);
+    await flushMicrotasks();
+
+    expect(ctx.timer.linkedTaskId).toBeNull();
+    expect(ctx.getTaskSelectReadout().text).toBe('关联一项今日任务（可选）');
+  });
+
+  it('syncs linkedTaskTitle on task rename and uses safe fallback label when active session has empty title', async () => {
+    const taskA = makeTask('d56562b1-3619-4f2c-a6ff-b53565767cde', '旧任务名称');
+    const ctx = mountCard([taskA]);
+    ctx.getTaskSelectReadout().select(taskA.id);
+    await nextTick();
+    expect(ctx.timer.linkedTaskTitle).toBe('旧任务名称');
+
+    // Rename taskA in candidate list
+    ctx.tasksRef.value = [{ ...taskA, title: '新任务名称' }];
+    await flushMicrotasks();
+    expect(ctx.timer.linkedTaskId).toBe(taskA.id);
+    expect(ctx.timer.linkedTaskTitle).toBe('新任务名称');
+    expect(ctx.getTaskSelectReadout().text).toBe('新任务名称');
+
+    // Edge case: active session hydrated with missing linkedTaskTitle and task absent from today_tasks
+    storage.set(
+      'daily-cockpit-focus-timer-v1',
+      JSON.stringify({
+        sessionId: 'sess-empty-title',
+        pendingEnd: null,
+        mode: 'focus',
+        plannedMinutes: 25,
+        remainingSeconds: 1200,
+        isRunning: false,
+        startedAt: '2026-12-28T02:00:00.000Z',
+        targetEndMs: null,
+        currentIntervalStart: null,
+        intervals: [],
+        linkedTaskId: taskA.id,
+        linkedTaskTitle: '',
+      }),
+    );
+    const activeCtx = mountCard([]);
+    await flushMicrotasks();
+    expect(activeCtx.timer.linkedTaskId).toBe(taskA.id);
+    expect(activeCtx.getTaskSelectReadout().text).toBe('已关联任务');
+    expect(activeCtx.getTaskSelectReadout().text).not.toContain(taskA.id);
   });
 });

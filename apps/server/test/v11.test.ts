@@ -1904,15 +1904,50 @@ describe('AI 任务中心', () => {
     expect(retryAttachments).toHaveLength(1);
     expect(Buffer.compare(retryAttachments![0]!.bytes, TINY_PNG)).toBe(0);
 
-    // 导入覆盖模式会清理委派附件，不触发外键冲突
+    // 存在 AI 委派及附件时，导入覆盖模式必须返回 409 拒绝并保留全部附件原件；改用 merge 成功后依然保留
+    const beforeCount = Number(
+      (
+        (await ctx.db
+          .prepare('SELECT COUNT(*) AS total FROM ai_delegation_attachments')
+          .get()) as { total: number }
+      ).total,
+    );
+    expect(beforeCount).toBe(2);
+
     const exported = await call('GET', '/api/export');
     expect(exported.status).toBe(200);
-    const replaced = await call('POST', '/api/import?mode=replace', exported.body);
-    expect(replaced.status).toBe(200);
-    const remaining = (await ctx.db
-      .prepare('SELECT COUNT(*) AS total FROM ai_delegation_attachments')
-      .get()) as { total: number };
-    expect(Number(remaining.total)).toBe(0);
+
+    const rejected = await call('POST', '/api/import?mode=replace', exported.body);
+    expect(rejected.status).toBe(409);
+    expect(rejected.body.error.code).toBe('CONFLICT');
+    expect(rejected.body.error.message).toContain('AI 委派附件');
+    expect(rejected.body.error.details.tables).toContain('AI 委派附件');
+
+    const afterReplaceCount = Number(
+      (
+        (await ctx.db
+          .prepare('SELECT COUNT(*) AS total FROM ai_delegation_attachments')
+          .get()) as { total: number }
+      ).total,
+    );
+    expect(afterReplaceCount).toBe(beforeCount);
+    const afterReplaceRaw = await ctx.app.inject({ method: 'GET', url: attachment.url });
+    expect(afterReplaceRaw.statusCode).toBe(200);
+    expect(Buffer.compare(afterReplaceRaw.rawPayload, TINY_PNG)).toBe(0);
+
+    const merged = await call('POST', '/api/import?mode=merge', exported.body);
+    expect(merged.status).toBe(200);
+    const afterMergeCount = Number(
+      (
+        (await ctx.db
+          .prepare('SELECT COUNT(*) AS total FROM ai_delegation_attachments')
+          .get()) as { total: number }
+      ).total,
+    );
+    expect(afterMergeCount).toBe(beforeCount);
+    const afterMergeRaw = await ctx.app.inject({ method: 'GET', url: attachment.url });
+    expect(afterMergeRaw.statusCode).toBe(200);
+    expect(Buffer.compare(afterMergeRaw.rawPayload, TINY_PNG)).toBe(0);
   });
 
   it('迁移前的历史工单标记也能在重试时完成对账，不重复创建远端工单', async () => {

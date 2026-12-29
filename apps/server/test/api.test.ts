@@ -808,6 +808,102 @@ describe('导出与导入', () => {
     const after = await call('GET', '/api/export');
     expect(after.body.data.tasks.map((t: { id: string }) => t.id)).toEqual(before.body.data.tasks.map((t: { id: string }) => t.id));
   });
+
+  it('replace 遇到备份未覆盖的数据时返回 409 拒绝且不改动数据', async () => {
+    const seeded = await seed();
+    const exported = await call('GET', '/api/export');
+
+    // 产生一条导出 JSON 不覆盖的记录（每日复盘）
+    const review = await call('PUT', '/api/daily-reviews/2026-12-24', {
+      reflection: '只有本地才有的复盘记录',
+      status: 'final',
+    });
+    expect(review.status).toBe(200);
+
+    const rejected = await call('POST', '/api/import?mode=replace', exported.body);
+    expect(rejected.status).toBe(409);
+    expect(rejected.body.error.code).toBe('CONFLICT');
+    expect(rejected.body.error.message).toContain('每日复盘');
+    expect(rejected.body.error.details).toEqual({ tables: ['每日复盘'] });
+
+    // 数据保持原样：复盘仍在，seed 的任务也未被动过，且没有生成 pre-import 快照
+    const reviewAfter = await call('GET', '/api/daily-reviews/2026-12-24');
+    expect(reviewAfter.body.data.review.reflection).toBe('只有本地才有的复盘记录');
+    const tasks = await call('GET', '/api/tasks');
+    expect(tasks.body.data.map((t: { id: string }) => t.id)).toContain(seeded.task.id);
+
+    // 事务外预检在创建快照前拦截已知冲突，不会生成 pre-import 快照（避免挤掉保留的 7 份备份）
+    const backupDir = path.join(ctx.dataDir, 'backups');
+    const preImportSnapshots = existsSync(backupDir)
+      ? readdirSync(backupDir).filter((file) => file.startsWith('dashboard-pre-import-'))
+      : [];
+    expect(preImportSnapshots).toEqual([]);
+
+    // merge 不受影响，可以正常导入
+    const merged = await call('POST', '/api/import?mode=merge', exported.body);
+    expect(merged.status).toBe(200);
+    const reviewAfterMerge = await call('GET', '/api/daily-reviews/2026-12-24');
+    expect(reviewAfterMerge.body.data.review.reflection).toBe('只有本地才有的复盘记录');
+  });
+
+  it('replace 通过时按真实结果返回快照信息，且快照可读、integrity_check 通过、核心数据可恢复', async () => {
+    const seeded = await seed();
+    const exported = await call('GET', '/api/export');
+
+    const imported = await call('POST', '/api/import?mode=replace', exported.body);
+    expect(imported.status).toBe(200);
+    expect(imported.body.data.mode).toBe('replace');
+    expect(imported.body.meta.snapshot_created).toBe(true);
+    expect(imported.body.meta.snapshot_file).toMatch(/^dashboard-pre-import-.*\.db$/);
+
+    // 打开快照库：integrity_check 通过，且核心数据与导入前一致
+    const snapshotFile = path.join(ctx.dataDir, 'backups', imported.body.meta.snapshot_file as string);
+    expect(existsSync(snapshotFile)).toBe(true);
+    const { DatabaseSync } = await import('node:sqlite');
+    const snapshotDb = new DatabaseSync(snapshotFile, { readOnly: true });
+    try {
+      expect(snapshotDb.prepare('PRAGMA integrity_check').get()).toEqual({ integrity_check: 'ok' });
+      expect(snapshotDb.prepare('SELECT COUNT(*) AS count FROM tasks').get()).toEqual({ count: 1 });
+      expect(snapshotDb.prepare('SELECT COUNT(*) AS count FROM notes').get()).toEqual({ count: 1 });
+      const snapshotTask = snapshotDb.prepare('SELECT title FROM tasks').get() as { title: string } | undefined;
+      expect(snapshotTask?.title).toBe(seeded.task.title);
+    } finally {
+      snapshotDb.close();
+    }
+
+    // 快照可用作恢复源：清空后用快照中的任务数据 merge 回来（原生行为 0/1，需转为 JSON 契约的布尔值）
+    await call('DELETE', `/api/tasks/${seeded.task.id}`);
+    expect((await call('GET', '/api/tasks')).body.meta.total).toBe(0);
+    const snapshotTaskRow = new DatabaseSync(snapshotFile, { readOnly: true });
+    let raw: Record<string, unknown> | undefined;
+    try {
+      raw = snapshotTaskRow
+        .prepare(
+          'SELECT id, title, description, status, priority, is_today_focus, due_date, sort_order, estimated_minutes, completed_at, cancelled_at, source_note_id, source_event_id, created_at, updated_at FROM tasks',
+        )
+        .get() as Record<string, unknown> | undefined;
+    } finally {
+      snapshotTaskRow.close();
+    }
+    expect(raw).toBeTruthy();
+    const restored = {
+      ...raw,
+      is_today_focus: Number(raw?.is_today_focus) === 1,
+      status: raw?.cancelled_at ? 'cancelled' : raw?.status,
+    };
+    const reImported = await call('POST', '/api/import?mode=merge', {
+      version: 1,
+      exported_at: exported.body.exported_at,
+      data: {
+        ...exported.body.data,
+        tasks: [restored],
+      },
+    });
+    expect(reImported.status).toBe(200);
+    const tasksAfter = await call('GET', '/api/tasks');
+    expect(tasksAfter.body.meta.total).toBe(1);
+    expect(tasksAfter.body.data[0]).toMatchObject({ id: seeded.task.id, title: seeded.task.title });
+  });
 });
 
 describe('提需求与自动领取', () => {

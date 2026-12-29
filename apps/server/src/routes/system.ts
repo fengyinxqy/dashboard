@@ -1,8 +1,10 @@
 import type { FastifyInstance } from 'fastify';
+import path from 'node:path';
 import { exportPayloadSchema, importQuerySchema, type ExportPayload } from '@dashboard/shared';
 import type { AppContext } from '../context';
 import { todayLocal } from '../dates';
 import { withTransaction } from '../db';
+import type { Db } from '../db/types';
 import { createSnapshot } from '../db/backup';
 import {
   mapCountdown,
@@ -28,8 +30,39 @@ import { parseOrThrow } from '../validate';
 
 const flag = (value: boolean): number => (value ? 1 : 0);
 
+/**
+ * replace 模式下会被清空、但导出 JSON 不包含的数据表。
+ * 这些表里有数据时，replace 会静默丢失历史，需要拒绝并引导用户改用 merge。
+ */
+const REPLACE_ONLY_TABLES: Array<{ table: string; label: string }> = [
+  { table: 'ai_delegations', label: 'AI 委派记录' },
+  { table: 'ai_delegation_feedback', label: 'AI 委派反馈' },
+  { table: 'ai_delegation_attachments', label: 'AI 委派附件' },
+  { table: 'daily_plans', label: '每日计划' },
+  { table: 'daily_plan_carryovers', label: '结转记录' },
+  { table: 'daily_task_snapshots', label: '任务快照' },
+  { table: 'daily_reviews', label: '每日复盘' },
+  { table: 'schedule_suggestions', label: '日程建议' },
+  { table: 'weekly_reports', label: '周报' },
+];
+
 export function registerSystemRoutes(app: FastifyInstance, ctx: AppContext): void {
   const { db, dataDir } = ctx;
+
+  /** 在指定连接或事务上检查 replace 是否会静默丢失导出 JSON 未覆盖的历史表，发现记录时抛出 409 CONFLICT */
+  async function assertReplaceSafe(executor: Db): Promise<void> {
+    const losses: string[] = [];
+    for (const { table, label } of REPLACE_ONLY_TABLES) {
+      const row = await executor.prepare<{ count: number }>(`SELECT COUNT(*) AS count FROM ${table}`).get();
+      if (row && Number(row.count) > 0) losses.push(label);
+    }
+    if (losses.length > 0) {
+      throw AppError.conflict(
+        `当前数据库包含备份文件未覆盖的数据（${losses.join('、')}），覆盖恢复会永久丢失这些记录。请改用「合并导入」保留它们。`,
+        { tables: losses },
+      );
+    }
+  }
 
   app.get('/api/health', async () => ({ data: { status: 'ok' } }));
 
@@ -77,12 +110,22 @@ export function registerSystemRoutes(app: FastifyInstance, ctx: AppContext): voi
     const payload = parseOrThrow(exportPayloadSchema, request.body);
     const data = payload.data;
 
+    // 事务外预检：已知冲突在创建快照前直接返回 409，避免多余 pre-import 快照挤掉保留的 7 份备份
     if (query.mode === 'replace') {
-      await createSnapshot(db, dataDir, 'pre-import');
+      await assertReplaceSafe(db);
     }
+
+    // 预检通过后再执行快照（VACUUM INTO 无法在事务内执行）；结果按真实情况返回（PostgreSQL 无快照时为 null）
+    const snapshotPath =
+      query.mode === 'replace' ? await createSnapshot(db, dataDir, 'pre-import') : null;
 
     try {
       await withTransaction(db, async (tx) => {
+        // 事务内复核：防止预检与开启事务之间并发写入未覆盖历史数据
+        if (query.mode === 'replace') {
+          await assertReplaceSafe(tx);
+        }
+
         const upsertNote = tx.prepare(
           `INSERT INTO notes (id, title, content, pinned, archived, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -148,17 +191,10 @@ export function registerSystemRoutes(app: FastifyInstance, ctx: AppContext): voi
              created_at = excluded.created_at, updated_at = excluded.updated_at`,
         );
 
+        // replace 只清空导出 JSON 覆盖的表；未覆盖的历史表（每日计划、复盘、AI 委派等）一律不删，
+        // 且事务内已确认这些表为空才走到这里
         if (query.mode === 'replace') {
           for (const table of [
-            'weekly_reports',
-            'ai_delegation_feedback',
-            'ai_delegation_attachments',
-            'ai_delegations',
-            'schedule_suggestions',
-            'daily_reviews',
-            'daily_task_snapshots',
-            'daily_plan_carryovers',
-            'daily_plans',
             'links',
             'link_groups',
             'focus_sessions',
@@ -303,6 +339,11 @@ export function registerSystemRoutes(app: FastifyInstance, ctx: AppContext): voi
           link_groups: data.link_groups.length,
           links: data.links.length,
         },
+      },
+      meta: {
+        // 按真实结果返回：SQLite 模式为快照文件名（dashboard-pre-import-*.db），PostgreSQL 模式为 null
+        snapshot_created: snapshotPath !== null,
+        ...(snapshotPath ? { snapshot_file: path.basename(snapshotPath) } : {}),
       },
     };
   });

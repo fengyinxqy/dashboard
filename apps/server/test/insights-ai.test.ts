@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   InsightsAiDelegationsResponse,
   InsightsPeriodQuery,
@@ -496,12 +496,21 @@ describe('GET /api/insights/ai-delegations', () => {
 
   beforeEach(async () => {
     env = await setupService();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(`${env.today}T12:00:00+08:00`));
     app = buildApp({ db: env.db, dataDir: env.dataDir, dispatcher: null });
   });
 
   afterEach(async () => {
-    await app.close();
-    await env.cleanup();
+    try {
+      await app?.close();
+    } finally {
+      try {
+        await env?.cleanup();
+      } finally {
+        vi.useRealTimers();
+      }
+    }
   });
 
   it('返回统一周期查询过滤后的 AI 委派效率数据', async () => {

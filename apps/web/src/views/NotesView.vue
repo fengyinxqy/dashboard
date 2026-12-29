@@ -30,10 +30,14 @@ import {
   useMessage,
 } from 'naive-ui';
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
-import { useRoute, useRouter } from 'vue-router';
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router';
 import { api } from '@/api/endpoints';
 import { formatLocalDate, formatRelativeTime } from '@/utils/date';
 import { extractNotePreview, renderMarkdownSafe } from '@/utils/markdown';
+
+type SaveOutcome = 'saved' | 'clean' | 'stale' | 'failed';
+type FlushOutcome = 'clean' | 'stale' | 'failed';
+type UnsavedModalChoice = 'retry' | 'discard' | 'cancel';
 
 const route = useRoute();
 const router = useRouter();
@@ -42,9 +46,11 @@ const message = useMessage();
 const notes = ref<Note[]>([]);
 const loading = ref(false);
 const searchQuery = ref('');
+const appliedSearchQuery = ref('');
 const selectedTag = ref<string | null>(null);
 const showArchived = ref(false);
 const activeNoteId = ref<string | null>(null);
+const activeNoteSnapshot = ref<Note | null>(null);
 const viewMode = ref<'edit' | 'split' | 'preview'>('split');
 
 const draft = reactive({
@@ -52,7 +58,20 @@ const draft = reactive({
   content: '',
   tags: [] as string[],
 });
+const draftVersion = ref(0);
+let syncingDraft = false;
 const saving = ref(false);
+const lastSaveError = ref<string | null>(null);
+
+let loadSeq = 0;
+let actionSeq = 0;
+let inFlightSave: { noteId: string; promise: Promise<SaveOutcome> } | null = null;
+const deletedNoteIds = new Set<string>();
+
+// Fallback confirmation modal when auto-save fails before a transition
+const unsavedModalOpen = ref(false);
+const unsavedActionLabel = ref('');
+let unsavedModalResolver: ((choice: UnsavedModalChoice) => void) | null = null;
 
 // Convert to task modal
 const convertModalOpen = ref(false);
@@ -75,7 +94,9 @@ const priorityOptions = [
   { label: '低优先级', value: 'low' },
 ];
 
-const activeNote = computed(() => notes.value.find((n) => n.id === activeNoteId.value) ?? null);
+const activeNote = computed(
+  () => notes.value.find((n) => n.id === activeNoteId.value) ?? activeNoteSnapshot.value,
+);
 
 const allTags = computed(() => {
   const set = new Set<string>();
@@ -93,6 +114,18 @@ const isDirty = computed(() => {
   return draft.tags.some((t, i) => t !== note.tags[i]);
 });
 
+const hasUnsavedChanges = computed(() => isDirty.value || saving.value);
+
+watch(
+  () => [draft.title, draft.content, ...draft.tags],
+  () => {
+    if (!syncingDraft) {
+      draftVersion.value += 1;
+    }
+  },
+  { flush: 'sync' },
+);
+
 const renderedHtml = computed(() => renderMarkdownSafe(draft.content));
 
 const editorStats = computed(() => {
@@ -101,102 +134,323 @@ const editorStats = computed(() => {
   return { chars, lines };
 });
 
+function normalizeTags(tags: string[]): string[] {
+  return Array.from(new Set(tags.map((t) => t.trim()).filter((t) => t.length > 0))).slice(0, 20);
+}
+
 function syncDraftFromNote(note: Note | null): void {
+  syncingDraft = true;
   if (!note) {
     draft.title = '';
     draft.content = '';
     draft.tags = [];
-    return;
+  } else {
+    draft.title = note.title;
+    draft.content = note.content;
+    draft.tags = [...note.tags];
   }
-  draft.title = note.title;
-  draft.content = note.content;
-  draft.tags = [...note.tags];
+  syncingDraft = false;
+}
+
+function setActiveNote(note: Note | null): void {
+  activeNoteId.value = note?.id ?? null;
+  activeNoteSnapshot.value = note;
+  syncDraftFromNote(note);
+}
+
+function cancelPendingUnsavedModal(): void {
+  if (unsavedModalResolver) {
+    const resolve = unsavedModalResolver;
+    unsavedModalResolver = null;
+    unsavedModalOpen.value = false;
+    resolve('cancel');
+  } else {
+    unsavedModalOpen.value = false;
+  }
+}
+
+function promptUnsavedResolution(actionLabel: string): Promise<UnsavedModalChoice> {
+  cancelPendingUnsavedModal();
+  unsavedActionLabel.value = actionLabel;
+  unsavedModalOpen.value = true;
+  return new Promise<UnsavedModalChoice>((resolve) => {
+    unsavedModalResolver = resolve;
+  });
+}
+
+async function runSingleSave(silentSuccess: boolean): Promise<SaveOutcome> {
+  const target = activeNote.value;
+  if (!target || !isDirty.value) return 'clean';
+
+  const targetId = target.id;
+  const versionAtStart = draftVersion.value;
+  const payload = {
+    title: draft.title.trim(),
+    content: draft.content,
+    tags: normalizeTags(draft.tags),
+  };
+
+  saving.value = true;
+  lastSaveError.value = null;
+
+  let savePromise: Promise<SaveOutcome> | null = null;
+  savePromise = (async (): Promise<SaveOutcome> => {
+    try {
+      const updated = await api.updateNote(targetId, payload);
+      if (deletedNoteIds.has(targetId)) {
+        return 'clean';
+      }
+      const idx = notes.value.findIndex((n) => n.id === updated.id);
+      if (idx >= 0) {
+        notes.value[idx] = updated;
+      }
+      if (activeNoteId.value === targetId) {
+        activeNoteSnapshot.value = updated;
+        if (draftVersion.value === versionAtStart) {
+          syncDraftFromNote(updated);
+          if (!silentSuccess) {
+            message.success('便签已保存');
+          }
+          return 'saved';
+        }
+        // 保存请求进行中用户继续输入：不覆盖新草稿，保持 dirty 状态
+        return 'stale';
+      }
+      return 'saved';
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : '保存便签失败';
+      lastSaveError.value = errMsg;
+      message.error(errMsg);
+      return 'failed';
+    } finally {
+      if (inFlightSave?.promise === savePromise) {
+        inFlightSave = null;
+      }
+      saving.value = false;
+    }
+  })();
+
+  inFlightSave = { noteId: targetId, promise: savePromise };
+  return savePromise;
+}
+
+async function flushActiveNoteSave(options?: { silentSuccess?: boolean }): Promise<FlushOutcome> {
+  const silentSuccess = options?.silentSuccess ?? false;
+
+  while (inFlightSave) {
+    const firstResult = await inFlightSave.promise;
+    if (firstResult === 'failed') return 'failed';
+    if (!activeNote.value || !isDirty.value) return 'clean';
+    if (!inFlightSave) break;
+  }
+
+  if (!activeNote.value || !isDirty.value) return 'clean';
+
+  const result = await runSingleSave(silentSuccess);
+  if (result === 'failed') return 'failed';
+  if (result === 'stale') return 'stale';
+  return 'clean';
+}
+
+async function saveActiveNote(): Promise<boolean> {
+  const outcome = await flushActiveNoteSave({ silentSuccess: false });
+  return outcome === 'clean';
+}
+
+async function guardPendingChanges(actionLabel: string): Promise<boolean> {
+  if (!hasUnsavedChanges.value) return true;
+
+  const outcome = await flushActiveNoteSave({ silentSuccess: true });
+  if (outcome === 'clean') return true;
+  if (outcome === 'stale') {
+    message.info('检测到新的编辑内容，已留在当前便签');
+    return false;
+  }
+
+  const choice = await promptUnsavedResolution(actionLabel);
+  return choice === 'retry' || choice === 'discard';
+}
+
+async function handleUnsavedModalRetry(): Promise<void> {
+  const outcome = await flushActiveNoteSave({ silentSuccess: true });
+  if (outcome === 'clean') {
+    const resolve = unsavedModalResolver;
+    unsavedModalResolver = null;
+    unsavedModalOpen.value = false;
+    resolve?.('retry');
+  } else if (outcome === 'stale') {
+    message.info('检测到新的编辑内容，已留在当前便签');
+    cancelPendingUnsavedModal();
+  }
+}
+
+function handleUnsavedModalDiscard(): void {
+  if (saving.value) return;
+  if (activeNote.value) {
+    syncDraftFromNote(activeNote.value);
+  }
+  const resolve = unsavedModalResolver;
+  unsavedModalResolver = null;
+  unsavedModalOpen.value = false;
+  resolve?.('discard');
+}
+
+function handleUnsavedModalCancel(): void {
+  cancelPendingUnsavedModal();
+}
+
+function handleUnsavedModalVisibility(visible: boolean): void {
+  if (!visible) {
+    cancelPendingUnsavedModal();
+  }
 }
 
 async function loadNotes(selectId?: string | null): Promise<void> {
+  const seq = ++loadSeq;
+  const versionAtStart = draftVersion.value;
+  const activeIdAtStart = activeNoteId.value;
   loading.value = true;
   try {
     const res = await api.listNotes({
       archived: showArchived.value,
       tag: selectedTag.value ?? undefined,
-      q: searchQuery.value.trim() || undefined,
+      q: appliedSearchQuery.value.trim() || undefined,
       limit: 200,
     });
+    if (seq !== loadSeq) return;
+
+    // 异步刷新期间如果用户已有未保存编辑，绝不静默覆盖草稿或切走当前便签
+    // 注意：必须在替换 notes.value 之前判定，避免旧/差异列表数据导致 isDirty 误判
+    const editedDuringLoad =
+      Boolean(activeNoteId.value) &&
+      (isDirty.value ||
+        (activeNoteId.value === activeIdAtStart && draftVersion.value !== versionAtStart));
     notes.value = res.data;
 
-    const preferredId = selectId ?? activeNoteId.value;
-    if (preferredId && notes.value.some((n) => n.id === preferredId)) {
-      activeNoteId.value = preferredId;
-    } else {
-      activeNoteId.value = notes.value[0]?.id ?? null;
+    if (editedDuringLoad) {
+      const refreshedActive = notes.value.find((n) => n.id === activeNoteId.value);
+      if (refreshedActive) {
+        activeNoteSnapshot.value = refreshedActive;
+      }
+      return;
     }
-    syncDraftFromNote(activeNote.value);
+
+    const preferredId = selectId ?? activeNoteId.value;
+    const matched = preferredId ? notes.value.find((n) => n.id === preferredId) ?? null : null;
+    setActiveNote(matched ?? notes.value[0] ?? null);
   } catch (err) {
+    if (seq !== loadSeq) return;
     message.error(err instanceof Error ? err.message : '加载便签失败');
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) {
+      loading.value = false;
+    }
   }
 }
 
 async function createNewNote(): Promise<void> {
+  const seq = ++actionSeq;
+  const ok = await guardPendingChanges('新建便签');
+  if (!ok || seq !== actionSeq) return;
+
   try {
-    showArchived.value = false;
-    selectedTag.value = null;
     const created = await api.createNote({
       title: '',
       content: '',
       tags: [],
     });
+    if (seq !== actionSeq || isDirty.value) return;
+    showArchived.value = false;
+    selectedTag.value = null;
+    searchQuery.value = '';
+    appliedSearchQuery.value = '';
     await loadNotes(created.id);
-    viewMode.value = 'split';
+    if (seq === actionSeq && activeNoteId.value === created.id) {
+      viewMode.value = 'split';
+    }
   } catch (err) {
     message.error(err instanceof Error ? err.message : '新建便签失败');
   }
 }
 
-function selectNote(note: Note): void {
-  activeNoteId.value = note.id;
-  syncDraftFromNote(note);
+async function selectNote(note: Note): Promise<void> {
+  if (note.id === activeNoteId.value) return;
+  const seq = ++actionSeq;
+  const ok = await guardPendingChanges('切换便签');
+  if (!ok || seq !== actionSeq) return;
+  const latest = notes.value.find((n) => n.id === note.id) ?? note;
+  setActiveNote(latest);
 }
 
-async function saveActiveNote(): Promise<void> {
-  if (!activeNote.value || saving.value) return;
-  saving.value = true;
-  try {
-    const cleanTags = Array.from(
-      new Set(draft.tags.map((t) => t.trim()).filter((t) => t.length > 0)),
-    ).slice(0, 20);
-    const updated = await api.updateNote(activeNote.value.id, {
-      title: draft.title.trim(),
-      content: draft.content,
-      tags: cleanTags,
-    });
-    const idx = notes.value.findIndex((n) => n.id === updated.id);
-    if (idx >= 0) notes.value[idx] = updated;
-    syncDraftFromNote(updated);
-    message.success('便签已保存');
-  } catch (err) {
-    message.error(err instanceof Error ? err.message : '保存便签失败');
-  } finally {
-    saving.value = false;
+async function handleSelectArchiveTab(archived: boolean): Promise<void> {
+  if (showArchived.value === archived) return;
+  const seq = ++actionSeq;
+  const ok = await guardPendingChanges('切换分类');
+  if (!ok || seq !== actionSeq) return;
+  showArchived.value = archived;
+  await loadNotes(null);
+}
+
+async function handleSelectTag(tag: string | null): Promise<void> {
+  const nextTag = tag !== null && selectedTag.value === tag ? null : tag;
+  if (selectedTag.value === nextTag) return;
+  const seq = ++actionSeq;
+  const ok = await guardPendingChanges('筛选标签');
+  if (!ok || seq !== actionSeq) return;
+  selectedTag.value = nextTag;
+  await loadNotes(null);
+}
+
+async function handleSearch(): Promise<void> {
+  const seq = ++actionSeq;
+  const ok = await guardPendingChanges('刷新便签列表');
+  if (!ok || seq !== actionSeq) {
+    searchQuery.value = appliedSearchQuery.value;
+    return;
   }
+  appliedSearchQuery.value = searchQuery.value;
+  await loadNotes(null);
+}
+
+async function handleClearSearch(): Promise<void> {
+  const seq = ++actionSeq;
+  const ok = await guardPendingChanges('刷新便签列表');
+  if (!ok || seq !== actionSeq) {
+    searchQuery.value = appliedSearchQuery.value;
+    return;
+  }
+  searchQuery.value = '';
+  appliedSearchQuery.value = '';
+  await loadNotes(null);
 }
 
 async function togglePin(): Promise<void> {
-  if (!activeNote.value) return;
+  const target = activeNote.value;
+  if (!target) return;
+  const seq = ++actionSeq;
+  const ok = await guardPendingChanges('更新置顶状态');
+  if (!ok || seq !== actionSeq) return;
+  const latest = activeNote.value;
+  if (!latest || latest.id !== target.id) return;
   try {
-    await api.updateNote(activeNote.value.id, { pinned: !activeNote.value.pinned });
-    await loadNotes(activeNote.value.id);
+    await api.updateNote(latest.id, { pinned: !latest.pinned });
+    await loadNotes(latest.id);
   } catch (err) {
     message.error(err instanceof Error ? err.message : '更新置顶失败');
   }
 }
 
 async function toggleArchive(): Promise<void> {
-  if (!activeNote.value) return;
+  const target = activeNote.value;
+  if (!target) return;
+  const seq = ++actionSeq;
+  const targetArchived = !target.archived;
+  const ok = await guardPendingChanges(targetArchived ? '归档便签' : '移回收件箱');
+  if (!ok || seq !== actionSeq) return;
+  const latest = activeNote.value;
+  if (!latest || latest.id !== target.id) return;
   try {
-    const targetArchived = !activeNote.value.archived;
-    await api.updateNote(activeNote.value.id, { archived: targetArchived });
+    await api.updateNote(latest.id, { archived: targetArchived });
     message.success(targetArchived ? '已归档便签' : '已移回收件箱');
     await loadNotes(null);
   } catch (err) {
@@ -205,12 +459,19 @@ async function toggleArchive(): Promise<void> {
 }
 
 async function deleteActiveNote(): Promise<void> {
-  if (!activeNote.value) return;
+  const target = activeNote.value;
+  if (!target) return;
+  const targetId = target.id;
+  deletedNoteIds.add(targetId);
   try {
-    await api.deleteNote(activeNote.value.id);
+    await api.deleteNote(targetId);
+    if (activeNoteId.value === targetId) {
+      setActiveNote(null);
+    }
     message.success('便签已删除');
     await loadNotes(null);
   } catch (err) {
+    deletedNoteIds.delete(targetId);
     message.error(err instanceof Error ? err.message : '删除便签失败');
   }
 }
@@ -226,12 +487,20 @@ function openConvertModal(): void {
 
 async function handleConvertConfirm(): Promise<void> {
   if (!activeNote.value || converting.value) return;
-  if (isDirty.value) {
-    await saveActiveNote();
+  const targetId = activeNote.value.id;
+  if (hasUnsavedChanges.value) {
+    const saveOutcome = await flushActiveNoteSave({ silentSuccess: true });
+    if (saveOutcome !== 'clean') {
+      if (saveOutcome === 'stale') {
+        message.info('检测到新的编辑内容，请确认保存后再转为任务');
+      }
+      return;
+    }
   }
+  if (!activeNote.value || activeNote.value.id !== targetId) return;
   converting.value = true;
   try {
-    await api.convertNoteToTask(activeNote.value.id, {
+    await api.convertNoteToTask(targetId, {
       title: convertForm.title.trim() || undefined,
       priority: convertForm.priority,
       due_date: convertForm.due_date || null,
@@ -258,24 +527,47 @@ function handleKeydown(e: KeyboardEvent): void {
   }
 }
 
-watch([showArchived, selectedTag], () => {
-  void loadNotes(null);
-});
+function handleBeforeUnload(e: BeforeUnloadEvent): void {
+  if (hasUnsavedChanges.value) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+}
+
+async function handleRouteQuerySelectId(targetId: string): Promise<void> {
+  if (targetId === activeNoteId.value && activeNote.value) return;
+  const seq = ++actionSeq;
+  const ok = await guardPendingChanges('切换便签');
+  if (!ok || seq !== actionSeq) {
+    if (!ok && route.query.id === targetId) {
+      void router.replace({ path: '/notes' });
+    }
+    return;
+  }
+  await loadNotes(targetId);
+}
 
 watch(
-  () => route.query,
-  (q) => {
-    if (q.new === '1') {
+  () => [route.query.new, route.query.id] as const,
+  ([newFlag, idParam]) => {
+    if (newFlag === '1') {
       void router.replace({ path: '/notes' });
       void createNewNote();
-    } else if (typeof q.id === 'string') {
-      void loadNotes(q.id);
+    } else if (typeof idParam === 'string' && idParam.length > 0) {
+      void handleRouteQuerySelectId(idParam);
     }
   },
 );
 
+onBeforeRouteLeave(async () => {
+  const seq = ++actionSeq;
+  const ok = await guardPendingChanges('离开当前页面');
+  return ok && seq === actionSeq;
+});
+
 onMounted(() => {
   window.addEventListener('keydown', handleKeydown);
+  window.addEventListener('beforeunload', handleBeforeUnload);
   if (route.query.new === '1') {
     void router.replace({ path: '/notes' });
     void createNewNote();
@@ -287,6 +579,8 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', handleKeydown);
+  window.removeEventListener('beforeunload', handleBeforeUnload);
+  cancelPendingUnsavedModal();
 });
 </script>
 
@@ -312,8 +606,8 @@ onUnmounted(() => {
             size="small"
             clearable
             placeholder="搜索标题或正文…"
-            @keyup.enter="loadNotes(null)"
-            @clear="loadNotes(null)"
+            @keyup.enter="handleSearch"
+            @clear="handleClearSearch"
           >
             <template #prefix><Search :size="13" /></template>
           </NInput>
@@ -325,7 +619,7 @@ onUnmounted(() => {
               :aria-selected="!showArchived"
               class="segmented-btn"
               :class="{ active: !showArchived }"
-              @click="showArchived = false"
+              @click="handleSelectArchiveTab(false)"
             >
               收集箱
             </button>
@@ -335,7 +629,7 @@ onUnmounted(() => {
               :aria-selected="showArchived"
               class="segmented-btn"
               :class="{ active: showArchived }"
-              @click="showArchived = true"
+              @click="handleSelectArchiveTab(true)"
             >
               已归档
             </button>
@@ -346,7 +640,7 @@ onUnmounted(() => {
               type="button"
               class="tag-chip"
               :class="{ active: selectedTag === null }"
-              @click="selectedTag = null"
+              @click="handleSelectTag(null)"
             >
               全部标签
             </button>
@@ -356,7 +650,7 @@ onUnmounted(() => {
               type="button"
               class="tag-chip"
               :class="{ active: selectedTag === tag }"
-              @click="selectedTag = selectedTag === tag ? null : tag"
+              @click="handleSelectTag(tag)"
             >
               #{{ tag }}
             </button>
@@ -444,7 +738,7 @@ onUnmounted(() => {
 
               <span class="editor-status tabular-nums">
                 <span class="status-dot" :class="{ dirty: isDirty }" aria-hidden="true" />
-                <span>{{ isDirty ? '有未保存修改' : '已同步' }}</span>
+                <span>{{ saving ? '正在保存…' : isDirty ? '有未保存修改' : '已同步' }}</span>
                 <span class="status-sep">·</span>
                 <span>{{ editorStats.chars }} 字 / {{ editorStats.lines }} 行</span>
               </span>
@@ -573,6 +867,40 @@ onUnmounted(() => {
           <NButton @click="convertModalOpen = false">取消</NButton>
           <NButton type="primary" :loading="converting" @click="handleConvertConfirm">
             确认转换
+          </NButton>
+        </NSpace>
+      </template>
+    </NModal>
+
+    <!-- Unsaved Changes Failure Fallback Modal -->
+    <NModal
+      :show="unsavedModalOpen"
+      preset="card"
+      title="未保存修改尚未同步"
+      style="width: 440px; max-width: calc(100vw - 24px)"
+      :bordered="true"
+      @update:show="handleUnsavedModalVisibility"
+    >
+      <p class="unsaved-modal-text">
+        保存当前便签失败{{ lastSaveError ? `（${lastSaveError}）` : '' }}。为避免丢失编辑内容，您可以重试保存、留在此便签，或放弃未保存修改并继续{{ unsavedActionLabel || '当前操作' }}。
+      </p>
+      <template #footer>
+        <NSpace justify="end">
+          <NButton @click="handleUnsavedModalCancel">留在此便签</NButton>
+          <NButton
+            type="error"
+            secondary
+            :disabled="saving"
+            @click="handleUnsavedModalDiscard"
+          >
+            放弃修改并继续
+          </NButton>
+          <NButton
+            type="primary"
+            :loading="saving"
+            @click="handleUnsavedModalRetry"
+          >
+            重试保存
           </NButton>
         </NSpace>
       </template>
@@ -864,6 +1192,13 @@ onUnmounted(() => {
   font-size: 13px;
   color: var(--text-secondary);
   cursor: pointer;
+}
+
+.unsaved-modal-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-secondary);
 }
 
 @media (max-width: 960px) {

@@ -17,6 +17,7 @@
     "start": "npm run build && npm run start -w @dashboard/server",
     "test": "npm run deps:ensure && npm run test -w @dashboard/server",
     "typecheck": "npm run deps:ensure && npm run typecheck --workspaces --if-present",
+    "restore": "node scripts/restore.mjs",
     "branches:clean": "node scripts/cleanup-merged-branches.mjs",
     "branches:clean:apply": "node scripts/cleanup-merged-branches.mjs --apply"
   },

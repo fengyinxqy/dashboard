@@ -70,6 +70,15 @@ export interface TaskListParams {
   offset?: number;
 }
 
+export interface ImportDataResult {
+  mode: 'merge' | 'replace';
+  counts: Record<string, number>;
+  /** replace 模式下服务端是否成功生成了 pre-import 快照（PostgreSQL 模式为 false） */
+  snapshot_created: boolean;
+  /** 快照文件名（如 dashboard-pre-import-20260101T000000000Z.db） */
+  snapshot_file?: string;
+}
+
 export interface HabitCreateInput {
   name: string;
   icon?: string;
@@ -717,10 +726,20 @@ export const api = {
   importData(
     payload: unknown,
     mode: 'merge' | 'replace',
-  ): Promise<{ mode: 'merge' | 'replace'; counts: Record<string, number> }> {
-    return request(`/api/import${buildQuery({ mode })}`, {
+  ): Promise<ImportDataResult> {
+    return requestEnvelope<
+      Omit<ImportDataResult, 'snapshot_created' | 'snapshot_file'>,
+      { snapshot_created?: boolean; snapshot_file?: string | null }
+    >(`/api/import${buildQuery({ mode })}`, {
       method: 'POST',
       body: JSON.stringify(payload),
-    });
+    }).then(({ data, meta }) => ({
+      ...data,
+      snapshot_created: Boolean(meta?.snapshot_created),
+      snapshot_file:
+        typeof meta?.snapshot_file === 'string' && meta.snapshot_file.length > 0
+          ? meta.snapshot_file
+          : undefined,
+    }));
   },
 };

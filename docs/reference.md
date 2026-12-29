@@ -1,6 +1,6 @@
 # 开发与运行参考
 
-[返回 README](../README.md) · [周报模型配置与排障](weekly-ai.md)
+[返回 README](../README.md) · [SQLite 快照恢复指南](restore.md) · [周报模型配置与排障](weekly-ai.md)
 
 ## 任务 worktree 依赖复用
 
@@ -22,8 +22,9 @@ npm run deps:ensure
 - 迁移：`apps/server/src/migrations/*.sql`，SQLite 按 `PRAGMA user_version` 顺序执行；PostgreSQL 使用 `schema_migrations` 记录版本并以事务级咨询锁串行化并发迁移。
 - SQLite 驱动：使用 Node.js 内置 `node:sqlite`（零原生依赖；启动会打印 ExperimentalWarning，功能实测可用）。
 - 方言翻译：PostgreSQL 驱动会把命名参数 `@name` / 位置参数 `?` 转为 `$n`，`INSERT OR IGNORE` 转为 `ON CONFLICT DO NOTHING`，`LIKE` 转为大小写不敏感的 `ILIKE`（与 SQLite 默认行为一致）。
-- 备份：SQLite 模式下服务启动时若 `data/backups/` 最新快照超过 24 小时，则用 `VACUUM INTO` 生成快照，保留最近 7 份；`POST /api/import?mode=replace` 前强制执行一次 `pre-import` 快照。PostgreSQL 模式不支持本地快照，相关步骤自动跳过。
-- 可移植备份：`GET /api/export` 导出 JSON 快照（任务、习惯与打卡、专注、笔记、日程、倒计时、导航分组与链接，不含模型配置、需求附件等），`POST /api/import?mode=merge|replace` 恢复。
+- 备份：SQLite 模式下服务启动时若 `data/backups/` 最新快照超过 24 小时，则用 `VACUUM INTO` 生成快照，保留最近 7 份（离线整库恢复见 [SQLite 快照恢复指南](restore.md)）；`POST /api/import?mode=replace` 通过预检后执行一次 `pre-import` 快照。PostgreSQL 模式不支持本地快照，相关步骤自动跳过。
+- 可移植备份：`GET /api/export` 导出部分 JSON 快照（任务、习惯与打卡、专注、笔记、日程、倒计时、导航分组与链接，不含每日计划、任务快照、结转记录、日程建议、每日复盘、AI 委派含反馈与附件、周报、模型配置与旧提需求表），`POST /api/import?mode=merge|replace` 恢复。
+- replace 保护：`mode=replace` 仅清空并还原上述 JSON 覆盖的表，不清空也不拦截 AI 模型配置与旧提需求表。在生成 `pre-import` 快照前先执行事务外预检（并在事务内复核），若检测到每日计划、任务快照、结转记录、日程建议、每日复盘、AI 委派（含反馈与附件）或周报存在记录，直接返回 `409 CONFLICT`（`details.tables` 列出受影响数据类别）且不生成快照，引导改用 `merge`；通过后快照结果按真实情况返回在 `meta.snapshot_created` / `meta.snapshot_file`（PostgreSQL 模式为 `false` 且无文件名）。
 
 ## 接口约定
 

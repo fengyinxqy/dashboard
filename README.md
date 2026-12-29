@@ -44,7 +44,7 @@ npm start
 | `AI_CONFIG_ENCRYPTION_KEY` | 仅保存和使用周报模型凭据时需要，至少 16 个字符。 |
 | `AI_LOCAL_MODEL_ENDPOINTS` | 仅使用同机模型时填写。默认只允许公网 HTTPS 模型地址。 |
 
-SQLite 在启动时检查快照，缺失或超过 24 小时会创建一份，保留最近 7 份。页面的 JSON 导出覆盖任务、笔记等常用数据，**不含模型配置、需求附件等内容**。详见[存储、备份与接口](docs/reference.md#存储与备份)。
+SQLite 在启动时检查快照，缺失或超过 24 小时会创建一份，保留最近 7 份，可通过 `npm run restore -- <快照路径> <新目录>` 只读校验并恢复到新目录，详见[SQLite 快照恢复指南](docs/restore.md)。页面的 JSON 导出属于**部分数据备份**（任务、习惯、专注、便签、日程、倒计时与导航），不含每日计划、任务快照、结转、日程建议、复盘、AI 委派（含反馈与附件）、周报、模型配置及旧提需求表；存在上述计划/复盘/AI 委派/周报历史时，覆盖导入会被拒绝，请改用合并导入。详见[存储、备份与接口](docs/reference.md#存储与备份)。
 
 ## 可选的周报解读
 
@@ -85,8 +85,9 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 - [apps/web](apps/web) 使用 Vue 3、Naive UI 和 Vite。[代理配置](apps/web/vite.config.ts) 中的目标端口固定。
 - [apps/server](apps/server) 提供 Fastify API、[数据库迁移](apps/server/src/migrations)和静态文件托管。
 - [packages/shared](packages/shared) 存放前后端共用的 Zod 校验规则和 TypeScript 类型。
+- [CI 工作流](.github/workflows/ci.yml) 在对 `master` 提交 PR 或推送时自动使用 Node.js 24 执行 `npm ci`、类型检查、服务端与前端 Vitest、构建及 `git diff --check`。
 
-更多资料见[工作树依赖复用、API、分支清理与 Vercel 构建](docs/reference.md)和[洞察指标字典](docs/insights/v1.2-metrics-dictionary.md)。
+更多资料见[工作树依赖复用、API、分支清理与 Vercel 构建](docs/reference.md)、[SQLite 快照恢复指南](docs/restore.md)和[洞察指标字典](docs/insights/v1.2-metrics-dictionary.md)。
 
 ## 反馈与贡献
 

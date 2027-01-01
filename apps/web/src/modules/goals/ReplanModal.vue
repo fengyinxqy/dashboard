@@ -53,33 +53,58 @@ const actionTagType: Record<ReplanChange['action'], 'default' | 'info' | 'succes
   keep: 'default',
 };
 
+let previewRequestSeq = 0;
+let previewAbort: AbortController | null = null;
+
+function invalidatePreviewRequest(): void {
+  previewRequestSeq += 1;
+  if (previewAbort) {
+    previewAbort.abort();
+    previewAbort = null;
+  }
+  loading.value = false;
+}
+
 async function loadPreview(): Promise<void> {
-  if (loading.value) return;
+  invalidatePreviewRequest();
+  const seq = previewRequestSeq;
+  const controller = new AbortController();
+  previewAbort = controller;
   loading.value = true;
   error.value = null;
   unavailable.value = false;
   conflictError.value = null;
   preview.value = null;
   try {
-    preview.value = await v14Api.previewReplan({
-      ...(props.weekStart ? { week_start: props.weekStart } : {}),
-      trigger: props.trigger,
-      ...(props.taskId ? { task_id: props.taskId } : {}),
-    });
+    const res = await v14Api.previewReplan(
+      {
+        ...(props.weekStart ? { week_start: props.weekStart } : {}),
+        trigger: props.trigger,
+        ...(props.taskId ? { task_id: props.taskId } : {}),
+      },
+      controller.signal,
+    );
+    if (seq !== previewRequestSeq || !props.show || controller.signal.aborted) return;
+    preview.value = res;
   } catch (err) {
+    if (seq !== previewRequestSeq || !props.show || controller.signal.aborted) return;
     if (isEndpointUnavailableError(err)) {
       unavailable.value = true;
     } else {
       error.value = describeV14Error(err, '生成调整预览失败');
     }
   } finally {
-    loading.value = false;
+    if (seq === previewRequestSeq) {
+      loading.value = false;
+      if (previewAbort === controller) previewAbort = null;
+    }
   }
 }
 
 watch(
   () => [props.show, props.trigger, props.taskId, props.weekStart] as const,
   ([visible]) => {
+    invalidatePreviewRequest();
     if (!visible) return;
     appliedResult.value = null;
     applying.value = false;
@@ -281,7 +306,7 @@ function close(): void {
       <div class="replan-footer">
         <NButton :disabled="applying" @click="close">
           <template #icon><X :size="13" /></template>
-          {{ appliedResult ? '关闭' : '拒绝，不调整' }}
+          {{ appliedResult ? '关闭' : loading ? '取消预览' : '拒绝，不调整' }}
         </NButton>
         <NButton
           v-if="!appliedResult && preview"

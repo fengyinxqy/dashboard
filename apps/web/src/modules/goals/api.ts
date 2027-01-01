@@ -187,10 +187,11 @@ export const v14Api = {
   },
 
   // ---------- 周规划 ----------
-  previewWeeklyPlan(input: WeeklyPlanPreviewRequest): Promise<WeeklyPlan> {
+  previewWeeklyPlan(input: WeeklyPlanPreviewRequest, signal?: AbortSignal): Promise<WeeklyPlan> {
     return request<WeeklyPlan>(V14_ENDPOINTS.weeklyPlanPreview, {
       method: 'POST',
       body: JSON.stringify(input),
+      ...(signal ? { signal } : {}),
     });
   },
 
@@ -213,10 +214,11 @@ export const v14Api = {
   },
 
   // ---------- 动态重排 ----------
-  previewReplan(input: ReplanPreviewRequest): Promise<ReplanPreviewResponse> {
+  previewReplan(input: ReplanPreviewRequest, signal?: AbortSignal): Promise<ReplanPreviewResponse> {
     return request<ReplanPreviewResponse>(V14_ENDPOINTS.replanPreview, {
       method: 'POST',
       body: JSON.stringify(input),
+      ...(signal ? { signal } : {}),
     });
   },
 

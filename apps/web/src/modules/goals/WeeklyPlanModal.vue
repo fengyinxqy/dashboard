@@ -14,6 +14,7 @@ import {
   deriveDailyFocusFromAllocations,
   diffAllocations,
   formatDuration,
+  getBusinessNowMinutes,
   getBusinessToday,
   getMondayOf,
   getSundayOf,
@@ -92,6 +93,7 @@ const message = useMessage();
 const dialog = useDialog();
 
 const todayStr = ref(getBusinessToday());
+const nowMinutes = ref(getBusinessNowMinutes());
 const weekStart = ref(getMondayOf(todayStr.value));
 const workStart = ref('09:00');
 const workEnd = ref('18:00');
@@ -164,6 +166,7 @@ const validation = computed(() => {
     allocations.value,
     deriveDailyFocusFromAllocations(allocations.value, weekDates.value),
     todayStr.value,
+    nowMinutes.value,
   );
 });
 
@@ -267,8 +270,24 @@ function ensureMobileDateValid(): void {
   }
 }
 
+let previewRequestSeq = 0;
+let previewAbort: AbortController | null = null;
+
+function invalidatePreviewRequest(): void {
+  previewRequestSeq += 1;
+  if (previewAbort) {
+    previewAbort.abort();
+    previewAbort = null;
+  }
+  loading.value = false;
+}
+
 async function loadPreview(): Promise<void> {
   if (!props.show) return;
+  invalidatePreviewRequest();
+  const seq = previewRequestSeq;
+  const controller = new AbortController();
+  previewAbort = controller;
   loading.value = true;
   error.value = null;
   conflictError.value = null;
@@ -280,13 +299,17 @@ async function loadPreview(): Promise<void> {
   replanTaskId.value = null;
   openTimeEditId.value = null;
   try {
-    const res = await v14Api.previewWeeklyPlan({
-      week_start: weekStart.value,
-      work_start: workStart.value,
-      work_end: workEnd.value,
-      buffer_ratio: bufferRatio.value,
-      include_previous_suggestions: props.includePreviousSuggestions,
-    });
+    const res = await v14Api.previewWeeklyPlan(
+      {
+        week_start: weekStart.value,
+        work_start: workStart.value,
+        work_end: workEnd.value,
+        buffer_ratio: bufferRatio.value,
+        include_previous_suggestions: props.includePreviousSuggestions,
+      },
+      controller.signal,
+    );
+    if (seq !== previewRequestSeq || !props.show || controller.signal.aborted) return;
     plan.value = res;
     allocations.value = cloneAllocations(res);
     dragId.value = null;
@@ -297,6 +320,7 @@ async function loadPreview(): Promise<void> {
       if (next) selectedMobileDate.value = next;
     }
   } catch (err) {
+    if (seq !== previewRequestSeq || !props.show || controller.signal.aborted) return;
     plan.value = null;
     allocations.value = [];
     if (isEndpointUnavailableError(err)) {
@@ -305,7 +329,10 @@ async function loadPreview(): Promise<void> {
       error.value = describeV14Error(err, '生成周规划预览失败');
     }
   } finally {
-    loading.value = false;
+    if (seq === previewRequestSeq) {
+      loading.value = false;
+      if (previewAbort === controller) previewAbort = null;
+    }
   }
 }
 
@@ -323,6 +350,7 @@ async function loadAllTasks(): Promise<void> {
 
 function openWithDefaults(): void {
   todayStr.value = getBusinessToday();
+  nowMinutes.value = getBusinessNowMinutes();
   const monday = getMondayOf(todayStr.value);
   weekStart.value = props.initialWeekStart ? getMondayOf(props.initialWeekStart) : monday;
   workStart.value = '09:00';
@@ -342,6 +370,7 @@ function openWithDefaults(): void {
 watch(
   () => [props.show, props.initialWeekStart] as const,
   ([visible]) => {
+    invalidatePreviewRequest();
     if (!visible) return;
     openWithDefaults();
   },
@@ -399,6 +428,7 @@ function handleMove(allocationId: string, targetDate: string): void {
     today: todayStr.value,
     weekStart: weekStart.value,
     weekEnd: weekEnd.value,
+    nowMinutes: nowMinutes.value,
     fixedEvents: plan.value.summary.fixed_events,
   });
   if (!result.ok) {
@@ -426,6 +456,7 @@ function handleTimeChange(allocationId: string, startTime: string, endTime: stri
       today: todayStr.value,
       weekStart: weekStart.value,
       weekEnd: weekEnd.value,
+      nowMinutes: nowMinutes.value,
       fixedEvents: plan.value.summary.fixed_events,
       workStart: cap?.work_start ?? workStart.value,
       workEnd: cap?.work_end ?? workEnd.value,
@@ -1133,14 +1164,16 @@ onUnmounted(() => {
                     <span v-else class="muted-text">未设置每日重点</span>
                   </div>
 
-                  <div v-if="(fixedEventsByDate.get(date) ?? []).filter(isFixedEventBlocking).length > 0" class="day-fixed-list">
+                  <div v-if="(fixedEventsByDate.get(date) ?? []).length > 0" class="day-fixed-list">
                     <div
-                      v-for="ev in (fixedEventsByDate.get(date) ?? []).filter(isFixedEventBlocking)"
+                      v-for="ev in fixedEventsByDate.get(date) ?? []"
                       :key="ev.event_id"
                       class="fixed-chip"
+                      :class="{ occupied: !isFixedEventBlocking(ev) }"
                     >
-                      <ShieldCheck :size="11" aria-hidden="true" />
-                      <span class="fixed-title">{{ ev.title }}</span>
+                      <ShieldCheck v-if="isFixedEventBlocking(ev)" :size="11" aria-hidden="true" />
+                      <Clock v-else :size="11" aria-hidden="true" />
+                      <span class="fixed-title">{{ isFixedEventBlocking(ev) ? ev.title : `已有日程 · ${ev.title}` }}</span>
                       <span class="tabular-nums">
                         {{ ev.all_day ? '全天' : `${ev.start_time ?? ''}-${ev.end_time ?? ''}` }}
                       </span>
@@ -1903,6 +1936,11 @@ onUnmounted(() => {
   border: 1px dashed var(--border-strong);
   font-size: 10.5px;
   color: var(--text-secondary);
+}
+
+.fixed-chip.occupied {
+  border-style: dotted;
+  opacity: 0.85;
 }
 
 .fixed-title {

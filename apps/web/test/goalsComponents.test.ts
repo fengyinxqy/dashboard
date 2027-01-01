@@ -18,6 +18,10 @@ import type {
   GoalDecomposePreviewResponse,
   GoalDecompositionDraft,
   GoalDetail,
+  ReplanApplyResult,
+  ReplanChange,
+  ReplanPreviewResponse,
+  ReplanTrigger,
   WeeklyPlan,
   WeeklyPlanAllocation,
 } from '@/modules/goals/types';
@@ -74,6 +78,7 @@ vi.mock('naive-ui', async () => {
 
 import GoalDecomposeModal from '@/modules/goals/GoalDecomposeModal.vue';
 import GoalDetailModal from '@/modules/goals/GoalDetailModal.vue';
+import ReplanModal from '@/modules/goals/ReplanModal.vue';
 import WeeklyPlanModal from '@/modules/goals/WeeklyPlanModal.vue';
 
 interface FakeNode {
@@ -422,6 +427,55 @@ function applyResponse(draft: GoalDecompositionDraft): GoalDecomposeApplyRespons
   };
 }
 
+function makeReplanPreview(
+  trigger: ReplanTrigger,
+  options: { baseline?: string; changeId?: string; taskId?: string; title?: string } = {},
+): ReplanPreviewResponse {
+  const change: ReplanChange = {
+    change_id: options.changeId ?? 'c1',
+    action: 'move',
+    task_id: options.taskId ?? 't1',
+    event_id: 'e1',
+    title: options.title ?? '任务一',
+    before: { event_id: 'e1', date: '2026-01-07', start_time: '09:00', end_time: '10:00', due_date: null },
+    after: { date: '2026-01-08', start_time: '09:00', end_time: '10:00', due_date: null },
+    minutes_delta: 0,
+    reason: '调整原因',
+    impact: '顺延一天',
+    date: '2026-01-08',
+    start_time: '09:00',
+    end_time: '10:00',
+  };
+  return {
+    week_start: '2026-01-05',
+    week_end: '2026-01-11',
+    today: '2026-01-06',
+    baseline_version: options.baseline ?? 'b'.repeat(64),
+    trigger,
+    detected: {},
+    changes: [change],
+    preserved: { fixed_events: [], past_dates: ['2026-01-05'], note: '固定日程保持不变' },
+    next_actions: [],
+    summary: { available_minutes: 480, allocated_minutes: 60, reclaimed_minutes: 0, deferred_minutes: 0, overload: false },
+  };
+}
+
+function makeReplanApplyResult(preview: ReplanPreviewResponse): ReplanApplyResult {
+  return {
+    ...preview,
+    applied: {
+      created_events: [],
+      moved_events: [],
+      released_event_ids: [],
+      deferred_tasks: [],
+      kept_task_ids: [],
+      deduplicated_items: [],
+    },
+    deduplicated: false,
+    applied_at: '2026-01-06T00:30:00.000Z',
+  };
+}
+
 describe('goals UI component closed-loop flows', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -436,7 +490,7 @@ describe('goals UI component closed-loop flows', () => {
 
   it('WeeklyPlanModal adjusts allocation time, posts edited items once, and blocks duplicate confirm', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(new Date('2026-01-06T02:00:00.000Z'));
+    vi.setSystemTime(new Date('2026-01-06T00:30:00.000Z'));
     vi.spyOn(v14Api, 'previewWeeklyPlan').mockResolvedValue(makeWeeklyPlan());
     vi.spyOn(api, 'listTasks').mockResolvedValue({ data: [] } as never);
     const applyDeferred = deferred<Awaited<ReturnType<typeof v14Api.applyWeeklyPlan>>>();
@@ -497,7 +551,7 @@ describe('goals UI component closed-loop flows', () => {
 
   it('WeeklyPlanModal blocks confirming after all allocations are removed', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(new Date('2026-01-06T02:00:00.000Z'));
+    vi.setSystemTime(new Date('2026-01-06T00:30:00.000Z'));
     vi.spyOn(v14Api, 'previewWeeklyPlan').mockResolvedValue(makeWeeklyPlan());
     vi.spyOn(api, 'listTasks').mockResolvedValue({ data: [] } as never);
     const applySpy = vi.spyOn(v14Api, 'applyWeeklyPlan');
@@ -523,7 +577,7 @@ describe('goals UI component closed-loop flows', () => {
 
   it('WeeklyPlanModal surfaces 409 conflict and unavailable errors without retrying', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(new Date('2026-01-06T02:00:00.000Z'));
+    vi.setSystemTime(new Date('2026-01-06T00:30:00.000Z'));
     vi.spyOn(v14Api, 'previewWeeklyPlan').mockResolvedValue(makeWeeklyPlan());
     vi.spyOn(api, 'listTasks').mockResolvedValue({ data: [] } as never);
     const applySpy = vi
@@ -560,9 +614,243 @@ describe('goals UI component closed-loop flows', () => {
     expect(unavailableModal.setup.error).toBeNull();
   });
 
+  it('WeeklyPlanModal ignores stale preview responses when requests overlap or the modal closes and reopens', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-01-06T00:30:00.000Z'));
+    const calls: Array<{ input: { week_start?: string }; signal?: AbortSignal; def: ReturnType<typeof deferred<WeeklyPlan>> }> = [];
+    vi.spyOn(v14Api, 'previewWeeklyPlan').mockImplementation((input, signal) => {
+      const def = deferred<WeeklyPlan>();
+      calls.push({ input, signal, def });
+      return def.promise;
+    });
+    vi.spyOn(api, 'listTasks').mockResolvedValue({ data: [] } as never);
+
+    const modal = mountWithSetup(WeeklyPlanModal as never, {
+      show: true,
+      initialWeekStart: '2026-01-05',
+      includePreviousSuggestions: false,
+      seedSuggestions: [],
+    });
+    await flushPromises(2);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.input.week_start).toBe('2026-01-05');
+
+    // 首次预览未返回时切换周：新请求必须发出，旧请求被取消
+    modal.setup.weekStart = '2026-01-12';
+    const second = modal.setup.loadPreview();
+    await flushPromises(1);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.signal?.aborted).toBe(true);
+    expect(calls[1]!.input.week_start).toBe('2026-01-12');
+
+    const stalePlan = { ...makeWeeklyPlan(), id: 'plan-old' };
+    calls[0]!.def.resolve(stalePlan);
+    await flushPromises();
+    expect(modal.setup.plan).toBeNull();
+    expect(modal.setup.loading).toBe(true);
+
+    const freshPlan = { ...makeWeeklyPlan(), id: 'plan-new', week_start: '2026-01-12', week_end: '2026-01-18' };
+    calls[1]!.def.resolve(freshPlan);
+    await second;
+    await flushPromises();
+    expect(modal.setup.plan?.id).toBe('plan-new');
+    expect(modal.setup.loading).toBe(false);
+
+    // 关闭再重开：关闭使在途请求失效，重开发出新请求，关闭前的响应不落盘
+    modal.setup.weekStart = '2026-01-05';
+    const pendingClose = modal.setup.loadPreview();
+    await flushPromises(1);
+    expect(calls).toHaveLength(3);
+    await modal.setProp('show', false);
+    expect(calls[2]!.signal?.aborted).toBe(true);
+    await modal.setProp('show', true);
+    await flushPromises(1);
+    expect(calls).toHaveLength(4);
+    expect(calls[3]!.input.week_start).toBe('2026-01-05');
+
+    const reopenedPlan = { ...makeWeeklyPlan(), id: 'plan-reopened' };
+    calls[3]!.def.resolve(reopenedPlan);
+    await flushPromises();
+    expect(modal.setup.plan?.id).toBe('plan-reopened');
+
+    const closedPlan = { ...makeWeeklyPlan(), id: 'plan-closed' };
+    calls[2]!.def.resolve(closedPlan);
+    await pendingClose;
+    await flushPromises();
+    expect(modal.setup.plan?.id).toBe('plan-reopened');
+    expect(modal.setup.loading).toBe(false);
+  });
+
+  it('WeeklyPlanModal blocks moves into task-scheduled events and today slots that already started', async () => {
+    // 2026-01-06 10:30（UTC+8）
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-01-06T02:30:00.000Z'));
+    const plan = makeWeeklyPlan();
+    plan.summary.fixed_events.push({
+      event_id: 'ev-task',
+      title: '已排任务日程',
+      date: '2026-01-06',
+      start_time: '15:00',
+      end_time: '16:00',
+      all_day: false,
+      task_id: 't9',
+      minutes: 60,
+      fixed: false,
+    });
+    vi.spyOn(v14Api, 'previewWeeklyPlan').mockResolvedValue(plan);
+    vi.spyOn(api, 'listTasks').mockResolvedValue({ data: [] } as never);
+
+    const modal = mountWithSetup(WeeklyPlanModal as never, {
+      show: true,
+      initialWeekStart: '2026-01-05',
+      includePreviousSuggestions: false,
+      seedSuggestions: [],
+    });
+    await flushPromises();
+    expect(modal.setup.plan).toBeTruthy();
+
+    // 与 fixed=false 的已有任务日程重叠：本地拦截，不等到 apply 才 409
+    modal.setup.handleTimeChange('a1', '15:00', '16:00');
+    expect(messageMocks.warning).toHaveBeenCalledWith(expect.stringContaining('已有日程'));
+    expect(messageMocks.warning).toHaveBeenCalledWith(expect.stringContaining('已排任务日程'));
+    let current = unref(modal.setup.allocations) as WeeklyPlanAllocation[];
+    expect(current.find((a) => a.allocation_id === 'a1')).toMatchObject({ start_time: '09:00', end_time: '10:00' });
+
+    // 今天（01-06）已开始的时段（当前 10:30）本地拦截；未来时段放行
+    modal.setup.handleTimeChange('a1', '10:00', '11:00');
+    expect(messageMocks.warning).toHaveBeenCalledWith(expect.stringContaining('今天已开始的时段'));
+    current = unref(modal.setup.allocations) as WeeklyPlanAllocation[];
+    expect(current.find((a) => a.allocation_id === 'a1')).toMatchObject({ start_time: '09:00', end_time: '10:00' });
+
+    modal.setup.handleTimeChange('a1', '11:00', '12:00');
+    current = unref(modal.setup.allocations) as WeeklyPlanAllocation[];
+    expect(current.find((a) => a.allocation_id === 'a1')).toMatchObject({ start_time: '11:00', end_time: '12:00' });
+    expect((unref(modal.setup.validation) as { errors: string[] }).errors).toEqual([]);
+  });
+
+  it('ReplanModal ignores stale preview responses and applies with the current trigger after close/switch', async () => {
+    const calls: Array<{
+      input: { trigger: ReplanTrigger; task_id?: string; week_start?: string };
+      signal?: AbortSignal;
+      def: ReturnType<typeof deferred<ReplanPreviewResponse>>;
+    }> = [];
+    vi.spyOn(v14Api, 'previewReplan').mockImplementation((input, signal) => {
+      const def = deferred<ReplanPreviewResponse>();
+      calls.push({ input, signal, def });
+      return def.promise;
+    });
+    const applySpy = vi.spyOn(v14Api, 'applyReplan').mockImplementation(async (input) => {
+      const preview = makeReplanPreview(input.trigger, { baseline: input.baseline_version, changeId: 'c1' });
+      return makeReplanApplyResult({ ...preview, trigger: input.trigger, baseline_version: input.baseline_version });
+    });
+
+    const modal = mountWithSetup(ReplanModal as never, {
+      show: true,
+      trigger: 'timeout',
+      taskId: 'task-a',
+      weekStart: '2026-01-05',
+      taskTitle: '任务 A',
+    });
+    await flushPromises(2);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.input).toMatchObject({ trigger: 'timeout', task_id: 'task-a' });
+    expect(modal.setup.loading).toBe(true);
+
+    // 请求 A 未返回时关闭弹窗
+    await modal.setProp('show', false);
+    expect(calls[0]!.signal?.aborted).toBe(true);
+    expect(modal.setup.loading).toBe(false);
+
+    // 切换到触发条件 B 和任务 B 重开：每次变化都发出新请求，旧请求被取消
+    await modal.setProp('show', true);
+    await modal.setProp('trigger', 'urgent_insert');
+    await modal.setProp('taskId', 'task-b');
+    await flushPromises(2);
+    expect(calls).toHaveLength(4);
+    expect(calls[0]!.signal?.aborted).toBe(true);
+    expect(calls[1]!.signal?.aborted).toBe(true);
+    expect(calls[2]!.signal?.aborted).toBe(true);
+    expect(calls[3]!.signal?.aborted).toBe(false);
+    expect(calls[3]!.input).toMatchObject({ trigger: 'urgent_insert', task_id: 'task-b' });
+    expect(modal.setup.loading).toBe(true);
+
+    // B 的响应先到，随后 A 的旧响应晚到：旧响应不能覆盖预览
+    const previewB = makeReplanPreview('urgent_insert', { baseline: 'b'.repeat(64), changeId: 'c-b', title: '任务B方案' });
+    calls[3]!.def.resolve(previewB);
+    await flushPromises();
+    expect((unref(modal.setup.preview) as ReplanPreviewResponse).trigger).toBe('urgent_insert');
+    expect((unref(modal.setup.preview) as ReplanPreviewResponse).changes[0]!.title).toBe('任务B方案');
+    expect(modal.setup.loading).toBe(false);
+
+    // A 与中间被取消的请求晚到/失败：均不能落盘
+    const stalePreviewA = makeReplanPreview('timeout', { baseline: 'a'.repeat(64), changeId: 'c-a', title: '任务A旧方案' });
+    calls[0]!.def.resolve(stalePreviewA);
+    calls[1]!.def.reject(new ApiError(500, 'INTERNAL_ERROR', '旧请求失败'));
+    calls[2]!.def.resolve({ ...stalePreviewA, trigger: 'urgent_insert', changes: [] });
+    await flushPromises();
+    expect((unref(modal.setup.preview) as ReplanPreviewResponse).trigger).toBe('urgent_insert');
+    expect((unref(modal.setup.preview) as ReplanPreviewResponse).changes[0]!.title).toBe('任务B方案');
+    expect((unref(modal.setup.preview) as ReplanPreviewResponse).baseline_version).toBe('b'.repeat(64));
+    expect(modal.setup.error).toBeNull();
+    expect(modal.setup.unavailable).toBe(false);
+
+    // 确认应用携带当前触发条件 B 的 trigger / baseline_version / changes
+    await modal.setup.confirmApply();
+    expect(applySpy).toHaveBeenCalledTimes(1);
+    const appliedInput = applySpy.mock.calls[0]![0];
+    expect(appliedInput.trigger).toBe('urgent_insert');
+    expect(appliedInput.baseline_version).toBe('b'.repeat(64));
+    expect(appliedInput.changes).toHaveLength(1);
+    expect(appliedInput.changes[0]).toMatchObject({ change_id: 'c-b', title: '任务B方案' });
+    expect(appliedInput.idempotency_key).toContain('-urgent_insert-');
+    expect(modal.setup.appliedResult).toBeTruthy();
+    await flushPromises();
+    expect(modal.setup.applying).toBe(false);
+  });
+
+  it('ReplanModal keeps re-requesting when trigger changes while the previous preview is still loading', async () => {
+    const calls: Array<{
+      input: { trigger: ReplanTrigger; task_id?: string };
+      signal?: AbortSignal;
+      def: ReturnType<typeof deferred<ReplanPreviewResponse>>;
+    }> = [];
+    vi.spyOn(v14Api, 'previewReplan').mockImplementation((input, signal) => {
+      const def = deferred<ReplanPreviewResponse>();
+      calls.push({ input, signal, def });
+      return def.promise;
+    });
+
+    const modal = mountWithSetup(ReplanModal as never, {
+      show: true,
+      trigger: 'timeout',
+      taskId: 'task-a',
+      weekStart: '2026-01-05',
+    });
+    await flushPromises(2);
+    expect(calls).toHaveLength(1);
+
+    // 首个请求仍在途时直接切换触发条件（弹窗保持打开）
+    await modal.setProp('trigger', 'consecutive_delay');
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.signal?.aborted).toBe(true);
+    expect(calls[1]!.input).toMatchObject({ trigger: 'consecutive_delay', task_id: 'task-a' });
+    expect(modal.setup.loading).toBe(true);
+
+    calls[1]!.def.resolve(makeReplanPreview('consecutive_delay'));
+    await flushPromises();
+    expect((unref(modal.setup.preview) as ReplanPreviewResponse).trigger).toBe('consecutive_delay');
+    expect(modal.setup.loading).toBe(false);
+
+    // 首个请求失败晚到也不能写入错误状态
+    calls[0]!.def.reject(new ApiError(500, 'INTERNAL_ERROR', '旧请求失败'));
+    await flushPromises();
+    expect(modal.setup.error).toBeNull();
+    expect(modal.setup.unavailable).toBe(false);
+  });
+
   it('GoalDecomposeModal ignores stale preview responses after regenerate and close/reopen', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(new Date('2026-01-06T02:00:00.000Z'));
+    vi.setSystemTime(new Date('2026-01-06T00:30:00.000Z'));
     const calls: Array<{
       input: { text: string; week_start?: string };
       signal?: AbortSignal;

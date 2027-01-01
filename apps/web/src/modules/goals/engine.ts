@@ -179,6 +179,12 @@ export function getBusinessToday(nowMs: number = Date.now()): string {
   return formatYmd(shifted.getUTCFullYear(), shifted.getUTCMonth() + 1, shifted.getUTCDate());
 }
 
+/** 业务当前分钟数（UTC+8，00:00 起算），与后端 assertFutureSlot 的 minutesNow 对齐。 */
+export function getBusinessNowMinutes(nowMs: number = Date.now()): number {
+  const shifted = new Date(nowMs + BUSINESS_UTC_OFFSET_MINUTES * 60 * 1000);
+  return shifted.getUTCHours() * 60 + shifted.getUTCMinutes();
+}
+
 // ---------- 目标周期 ----------
 
 export interface GoalPeriodResolution {
@@ -466,6 +472,8 @@ export interface AllocationEditOptions {
   today: string;
   weekStart: string;
   weekEnd: string;
+  /** 当天已开始的时段（UTC+8 当前分钟数）不可再安排，未提供时仅按日期校验。 */
+  nowMinutes?: number;
   fixedEvents?: readonly WeeklyPlanFixedEvent[];
 }
 
@@ -502,11 +510,15 @@ function focusLimitError(
   return null;
 }
 
-/** 摘要里的 fixed_events 同时包含已排任务日程（fixed=false），只有全天或非任务日程才是不可占用/不可重排的固定日程。 */
+/** 摘要里的 fixed_events 同时包含已排任务日程（fixed=false），只有全天或非任务日程才在展示层标为固定日程。 */
 export function isFixedEventBlocking(ev: WeeklyPlanFixedEvent): boolean {
   return ev.fixed !== false;
 }
 
+/**
+ * 冲突校验覆盖预览 fixed_events 中的全部事件（固定日程 + 已有任务日程）：
+ * 服务端 apply 会与当日全部现有 events 判重叠，仅排除 fixed=false 会让前端放行、确认后才 409。
+ */
 export function findFixedEventOverlap(
   fixedEvents: readonly WeeklyPlanFixedEvent[] | undefined,
   date: string,
@@ -518,7 +530,7 @@ export function findFixedEventOverlap(
   const end = parseTimeToMinutes(endTime);
   if (start === null || end === null || end <= start) return null;
   for (const ev of fixedEvents) {
-    if (ev.date !== date || !isFixedEventBlocking(ev)) continue;
+    if (ev.date !== date) continue;
     if (ev.all_day || !ev.start_time || !ev.end_time) return ev;
     const evStart = parseTimeToMinutes(ev.start_time);
     const evEnd = parseTimeToMinutes(ev.end_time);
@@ -530,7 +542,8 @@ export function findFixedEventOverlap(
 
 export function describeFixedEventConflict(ev: WeeklyPlanFixedEvent): string {
   const range = ev.all_day || !ev.start_time || !ev.end_time ? '全天' : `${ev.start_time}-${ev.end_time}`;
-  return `固定日程「${ev.title}」（${ev.date} ${range}）`;
+  const label = isFixedEventBlocking(ev) ? '固定日程' : '已有日程';
+  return `${label}「${ev.title}」（${ev.date} ${range}）`;
 }
 
 export function moveAllocationToDate(
@@ -555,6 +568,16 @@ export function moveAllocationToDate(
   }
   if (target.date === targetDate) {
     return { ok: true, allocations: next, error: null };
+  }
+  if (targetDate === options.today && options.nowMinutes !== undefined) {
+    const targetStart = parseTimeToMinutes(target.start_time);
+    if (targetStart !== null && targetStart < options.nowMinutes) {
+      return {
+        ok: false,
+        allocations: allocations.map((a) => ({ ...a })),
+        error: `不能移动到已开始的时段（当前 ${formatMinutesAsTime(options.nowMinutes)}）`,
+      };
+    }
   }
   target.date = targetDate;
   const focusError = focusLimitError(next, target);
@@ -614,6 +637,13 @@ export function updateAllocationTime(
   }
   if (end <= start) {
     return { ok: false, allocations: next, error: '结束时间必须晚于开始时间' };
+  }
+  if (date === options.today && options.nowMinutes !== undefined && start < options.nowMinutes) {
+    return {
+      ok: false,
+      allocations: allocations.map((a) => ({ ...a })),
+      error: `不能安排到今天已开始的时段（当前 ${formatMinutesAsTime(options.nowMinutes)}）`,
+    };
   }
   if (options.workStart && options.workEnd) {
     const ws = parseTimeToMinutes(options.workStart);
@@ -719,6 +749,7 @@ export function validateWeeklyPlanEdits(
   allocations: readonly WeeklyPlanAllocation[],
   dailyFocus: readonly WeeklyPlanDailyFocus[],
   today: string,
+  nowMinutes?: number,
 ): WeeklyEditValidation {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -756,6 +787,11 @@ export function validateWeeklyPlanEdits(
     if (start === null || end === null || end <= start) {
       errors.push(`「${a.title}」${a.date} 的时间范围无效（${a.start_time}-${a.end_time}）`);
       continue;
+    }
+    if (nowMinutes !== undefined && a.date === today && start < nowMinutes) {
+      errors.push(
+        `「${a.title}」安排在今天已开始的时段（${a.start_time}），请调整到 ${formatMinutesAsTime(nowMinutes)} 之后`,
+      );
     }
     const fixedConflict = findFixedEventOverlap(
       plan.summary.fixed_events,

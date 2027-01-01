@@ -17,6 +17,8 @@ import {
   findFixedEventOverlap,
   formatGoalProgress,
   formatRatePercent,
+  describeFixedEventConflict,
+  getBusinessNowMinutes,
   getBusinessToday,
   getMondayOf,
   getWeekDateList,
@@ -432,9 +434,25 @@ describe('goals v1.4 engine', () => {
     expect(fixedConflict.error).toContain('周会');
     expect(findFixedEventOverlap(fixedEvents, '2026-01-07', '14:30', '15:30')?.event_id).toBe('ev-1');
     expect(findFixedEventOverlap(fixedEvents, '2026-01-07', '13:00', '14:00')).toBeNull();
-    // 已排任务日程（fixed=false）不是固定日程，不阻止同任务换时/已应用后重新预览
+    // 已排任务日程（fixed=false）同样参与冲突校验：服务端 apply 会与当日全部事件判重叠并 409
     const taskEvent = { ...fixedEvents[0]!, event_id: 'ev-2', title: '已排任务', fixed: false, task_id: 't9' };
-    expect(findFixedEventOverlap([taskEvent], '2026-01-07', '14:30', '15:30')).toBeNull();
+    const taskEventConflict = findFixedEventOverlap([taskEvent], '2026-01-07', '14:30', '15:30');
+    expect(taskEventConflict?.event_id).toBe('ev-2');
+    expect(describeFixedEventConflict(taskEvent!)).toContain('已有日程');
+    expect(describeFixedEventConflict(taskEvent!)).toContain('已排任务');
+    expect(describeFixedEventConflict(fixedEvents[0]!)).toContain('固定日程');
+    expect(findFixedEventOverlap([taskEvent], '2026-01-07', '13:00', '14:00')).toBeNull();
+    const taskEventBlocked = updateAllocationTime(
+      allocations,
+      'a1',
+      '2026-01-07',
+      '14:30',
+      '15:30',
+      { ...options, fixedEvents: [taskEvent] },
+    );
+    expect(taskEventBlocked.ok).toBe(false);
+    expect(taskEventBlocked.error).toContain('已有日程');
+    expect(taskEventBlocked.error).toContain('已排任务');
 
     const past = updateAllocationTime(allocations, 'past', '2026-01-05', '09:30', '10:30', options);
     expect(past.ok).toBe(false);
@@ -509,6 +527,92 @@ describe('goals v1.4 engine', () => {
     expect(getBusinessToday(Date.UTC(2026, 0, 5, 15, 59, 59))).toBe('2026-01-05');
     expect(getBusinessToday(Date.UTC(2026, 0, 5, 16, 0, 0))).toBe('2026-01-06');
     expect(getBusinessToday(Date.UTC(2026, 0, 6, 15, 59, 59))).toBe('2026-01-06');
+    expect(getBusinessNowMinutes(Date.UTC(2026, 0, 6, 1, 30, 0))).toBe(9 * 60 + 30);
+    expect(getBusinessNowMinutes(Date.UTC(2026, 0, 5, 16, 5, 0))).toBe(5);
+  });
+
+  it('rejects today slots that already started (UTC+8 nowMinutes) in local validation', () => {
+    const allocations = [
+      makeAllocation({ allocation_id: 'a1', task_id: 't1', date: '2026-01-06', start_time: '09:00', end_time: '10:00', minutes: 60 }),
+      makeAllocation({ allocation_id: 'a2', task_id: 't2', title: '任务二', date: '2026-01-07', start_time: '09:00', end_time: '10:00', minutes: 60, is_focus: false }),
+    ];
+    // 2026-01-06 10:30（UTC+8）
+    const options = {
+      today: '2026-01-06',
+      weekStart: '2026-01-05',
+      weekEnd: '2026-01-11',
+      nowMinutes: 10 * 60 + 30,
+      workStart: '09:00',
+      workEnd: '18:00',
+    };
+    const started = updateAllocationTime(allocations, 'a2', '2026-01-06', '10:00', '11:00', options);
+    expect(started.ok).toBe(false);
+    expect(started.error).toContain('今天已开始的时段');
+    expect(started.allocations.find((a) => a.allocation_id === 'a2')?.date).toBe('2026-01-07');
+
+    const future = updateAllocationTime(allocations, 'a2', '2026-01-06', '11:00', '12:00', options);
+    expect(future.ok).toBe(true);
+    expect(future.allocations.find((a) => a.allocation_id === 'a2')).toMatchObject({
+      date: '2026-01-06',
+      start_time: '11:00',
+      end_time: '12:00',
+    });
+
+    // 未提供 nowMinutes 时保持仅按日期校验（兼容既有调用）
+    const withoutNow = updateAllocationTime(allocations, 'a2', '2026-01-06', '10:00', '11:00', {
+      today: '2026-01-06',
+      weekStart: '2026-01-05',
+      weekEnd: '2026-01-11',
+      workStart: '09:00',
+      workEnd: '18:00',
+    });
+    expect(withoutNow.ok).toBe(true);
+
+    const moving = [
+      makeAllocation({ allocation_id: 'moving', task_id: 't-move', title: '待移动', date: '2026-01-07', start_time: '09:00', end_time: '10:00', is_focus: false }),
+    ];
+    const moveStarted = moveAllocationToDate(moving, 'moving', '2026-01-06', {
+      today: '2026-01-06',
+      weekStart: '2026-01-05',
+      weekEnd: '2026-01-11',
+      nowMinutes: 10 * 60 + 30,
+    });
+    expect(moveStarted.ok).toBe(false);
+    expect(moveStarted.error).toContain('已开始的时段');
+    const moveFuture = moveAllocationToDate(moving, 'moving', '2026-01-06', {
+      today: '2026-01-06',
+      weekStart: '2026-01-05',
+      weekEnd: '2026-01-11',
+      nowMinutes: 8 * 60,
+    });
+    expect(moveFuture.ok).toBe(true);
+
+    const focus = deriveDailyFocusFromAllocations(allocations, getWeekDateList('2026-01-05'));
+    const validation = validateWeeklyPlanEdits(makePlan(allocations), allocations, focus, '2026-01-06', 10 * 60 + 30);
+    expect(validation.errors.some((e) => e.includes('今天已开始的时段'))).toBe(true);
+    const validationAtNine = validateWeeklyPlanEdits(makePlan(allocations), allocations, focus, '2026-01-06', 9 * 60);
+    expect(validationAtNine.errors).toEqual([]);
+  });
+
+  it('validates task-scheduled events (fixed=false) as occupied slots before apply', () => {
+    const allocations = [
+      makeAllocation({ allocation_id: 'a1', title: '冲突任务', task_id: 't1', date: '2026-01-07', start_time: '14:00', end_time: '15:00' }),
+      makeAllocation({ allocation_id: 'a2', title: '其他任务', task_id: 't2', date: '2026-01-07', start_time: '14:30', end_time: '15:30', is_focus: false }),
+    ];
+    const plan = makePlan(allocations);
+    plan.summary.fixed_events = [
+      { event_id: 'ev-task', title: '已排任务日程', date: '2026-01-07', start_time: '14:00', end_time: '15:00', all_day: false, task_id: 't9', minutes: 60, fixed: false },
+    ];
+    const focus = deriveDailyFocusFromAllocations(allocations, getWeekDateList(plan.week_start));
+    const validation = validateWeeklyPlanEdits(plan, allocations, focus, '2026-01-06');
+    expect(validation.errors.some((e) => e.includes('冲突任务') && e.includes('已有日程') && e.includes('已排任务日程'))).toBe(true);
+
+    // 非重叠时段放行
+    const okAllocations = [
+      makeAllocation({ allocation_id: 'b1', title: '后续任务', task_id: 't3', date: '2026-01-07', start_time: '15:00', end_time: '16:00' }),
+    ];
+    const okValidation = validateWeeklyPlanEdits(makePlan(okAllocations), okAllocations, [], '2026-01-06');
+    expect(okValidation.errors).toEqual([]);
   });
 
   it('builds deterministic replan apply input with baseline and trigger', () => {
@@ -735,6 +839,26 @@ describe('goals v1.4 api adapter', () => {
     const call = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(call[0]).toBe('/api/goals/decompose/preview');
     expect(call[1].signal).toBe(controller.signal);
+  });
+
+  it('forwards abort signal to weekly plan and replan preview requests', async () => {
+    const controller = new AbortController();
+    const fetchMock = vi.fn(async () => jsonResponse({ data: { id: 'plan-1' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    await v14Api.previewWeeklyPlan({ week_start: '2026-01-05' }, controller.signal);
+    let call = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(call[0]).toBe(V14_ENDPOINTS.weeklyPlanPreview);
+    expect(call[1].signal).toBe(controller.signal);
+
+    await v14Api.previewReplan({ trigger: 'timeout' }, controller.signal);
+    call = fetchMock.mock.calls[1] as unknown as [string, RequestInit];
+    expect(call[0]).toBe('/api/weekly-plans/replan/preview');
+    expect(call[1].signal).toBe(controller.signal);
+
+    // 不传 signal 时不带该字段
+    await v14Api.previewReplan({ trigger: 'timeout' });
+    call = fetchMock.mock.calls[2] as unknown as [string, RequestInit];
+    expect(call[1].signal).toBeUndefined();
   });
 
   it('builds goal detail, milestone and link endpoints with encoded ids', async () => {

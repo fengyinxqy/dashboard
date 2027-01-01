@@ -34,6 +34,7 @@ const MIGRATIONS: Migration[] = [
       );
     },
   },
+  { version: 13, file: '011_v14_goals_weekly_plans.sql' },
 ];
 
 /**

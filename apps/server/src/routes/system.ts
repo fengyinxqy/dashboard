@@ -44,6 +44,13 @@ const REPLACE_ONLY_TABLES: Array<{ table: string; label: string }> = [
   { table: 'daily_reviews', label: '每日复盘' },
   { table: 'schedule_suggestions', label: '日程建议' },
   { table: 'weekly_reports', label: '周报' },
+  { table: 'goals', label: '目标' },
+  { table: 'goal_milestones', label: '目标里程碑' },
+  { table: 'goal_links', label: '目标关联' },
+  { table: 'task_dependencies', label: '任务依赖' },
+  { table: 'weekly_plans', label: '周计划' },
+  { table: 'weekly_plan_applications', label: '周计划应用记录' },
+  { table: 'goal_decomposition_applications', label: '目标拆解应用记录' },
 ];
 
 export function registerSystemRoutes(app: FastifyInstance, ctx: AppContext): void {

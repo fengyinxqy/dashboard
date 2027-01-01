@@ -513,34 +513,40 @@ export async function computeGoalInsights(
     },
   };
 
-  // ---------- 目标列表 ----------
-  const goalProgressList = await listGoals(db, { limit: 500, offset: 0 });
+  // ---------- 目标列表（查询时过滤归档并读完全部分页，避免 500 条静默截断） ----------
   const goalItems: GoalInsightGoalItem[] = [];
-  for (const item of goalProgressList.items) {
-    if (item.status === 'archived') continue;
-    const goal = goalById.get(item.id);
-    if (!goal) continue;
-    const taskIds = (linksByGoal.get(goal.id) ?? [])
-      .filter((link) => link.target_type === 'task')
-      .map((link) => link.target_id);
-    const taskIdSet = new Set(taskIds);
-    const goalCoreMs = unionMs(
-      clipIntervals(focusRows, windowStartMs, windowEndMs, (row) =>
-        row.task_id !== null && taskIdSet.has(row.task_id),
-      ),
-    );
-    goalItems.push({
-      goal_id: item.id,
-      title: item.title,
-      status: item.status as GoalStatus,
-      period_type: item.period_type,
-      period_start: item.period_start,
-      period_end: item.period_end,
-      effective_deadline: item.effective_deadline,
-      progress_percent: item.progress_percent,
-      invested_minutes: item.invested_minutes,
-      core_focus_minutes: roundTo(goalCoreMs / 60_000, 1),
-    });
+  const pageSize = 500;
+  let pageOffset = 0;
+  while (true) {
+    const page = await listGoals(db, { exclude_archived: true, limit: pageSize, offset: pageOffset });
+    for (const item of page.items) {
+      if (item.status === 'archived') continue;
+      const goal = goalById.get(item.id);
+      if (!goal) continue;
+      const taskIds = (linksByGoal.get(goal.id) ?? [])
+        .filter((link) => link.target_type === 'task')
+        .map((link) => link.target_id);
+      const taskIdSet = new Set(taskIds);
+      const goalCoreMs = unionMs(
+        clipIntervals(focusRows, windowStartMs, windowEndMs, (row) =>
+          row.task_id !== null && taskIdSet.has(row.task_id),
+        ),
+      );
+      goalItems.push({
+        goal_id: item.id,
+        title: item.title,
+        status: item.status as GoalStatus,
+        period_type: item.period_type,
+        period_start: item.period_start,
+        period_end: item.period_end,
+        effective_deadline: item.effective_deadline,
+        progress_percent: item.progress_percent,
+        invested_minutes: item.invested_minutes,
+        core_focus_minutes: roundTo(goalCoreMs / 60_000, 1),
+      });
+    }
+    pageOffset += page.items.length;
+    if (page.items.length < pageSize || pageOffset >= page.total) break;
   }
   goalItems.sort(
     (a, b) => compareDates(a.effective_deadline, b.effective_deadline) || a.goal_id.localeCompare(b.goal_id),

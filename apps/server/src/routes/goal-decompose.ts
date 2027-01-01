@@ -19,9 +19,17 @@ export function registerGoalDecomposeRoutes(app: FastifyInstance, ctx: AppContex
   app.post('/api/goals/decompose/preview', async (request) => {
     const body = parseOrThrow(goalDecomposePreviewSchema, request.body ?? {});
     const userId = resolveDashboardUserId(request.headers);
-    const channel = body.use_ai === false ? null : await resolveChannel(ctx, userId);
+    let channel: WeeklyAiChannel | null = null;
+    let channelError: unknown;
+    if (body.use_ai !== false) {
+      try {
+        channel = await resolveChannel(ctx, userId);
+      } catch (error) {
+        channelError = error;
+      }
+    }
     return {
-      data: await previewGoalDecomposition(db, body, { nowMs: nowMs(), channel }),
+      data: await previewGoalDecomposition(db, body, { nowMs: nowMs(), channel, channelError }),
     };
   });
 

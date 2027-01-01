@@ -658,13 +658,15 @@ export const replanApplyChangeSchema = z
 
 export type ReplanApplyChange = z.infer<typeof replanApplyChangeSchema>;
 
+export const REPLAN_MAX_CHANGES = 100;
+
 export const replanApplySchema = z
   .object({
     week_start: dateSchema.optional(),
     trigger: replanTriggerSchema,
     baseline_version: z.string().regex(/^[a-f0-9]{64}$/, 'baseline_version 格式非法'),
     idempotency_key: z.string().trim().min(1).max(128),
-    changes: z.array(replanApplyChangeSchema).max(100),
+    changes: z.array(replanApplyChangeSchema).max(REPLAN_MAX_CHANGES),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -1022,7 +1024,16 @@ export const goalDecompositionDraftSchema = z
       milestoneIds.add(milestone.temp_id);
     }
     for (const task of value.tasks) {
+      const seenDeps = new Set<string>();
       for (const dep of task.depends_on) {
+        if (seenDeps.has(dep)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['tasks'],
+            message: `任务 ${task.temp_id} 存在重复的前置依赖 ${dep}`,
+          });
+        }
+        seenDeps.add(dep);
         if (dep === task.temp_id) {
           ctx.addIssue({
             code: z.ZodIssueCode.custom,

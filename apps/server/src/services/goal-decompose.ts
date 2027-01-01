@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import {
   DECOMPOSE_DEFAULT_TASK_MINUTES,
+  GOAL_CUSTOM_VALUE_MAX,
   INSIGHTS_OFFSET_MINUTES,
+  dateSchema,
   goalDecompositionDraftSchema,
   resolveGoalPeriod,
   validateDeadlineInPeriod,
@@ -171,8 +173,15 @@ function detectCustomMetric(text: string): { target: number; unit: string } | nu
   );
   if (!match) return null;
   const target = Number(match[1]);
-  if (!Number.isFinite(target) || target <= 0) return null;
+  // 复用共享契约的数值上限，超出范围的数值不进入 custom_value 模式，避免本地草稿无法确认
+  if (!Number.isFinite(target) || target <= 0 || target > GOAL_CUSTOM_VALUE_MAX) return null;
   return { target, unit: match[2] ?? '' };
+}
+
+/** 复用共享日期契约：只接受合法日历日期，模型/文本中的非法日期不进入草稿 */
+function parseDraftDate(value: string): string | null {
+  const parsed = dateSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
 }
 
 function buildLocalDraft(
@@ -215,12 +224,13 @@ function buildLocalDraft(
     const delegatable = isDelegatableLine(segment);
     let dueDate: string | null;
     const explicitDate = segment.match(/(20\d{2}-\d{2}-\d{2})/);
-    if (explicitDate) {
-      dueDate = explicitDate[1]! < period.period_start
+    const validExplicitDate = explicitDate?.[1] ? parseDraftDate(explicitDate[1]) : null;
+    if (validExplicitDate) {
+      dueDate = validExplicitDate < period.period_start
         ? period.period_start
-        : explicitDate[1]! > lastDueBoundary
+        : validExplicitDate > lastDueBoundary
           ? lastDueBoundary
-          : explicitDate[1]!;
+          : validExplicitDate;
     } else {
       const offset = Math.round(((index + 1) / limitedTitles.length) * (totalDays - 1));
       dueDate = addDays(period.period_start, offset);
@@ -392,6 +402,33 @@ function extractCompletionDraft(raw: unknown): unknown {
   return raw;
 }
 
+/**
+ * 周期被用户覆盖后，把模型给出的日期迁移到目标周期内。
+ * 落在目标周期内的日期原样保留；落在模型自身周期内的按相对位置等比映射；
+ * 两者都不在（例如模型给出了与自身周期无关的年份）则无法合理修正，返回 null 触发降级。
+ */
+function remapDraftDate(
+  value: string | null,
+  source: { start: string; end: string },
+  target: { start: string; end: string },
+): { ok: true; date: string | null } | { ok: false } {
+  if (value === null) return { ok: true, date: null };
+  if (compareDates(value, target.start) >= 0 && compareDates(value, target.end) <= 0) {
+    return { ok: true, date: value };
+  }
+  if (compareDates(value, source.start) < 0 || compareDates(value, source.end) > 0) {
+    return { ok: false };
+  }
+  const sourceSpan = daysBetween(source.start, source.end);
+  const targetSpan = daysBetween(target.start, target.end);
+  const position = sourceSpan <= 0 ? 0 : daysBetween(source.start, value) / sourceSpan;
+  const offset = Math.round(position * Math.max(targetSpan, 0));
+  let date = addDays(target.start, offset);
+  if (compareDates(date, target.start) < 0) date = target.start;
+  if (compareDates(date, target.end) > 0) date = target.end;
+  return { ok: true, date };
+}
+
 function normalizeAiDraft(
   candidate: unknown,
   period: ResolvedDecomposePeriod,
@@ -406,6 +443,37 @@ function normalizeAiDraft(
   }
   // 强制用户输入的周期/优先级/首周边界覆盖模型输出
   const draft = parsed.data;
+  const sourcePeriod = { start: draft.goal.period_start, end: draft.goal.period_end };
+  const targetPeriod = { start: period.period_start, end: period.period_end };
+  const issues: string[] = [];
+
+  const tasks: GoalDecompositionDraft['tasks'] = [];
+  for (const task of draft.tasks) {
+    const remapped = remapDraftDate(task.due_date, sourcePeriod, targetPeriod);
+    if (!remapped.ok) {
+      issues.push(`任务「${task.title}」的截止日期 ${task.due_date} 超出可迁移范围`);
+      continue;
+    }
+    tasks.push({ ...task, due_date: remapped.date });
+  }
+  const milestones: GoalDecompositionDraft['milestones'] = [];
+  for (const milestone of draft.milestones) {
+    const remapped = remapDraftDate(milestone.due_date, sourcePeriod, targetPeriod);
+    if (!remapped.ok) {
+      issues.push(`里程碑「${milestone.title}」的日期 ${milestone.due_date} 超出可迁移范围`);
+      continue;
+    }
+    milestones.push({ ...milestone, due_date: remapped.date });
+  }
+  if (issues.length > 0) return { ok: false, issues: issues.slice(0, 3) };
+
+  const items = draft.first_week_plan.items.filter(
+    (item) => compareDates(item.date, period.week_start) >= 0 && compareDates(item.date, period.week_end) <= 0,
+  );
+  // 首周标记必须与最终首周条目一致，避免任务被标为首周却没有任何安排（或反之）
+  const firstWeekIds = new Set(items.map((item) => item.temp_id));
+  const syncedTasks = tasks.map((task) => ({ ...task, first_week: firstWeekIds.has(task.temp_id) }));
+
   const forced = {
     ...draft,
     goal: {
@@ -416,19 +484,16 @@ function normalizeAiDraft(
       deadline: period.deadline,
       priority: period.priority,
     },
+    milestones,
+    tasks: syncedTasks,
     first_week_plan: {
       ...draft.first_week_plan,
       week_start: period.week_start,
       week_end: period.week_end,
-      items: draft.first_week_plan.items.filter(
-        (item) => compareDates(item.date, period.week_start) >= 0 && compareDates(item.date, period.week_end) <= 0,
-      ),
+      items,
+      total_minutes: items.reduce((sum, item) => sum + item.suggested_minutes, 0),
     },
   };
-  forced.first_week_plan.total_minutes = forced.first_week_plan.items.reduce(
-    (sum, item) => sum + item.suggested_minutes,
-    0,
-  );
   const reparsed = goalDecompositionDraftSchema.safeParse(forced);
   if (!reparsed.success) {
     return {
@@ -464,7 +529,7 @@ async function runAiCompletion(
 export async function previewGoalDecomposition(
   db: Db,
   input: GoalDecomposePreviewInput,
-  options: { nowMs?: number; channel?: WeeklyAiChannel | null } = {},
+  options: { nowMs?: number; channel?: WeeklyAiChannel | null; channelError?: unknown } = {},
 ): Promise<GoalDecomposePreviewResponse> {
   void db;
   const nowMs = options.nowMs ?? Date.now();
@@ -480,6 +545,19 @@ export async function previewGoalDecomposition(
       ai: { requested: false, status: 'not_requested', message: null },
       draft: localDraft,
       warnings: ['本地规则拆解基于文本行与关键字生成，请在应用前编辑确认。'],
+    };
+  }
+  // 通道解析（授权/密文解密）失败不能把整次预览打成 500，按 AI 不可用安全回退
+  if (options.channelError !== undefined) {
+    return {
+      method: 'fallback',
+      ai: {
+        requested: true,
+        status: 'fallback',
+        message: `${describeWeeklyAiChannelError(options.channelError, AI_TIMEOUT_MS)}已回退本地规则拆解。`,
+      },
+      draft: localDraft,
+      warnings: ['AI 通道解析失败，已回退本地规则拆解，请在应用前编辑确认。'],
     };
   }
   if (!channel) {
@@ -684,7 +762,16 @@ export async function applyGoalDecomposition(
 
       const dependencyPairs: Array<{ task_id: string; depends_on_task_id: string }> = [];
       for (const task of createdTasks) {
+        // 依赖边按 (task, depends_on) 去重，保证响应与库中实际写入的边一一对应
+        const seenDeps = new Set<string>();
+        const uniqueDeps: string[] = [];
         for (const depTempId of task.dependsOnTemp) {
+          if (seenDeps.has(depTempId)) continue;
+          seenDeps.add(depTempId);
+          uniqueDeps.push(depTempId);
+        }
+        task.dependsOnTemp = uniqueDeps;
+        for (const depTempId of uniqueDeps) {
           const depTaskId = tempToTaskId.get(depTempId);
           if (!depTaskId) throw AppError.badRequest(`任务依赖不存在：${depTempId}`);
           await tx

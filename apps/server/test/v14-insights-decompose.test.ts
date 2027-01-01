@@ -552,9 +552,44 @@ describe('v1.4 自然语言拆解与预览/应用', () => {
     });
     expect(forced.body.data.draft.first_week_plan.week_start).toBe('2026-04-06');
     expect(forced.body.data.draft.first_week_plan.week_end).toBe('2026-04-12');
-    // 原首周条目日期都在 3 月，超出 4 月首周被过滤
+    // 原首周条目日期都在 3 月，超出 4 月首周被过滤，且任务 first_week 同步置 false、日期映射到 4 月
     expect(forced.body.data.draft.first_week_plan.items).toEqual([]);
     expect(forced.body.data.draft.first_week_plan.total_minutes).toBe(0);
+    expect(forced.body.data.draft.tasks.every((t: any) => t.first_week === false)).toBe(true);
+    for (const m of forced.body.data.draft.milestones) {
+      if (m.due_date) {
+        expect(m.due_date >= '2026-04-01' && m.due_date <= '2026-04-30').toBe(true);
+      }
+    }
+    for (const t of forced.body.data.draft.tasks) {
+      if (t.due_date) {
+        expect(t.due_date >= '2026-04-01' && t.due_date <= '2026-04-30').toBe(true);
+      }
+    }
+    // 周期覆盖后草稿仍可直接应用
+    const appliedForced = await apiCall(env.app, 'POST', '/api/goals/decompose/apply', {
+      draft: forced.body.data.draft,
+      idempotency_key: 'forced-april-apply',
+    });
+    expect(appliedForced.status).toBe(200);
+
+    // 2b) AI 返回与自身周期无关的越界日期，无法合理修正时安全降级本地草稿
+    const outOfRangeAiDraft: GoalDecompositionDraft = {
+      ...aiDraft,
+      milestones: aiDraft.milestones.map((m, idx) => (idx === 0 ? { ...m, due_date: '2025-01-01' } : m)),
+    };
+    responder = () => outOfRangeAiDraft;
+    const degradedOutOfRange = await apiCall(env.app, 'POST', '/api/goals/decompose/preview', {
+      text: SAMPLE_TEXT,
+      use_ai: true,
+      period_type: 'month',
+      period_start: '2026-04-01',
+      priority: 'low',
+      week_start: '2026-04-06',
+    });
+    expect(degradedOutOfRange.status).toBe(200);
+    expect(degradedOutOfRange.body.data.method).toBe('fallback');
+    expect(degradedOutOfRange.body.data.ai.status).toBe('fallback');
 
     // 3) 模型抛错 → 回退本地
     responder = () => {
@@ -786,5 +821,105 @@ describe('v1.4 自然语言拆解与预览/应用', () => {
 
     const row = await env.db.prepare<{ count: number }>('SELECT COUNT(*) AS count FROM goals').get();
     expect(row?.count).toBe(0);
+  });
+
+  it('通道解析异常安全回退本地草稿，非法日期与超大目标值本地草稿可直接应用，非法参数仍 400', async () => {
+    const throwingEnv = await createV14Env({
+      nowMs: V14_NOW_MS,
+      weeklyAiChannelResolver: async () => {
+        throw new Error('decrypt channel config failed');
+      },
+    });
+    try {
+      const pv = await apiCall(throwingEnv.app, 'POST', '/api/goals/decompose/preview', {
+        text: SAMPLE_TEXT,
+        use_ai: true,
+        week_start: V14_WEEK_START,
+      });
+      expect(pv.status).toBe(200);
+      expect(pv.body.data.method).toBe('fallback');
+      expect(pv.body.data.ai.status).toBe('fallback');
+      const applied = await apiCall(throwingEnv.app, 'POST', '/api/goals/decompose/apply', {
+        draft: pv.body.data.draft,
+        idempotency_key: 'resolver-fallback-apply',
+      });
+      expect(applied.status).toBe(200);
+    } finally {
+      await throwingEnv.cleanup();
+    }
+
+    // 2026-02-30 与 1000000000001 页本地草稿均可直接原样确认
+    env = await createV14Env();
+    for (const [key, text] of [
+      ['bad-date', '2026-02-30 完成发布\n- 整理上线清单'],
+      ['huge-num', '年度阅读计划：完成 1000000000001 页'],
+    ] as const) {
+      const pv = await apiCall(env.app, 'POST', '/api/goals/decompose/preview', {
+        text,
+        use_ai: false,
+        period_type: 'year',
+        period_start: '2026-01-01',
+        week_start: V14_WEEK_START,
+      });
+      expect(pv.status).toBe(200);
+      const apply = await apiCall(env.app, 'POST', '/api/goals/decompose/apply', {
+        draft: pv.body.data.draft,
+        idempotency_key: `local-${key}`,
+      });
+      expect(apply.status).toBe(200);
+    }
+
+    // 正常参数错误仍返回 400
+    const badParam = await apiCall(env.app, 'POST', '/api/goals/decompose/preview', {
+      text: SAMPLE_TEXT,
+      period_type: 'year',
+      period_start: '2026-02-30',
+    });
+    expect(badParam.status).toBe(400);
+  });
+
+  it('拆解重复依赖：HTTP 共享校验拒绝重复值，直接服务调用去重保证返回与落库一致', async () => {
+    env = await createV14Env();
+    const pv = await apiCall(env.app, 'POST', '/api/goals/decompose/preview', {
+      text: SAMPLE_TEXT,
+      use_ai: false,
+      week_start: V14_WEEK_START,
+    });
+    const draft = pv.body.data.draft as GoalDecompositionDraft;
+    const dupDraft: GoalDecompositionDraft = {
+      ...draft,
+      tasks: draft.tasks.map((task, index) =>
+        index === 1 ? { ...task, depends_on: [draft.tasks[0]!.temp_id, draft.tasks[0]!.temp_id] } : task,
+      ),
+    };
+    const rejected = await apiCall(env.app, 'POST', '/api/goals/decompose/apply', {
+      draft: dupDraft,
+    });
+    expect(rejected.status).toBe(400);
+
+    // 直接调用服务也会去重，响应边数与数据库一致
+    const direct = await applyGoalDecomposition(env.db, { draft: dupDraft, idempotency_key: 'dup-dep-direct' }, V14_NOW_MS);
+    const dbDeps = await env.db.prepare('SELECT task_id, depends_on_task_id FROM task_dependencies').all();
+    expect(direct.dependencies).toHaveLength(dbDeps.length);
+    const secondTask = direct.tasks[1]!;
+    expect(new Set(secondTask.depends_on_task_ids).size).toBe(secondTask.depends_on_task_ids.length);
+  });
+
+  it('目标洞察：501 个未归档窗口内到期目标跨页读取不截断，goals.length 与 goals_due 一致', async () => {
+    env = await createV14Env();
+    await seedGoal(env.db, { id: 'arch-1', status: 'archived', deadline: '2026-03-10' });
+    await seedGoal(env.db, { id: 'arch-2', status: 'archived', deadline: '2026-03-10' });
+    for (let i = 1; i <= 501; i += 1) {
+      await seedGoal(env.db, {
+        id: `g-page-${String(i).padStart(4, '0')}`,
+        title: `分页目标 ${i}`,
+        deadline: '2026-03-10',
+      });
+    }
+    const res = await apiCall(env.app, 'GET', '/api/insights/goals?period=this_week');
+    expect(res.status).toBe(200);
+    expect(res.body.data.metrics.goal_completion.goals_due).toBe(501);
+    expect(res.body.data.goals).toHaveLength(501);
+    expect(res.body.data.goals.every((g: any) => g.status !== 'archived')).toBe(true);
   });
 });

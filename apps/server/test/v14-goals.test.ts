@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -6,6 +6,7 @@ import { V14_STORAGE_TABLES } from '@dashboard/shared';
 import { buildApp } from '../src/app';
 import { createSqliteDb, openDb } from '../src/db';
 import { runMigrations } from '../src/db/migrate';
+import { addGoalLink, archiveGoal, pauseGoal, updateGoal } from '../src/services/goals';
 import {
   apiCall,
   createV14Env,
@@ -392,6 +393,121 @@ describe('v1.4 目标数据服务', () => {
     expect(imported.body.error.code).toBe('CONFLICT');
     const goals = await env.db.prepare<{ count: number }>('SELECT COUNT(*) AS count FROM goals').get();
     expect(goals?.count).toBe(1);
+  });
+
+  it('并发 archive 与 pause 保证归档不可逆，不出现 paused 且 archived_at 非空', async () => {
+    const goal = (
+      await apiCall(env.app, 'POST', '/api/goals', {
+        title: '并发状态流转目标',
+        period_type: 'month',
+        period_start: '2026-03-01',
+      })
+    ).body.data;
+
+    const results = await Promise.allSettled([
+      archiveGoal(env.db, goal.id, V14_NOW_MS),
+      pauseGoal(env.db, goal.id, V14_NOW_MS + 1000),
+    ]);
+    const archiveResult = results[0]!;
+    const pauseResult = results[1]!;
+    expect(archiveResult.status).toBe('fulfilled');
+    if (pauseResult.status === 'rejected') {
+      expect(pauseResult.reason).toMatchObject({ code: 'CONFLICT', statusCode: 409 });
+    }
+    const row = await env.db
+      .prepare<{ status: string; archived_at: string | null }>('SELECT status, archived_at FROM goals WHERE id = ?')
+      .get(goal.id);
+    expect(row?.status).toBe('archived');
+    expect(row?.archived_at).not.toBeNull();
+  });
+
+  it('并发 PATCH 独立字段不丢失标题或优先级更新', async () => {
+    const goal = (
+      await apiCall(env.app, 'POST', '/api/goals', {
+        title: '原始标题',
+        priority: 'medium',
+        period_type: 'month',
+        period_start: '2026-03-01',
+      })
+    ).body.data;
+
+    const [r1, r2] = await Promise.all([
+      updateGoal(env.db, goal.id, { title: '新标题' }, V14_NOW_MS),
+      updateGoal(env.db, goal.id, { priority: 'high' }, V14_NOW_MS + 1000),
+    ]);
+    expect(r1.id).toBe(goal.id);
+    expect(r2.id).toBe(goal.id);
+
+    const latest = (await apiCall(env.app, 'GET', `/api/goals/${goal.id}`)).body.data;
+    expect(latest.title).toBe('新标题');
+    expect(latest.priority).toBe('high');
+  });
+
+  it('并发 addGoalLink 同目标幂等成功，跨目标恰好一个成功一个 409', async () => {
+    const g1 = (
+      await apiCall(env.app, 'POST', '/api/goals', {
+        title: '目标一',
+        period_type: 'month',
+        period_start: '2026-03-01',
+      })
+    ).body.data;
+    const g2 = (
+      await apiCall(env.app, 'POST', '/api/goals', {
+        title: '目标二',
+        period_type: 'month',
+        period_start: '2026-03-01',
+      })
+    ).body.data;
+    await seedTask(env.db, { id: 't-same', title: '同目标并发任务' });
+    await seedTask(env.db, { id: 't-cross', title: '跨目标并发任务' });
+
+    const sameResults = await Promise.all([
+      addGoalLink(env.db, g1.id, { target_type: 'task', target_id: 't-same' }, V14_NOW_MS),
+      addGoalLink(env.db, g1.id, { target_type: 'task', target_id: 't-same' }, V14_NOW_MS),
+    ]);
+    expect(sameResults[0]!.links).toHaveLength(1);
+    expect(sameResults[1]!.links).toHaveLength(1);
+    const sameRows = await env.db
+      .prepare<{ id: string }>('SELECT id FROM goal_links WHERE target_id = ?')
+      .all('t-same');
+    expect(sameRows).toHaveLength(1);
+
+    const crossResults = await Promise.allSettled([
+      addGoalLink(env.db, g1.id, { target_type: 'task', target_id: 't-cross' }, V14_NOW_MS),
+      addGoalLink(env.db, g2.id, { target_type: 'task', target_id: 't-cross' }, V14_NOW_MS),
+    ]);
+    expect(crossResults.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect(crossResults.filter((r) => r.status === 'rejected')).toMatchObject([
+      { reason: { code: 'CONFLICT', statusCode: 409 } },
+    ]);
+  });
+
+  it('自定义进度大整数 16777217 精确往返且迁移 DDL 使用双精度而非单精度 REAL', async () => {
+    const created = await apiCall(env.app, 'POST', '/api/goals', {
+      title: '高精度数值目标',
+      period_type: 'month',
+      period_start: '2026-03-01',
+      progress_mode: 'custom_value',
+      custom_value: 16_777_217,
+      custom_target: 1_000_000_000_000,
+      custom_unit: '次',
+    });
+    expect(created.status).toBe(201);
+    expect(created.body.data.custom_value).toBe(16_777_217);
+    expect(created.body.data.custom_target).toBe(1_000_000_000_000);
+
+    const fetched = await apiCall(env.app, 'GET', `/api/goals/${created.body.data.id}`);
+    expect(fetched.status).toBe(200);
+    expect(fetched.body.data.custom_value).toBe(16_777_217);
+    expect(fetched.body.data.custom_target).toBe(1_000_000_000_000);
+
+    const migrationSql = readFileSync(
+      new URL('../src/migrations/011_v14_goals_weekly_plans.sql', import.meta.url),
+      'utf8',
+    );
+    expect(migrationSql).not.toMatch(/\bREAL\b/i);
+    expect(migrationSql).toMatch(/custom_value\s+DOUBLE PRECISION/i);
+    expect(migrationSql).toMatch(/custom_target\s+DOUBLE PRECISION/i);
   });
 });
 

@@ -589,11 +589,17 @@ export async function createGoal(
       seenLinks.add(key);
       await validateTargetForLink(tx, link.target_type, link.target_id);
       await assertTargetNotLinkedElsewhere(tx, link.target_type, link.target_id, goalId);
-      await tx
+      const inserted = await tx
         .prepare(
-          `INSERT INTO goal_links (id, goal_id, target_type, target_id, created_at) VALUES (?, ?, ?, ?, ?)`,
+          `INSERT OR IGNORE INTO goal_links (id, goal_id, target_type, target_id, created_at) VALUES (?, ?, ?, ?, ?)`,
         )
         .run(randomUUID(), goalId, link.target_type, link.target_id, stamp);
+      if (inserted.changes === 0) {
+        const relation = await assertTargetNotLinkedElsewhere(tx, link.target_type, link.target_id, goalId);
+        if (relation !== 'same') {
+          throw AppError.conflict('目标关联状态已变化，请重试');
+        }
+      }
     }
     const row = await requireGoalRow(tx, goalId);
     const [view] = await buildGoalViews(tx, [row]);
@@ -612,6 +618,7 @@ export async function getGoalDetail(db: Db, id: string): Promise<GoalDetail> {
 
 export interface GoalListFilters {
   status?: GoalStatus;
+  exclude_archived?: boolean;
   period_type?: GoalPeriodType;
   priority?: GoalPriority;
   q?: string;
@@ -628,6 +635,9 @@ export async function listGoals(
   if (filters.status) {
     where.push('status = @status');
     params.status = filters.status;
+  }
+  if (filters.exclude_archived) {
+    where.push("status <> 'archived'");
   }
   if (filters.period_type) {
     where.push('period_type = @period_type');
@@ -684,123 +694,156 @@ function resolveUpdatePeriod(existing: GoalRow, input: GoalUpdateInput): { perio
   return { period_start: resolved.period_start, period_end: resolved.period_end };
 }
 
+/** 在事务内锁定并重读目标行：PostgreSQL 使用行锁 FOR UPDATE，SQLite 依赖事务串行队列 */
+async function lockGoalRow(tx: Db, id: string): Promise<GoalRow> {
+  const sql =
+    tx.dialect === 'postgres'
+      ? 'SELECT * FROM goals WHERE id = ? FOR UPDATE'
+      : 'SELECT * FROM goals WHERE id = ?';
+  const row = await tx.prepare<GoalRow>(sql).get(id);
+  if (!row) throw AppError.notFound('目标');
+  return row;
+}
+
 export async function updateGoal(
   db: Db,
   id: string,
   input: GoalUpdateInput,
   nowMs: number = Date.now(),
 ): Promise<GoalDetail> {
-  const existing = await requireGoalRow(db, id);
-  if (existing.status === 'archived') throw AppError.conflict('已归档的目标不可编辑，请先恢复或新建目标');
-  const period = resolveUpdatePeriod(existing, input);
-  const deadline = input.deadline !== undefined ? input.deadline : existing.deadline;
-  const deadlineError = validateDeadlineInPeriod({
-    period_start: period.period_start,
-    period_end: period.period_end,
-    deadline,
-  });
-  if (deadlineError) throw AppError.badRequest(deadlineError);
-
-  const progressMode = input.progress_mode ?? existing.progress_mode;
-  let customValue = input.custom_value !== undefined ? input.custom_value : existing.custom_value;
-  let customTarget = input.custom_target !== undefined ? input.custom_target : existing.custom_target;
-  let customUnit = input.custom_unit !== undefined ? input.custom_unit : existing.custom_unit;
-  if (progressMode === 'task_completion') {
-    customValue = null;
-    customTarget = null;
-    customUnit = '';
-  } else {
-    if (customTarget === null || customTarget <= 0) {
-      throw AppError.badRequest('自定义数值进度需要填写大于 0 的目标值 custom_target');
-    }
-    if (customValue !== null && customValue < 0) {
-      throw AppError.badRequest('自定义进度值不能小于 0');
-    }
-  }
-
-  const stamp = isoAt(nowMs);
-  const effectiveAfter = deadline ?? period.period_end;
-  let completedEarly = existing.completed_early;
-  if (existing.completed_at) {
-    const completedDate = localDateOf(existing.completed_at);
-    completedEarly = completedDate !== null && completedDate < effectiveAfter ? 1 : 0;
-  }
-  await db
-    .prepare(
-      `UPDATE goals SET title = @title, description = @description, period_type = @period_type,
-         period_start = @period_start, period_end = @period_end, deadline = @deadline, priority = @priority,
-         progress_mode = @progress_mode, custom_value = @custom_value, custom_target = @custom_target,
-         custom_unit = @custom_unit, completed_early = @completed_early, updated_at = @updated_at
-       WHERE id = @id`,
-    )
-    .run({
-      id,
-      title: input.title ?? existing.title,
-      description: input.description ?? existing.description,
-      period_type: input.period_type ?? existing.period_type,
+  return withTransaction(db, async (tx) => {
+    const existing = await lockGoalRow(tx, id);
+    if (existing.status === 'archived') throw AppError.conflict('已归档的目标不可编辑，请先恢复或新建目标');
+    const period = resolveUpdatePeriod(existing, input);
+    const deadline = input.deadline !== undefined ? input.deadline : existing.deadline;
+    const deadlineError = validateDeadlineInPeriod({
       period_start: period.period_start,
       period_end: period.period_end,
       deadline,
-      priority: input.priority ?? existing.priority,
-      progress_mode: progressMode,
-      custom_value: customValue,
-      custom_target: customTarget,
-      custom_unit: customUnit,
-      completed_early: completedEarly,
-      updated_at: stamp,
     });
-  return getGoalDetail(db, id);
+    if (deadlineError) throw AppError.badRequest(deadlineError);
+
+    const progressMode = input.progress_mode ?? existing.progress_mode;
+    let customValue = input.custom_value !== undefined ? input.custom_value : existing.custom_value;
+    let customTarget = input.custom_target !== undefined ? input.custom_target : existing.custom_target;
+    let customUnit = input.custom_unit !== undefined ? input.custom_unit : existing.custom_unit;
+    if (progressMode === 'task_completion') {
+      customValue = null;
+      customTarget = null;
+      customUnit = '';
+    } else {
+      if (customTarget === null || customTarget <= 0) {
+        throw AppError.badRequest('自定义数值进度需要填写大于 0 的目标值 custom_target');
+      }
+      if (customValue !== null && customValue < 0) {
+        throw AppError.badRequest('自定义进度值不能小于 0');
+      }
+    }
+
+    const stamp = isoAt(nowMs);
+    const effectiveAfter = deadline ?? period.period_end;
+    let completedEarly = existing.completed_early;
+    if (existing.completed_at) {
+      const completedDate = localDateOf(existing.completed_at);
+      completedEarly = completedDate !== null && completedDate < effectiveAfter ? 1 : 0;
+    }
+    const result = await tx
+      .prepare(
+        `UPDATE goals SET title = @title, description = @description, period_type = @period_type,
+           period_start = @period_start, period_end = @period_end, deadline = @deadline, priority = @priority,
+           progress_mode = @progress_mode, custom_value = @custom_value, custom_target = @custom_target,
+           custom_unit = @custom_unit, completed_early = @completed_early, updated_at = @updated_at
+         WHERE id = @id AND status <> 'archived'`,
+      )
+      .run({
+        id,
+        title: input.title ?? existing.title,
+        description: input.description ?? existing.description,
+        period_type: input.period_type ?? existing.period_type,
+        period_start: period.period_start,
+        period_end: period.period_end,
+        deadline,
+        priority: input.priority ?? existing.priority,
+        progress_mode: progressMode,
+        custom_value: customValue,
+        custom_target: customTarget,
+        custom_unit: customUnit,
+        completed_early: completedEarly,
+        updated_at: stamp,
+      });
+    if (result.changes === 0) throw AppError.conflict('已归档的目标不可编辑，请先恢复或新建目标');
+    return getGoalDetail(tx, id);
+  });
 }
 
 export async function pauseGoal(db: Db, id: string, nowMs: number = Date.now()): Promise<GoalDetail> {
-  const row = await requireGoalRow(db, id);
-  if (row.status === 'paused') return getGoalDetail(db, id);
-  if (row.status !== 'active') throw AppError.conflict('只有进行中的目标可以暂停');
-  const stamp = isoAt(nowMs);
-  await db
-    .prepare('UPDATE goals SET status = @status, paused_at = @paused_at, updated_at = @updated_at WHERE id = @id')
-    .run({ id, status: 'paused', paused_at: stamp, updated_at: stamp });
-  return getGoalDetail(db, id);
+  return withTransaction(db, async (tx) => {
+    const row = await lockGoalRow(tx, id);
+    if (row.status === 'paused') return getGoalDetail(tx, id);
+    if (row.status !== 'active') throw AppError.conflict('只有进行中的目标可以暂停');
+    const stamp = isoAt(nowMs);
+    const result = await tx
+      .prepare(
+        `UPDATE goals SET status = @status, paused_at = @paused_at, updated_at = @updated_at
+         WHERE id = @id AND status = 'active' AND archived_at IS NULL`,
+      )
+      .run({ id, status: 'paused', paused_at: stamp, updated_at: stamp });
+    if (result.changes === 0) throw AppError.conflict('只有进行中的目标可以暂停');
+    return getGoalDetail(tx, id);
+  });
 }
 
 export async function resumeGoal(db: Db, id: string, nowMs: number = Date.now()): Promise<GoalDetail> {
-  const row = await requireGoalRow(db, id);
-  if (row.status === 'active') return getGoalDetail(db, id);
-  if (row.status !== 'paused') throw AppError.conflict('只有已暂停的目标可以恢复');
-  const stamp = isoAt(nowMs);
-  await db
-    .prepare('UPDATE goals SET status = @status, paused_at = NULL, updated_at = @updated_at WHERE id = @id')
-    .run({ id, status: 'active', updated_at: stamp });
-  return getGoalDetail(db, id);
+  return withTransaction(db, async (tx) => {
+    const row = await lockGoalRow(tx, id);
+    if (row.status === 'active') return getGoalDetail(tx, id);
+    if (row.status !== 'paused') throw AppError.conflict('只有已暂停的目标可以恢复');
+    const stamp = isoAt(nowMs);
+    const result = await tx
+      .prepare(
+        `UPDATE goals SET status = @status, paused_at = NULL, updated_at = @updated_at
+         WHERE id = @id AND status = 'paused' AND archived_at IS NULL`,
+      )
+      .run({ id, status: 'active', updated_at: stamp });
+    if (result.changes === 0) throw AppError.conflict('只有已暂停的目标可以恢复');
+    return getGoalDetail(tx, id);
+  });
 }
 
 export async function completeGoal(db: Db, id: string, nowMs: number = Date.now()): Promise<GoalDetail> {
-  const row = await requireGoalRow(db, id);
-  if (row.status === 'archived') throw AppError.conflict('已归档的目标不能直接完成');
-  if (row.status === 'completed') return getGoalDetail(db, id);
-  const stamp = isoAt(nowMs);
-  const completedDate = localDateOf(stamp);
-  const effective = effectiveDeadline(row);
-  const early = completedDate !== null && completedDate < effective ? 1 : 0;
-  await db
-    .prepare(
-      `UPDATE goals SET status = 'completed', completed_at = @completed_at, completed_early = @completed_early,
-         paused_at = NULL, updated_at = @updated_at WHERE id = @id`,
-    )
-    .run({ id, completed_at: stamp, completed_early: early, updated_at: stamp });
-  return getGoalDetail(db, id);
+  return withTransaction(db, async (tx) => {
+    const row = await lockGoalRow(tx, id);
+    if (row.status === 'archived') throw AppError.conflict('已归档的目标不能直接完成');
+    if (row.status === 'completed') return getGoalDetail(tx, id);
+    const stamp = isoAt(nowMs);
+    const completedDate = localDateOf(stamp);
+    const effective = effectiveDeadline(row);
+    const early = completedDate !== null && completedDate < effective ? 1 : 0;
+    const result = await tx
+      .prepare(
+        `UPDATE goals SET status = 'completed', completed_at = @completed_at, completed_early = @completed_early,
+           paused_at = NULL, updated_at = @updated_at
+         WHERE id = @id AND status IN ('active', 'paused') AND archived_at IS NULL`,
+      )
+      .run({ id, completed_at: stamp, completed_early: early, updated_at: stamp });
+    if (result.changes === 0) throw AppError.conflict('目标状态已变更，无法直接完成');
+    return getGoalDetail(tx, id);
+  });
 }
 
 export async function archiveGoal(db: Db, id: string, nowMs: number = Date.now()): Promise<GoalDetail> {
-  const row = await requireGoalRow(db, id);
-  if (row.status === 'archived') return getGoalDetail(db, id);
-  const stamp = isoAt(nowMs);
-  await db
-    .prepare(
-      `UPDATE goals SET status = 'archived', archived_at = @archived_at, updated_at = @updated_at WHERE id = @id`,
-    )
-    .run({ id, archived_at: stamp, updated_at: stamp });
-  return getGoalDetail(db, id);
+  return withTransaction(db, async (tx) => {
+    const row = await lockGoalRow(tx, id);
+    if (row.status === 'archived') return getGoalDetail(tx, id);
+    const stamp = isoAt(nowMs);
+    await tx
+      .prepare(
+        `UPDATE goals SET status = 'archived', archived_at = @archived_at, updated_at = @updated_at
+         WHERE id = @id AND status <> 'archived'`,
+      )
+      .run({ id, archived_at: stamp, updated_at: stamp });
+    return getGoalDetail(tx, id);
+  });
 }
 
 export async function addGoalMilestone(
@@ -809,26 +852,28 @@ export async function addGoalMilestone(
   input: { title: string; due_date?: string | null; sort_order?: number },
   nowMs: number = Date.now(),
 ): Promise<GoalDetail> {
-  const goal = await requireGoalRow(db, goalId);
-  if (goal.status === 'archived') throw AppError.conflict('已归档的目标不可编辑');
-  let sortOrder = input.sort_order;
-  if (sortOrder === undefined) {
-    const row = await db
-      .prepare<{ next_order: number | null }>(
-        'SELECT MAX(sort_order) AS next_order FROM goal_milestones WHERE goal_id = ?',
+  return withTransaction(db, async (tx) => {
+    const goal = await lockGoalRow(tx, goalId);
+    if (goal.status === 'archived') throw AppError.conflict('已归档的目标不可编辑');
+    let sortOrder = input.sort_order;
+    if (sortOrder === undefined) {
+      const row = await tx
+        .prepare<{ next_order: number | null }>(
+          'SELECT MAX(sort_order) AS next_order FROM goal_milestones WHERE goal_id = ?',
+        )
+        .get(goalId);
+      sortOrder = (row?.next_order ?? -1) + 1;
+    }
+    const stamp = isoAt(nowMs);
+    await tx
+      .prepare(
+        `INSERT INTO goal_milestones (id, goal_id, title, due_date, status, sort_order, completed_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'pending', ?, NULL, ?, ?)`,
       )
-      .get(goalId);
-    sortOrder = (row?.next_order ?? -1) + 1;
-  }
-  const stamp = isoAt(nowMs);
-  await db
-    .prepare(
-      `INSERT INTO goal_milestones (id, goal_id, title, due_date, status, sort_order, completed_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'pending', ?, NULL, ?, ?)`,
-    )
-    .run(randomUUID(), goalId, input.title, input.due_date ?? null, sortOrder, stamp, stamp);
-  await db.prepare('UPDATE goals SET updated_at = ? WHERE id = ?').run(stamp, goalId);
-  return getGoalDetail(db, goalId);
+      .run(randomUUID(), goalId, input.title, input.due_date ?? null, sortOrder, stamp, stamp);
+    await tx.prepare('UPDATE goals SET updated_at = ? WHERE id = ?').run(stamp, goalId);
+    return getGoalDetail(tx, goalId);
+  });
 }
 
 export async function updateGoalMilestone(
@@ -838,35 +883,37 @@ export async function updateGoalMilestone(
   input: { title?: string; due_date?: string | null; sort_order?: number; status?: 'pending' | 'done' },
   nowMs: number = Date.now(),
 ): Promise<GoalDetail> {
-  const goal = await requireGoalRow(db, goalId);
-  if (goal.status === 'archived') throw AppError.conflict('已归档的目标不可编辑');
-  const existing = await db
-    .prepare<GoalMilestoneRow>('SELECT * FROM goal_milestones WHERE id = ? AND goal_id = ?')
-    .get(milestoneId, goalId);
-  if (!existing) throw AppError.notFound('里程碑');
-  const stamp = isoAt(nowMs);
-  const status = input.status ?? existing.status;
-  let completedAt = existing.completed_at;
-  if (status === 'done') completedAt = existing.completed_at ?? stamp;
-  if (status === 'pending') completedAt = null;
-  await db
-    .prepare(
-      `UPDATE goal_milestones SET title = @title, due_date = @due_date, sort_order = @sort_order,
-         status = @status, completed_at = @completed_at, updated_at = @updated_at
-       WHERE id = @id AND goal_id = @goal_id`,
-    )
-    .run({
-      id: milestoneId,
-      goal_id: goalId,
-      title: input.title ?? existing.title,
-      due_date: input.due_date !== undefined ? input.due_date : existing.due_date,
-      sort_order: input.sort_order ?? existing.sort_order,
-      status,
-      completed_at: completedAt,
-      updated_at: stamp,
-    });
-  await db.prepare('UPDATE goals SET updated_at = ? WHERE id = ?').run(stamp, goalId);
-  return getGoalDetail(db, goalId);
+  return withTransaction(db, async (tx) => {
+    const goal = await lockGoalRow(tx, goalId);
+    if (goal.status === 'archived') throw AppError.conflict('已归档的目标不可编辑');
+    const existing = await tx
+      .prepare<GoalMilestoneRow>('SELECT * FROM goal_milestones WHERE id = ? AND goal_id = ?')
+      .get(milestoneId, goalId);
+    if (!existing) throw AppError.notFound('里程碑');
+    const stamp = isoAt(nowMs);
+    const status = input.status ?? existing.status;
+    let completedAt = existing.completed_at;
+    if (status === 'done') completedAt = existing.completed_at ?? stamp;
+    if (status === 'pending') completedAt = null;
+    await tx
+      .prepare(
+        `UPDATE goal_milestones SET title = @title, due_date = @due_date, sort_order = @sort_order,
+           status = @status, completed_at = @completed_at, updated_at = @updated_at
+         WHERE id = @id AND goal_id = @goal_id`,
+      )
+      .run({
+        id: milestoneId,
+        goal_id: goalId,
+        title: input.title ?? existing.title,
+        due_date: input.due_date !== undefined ? input.due_date : existing.due_date,
+        sort_order: input.sort_order ?? existing.sort_order,
+        status,
+        completed_at: completedAt,
+        updated_at: stamp,
+      });
+    await tx.prepare('UPDATE goals SET updated_at = ? WHERE id = ?').run(stamp, goalId);
+    return getGoalDetail(tx, goalId);
+  });
 }
 
 export async function deleteGoalMilestone(
@@ -875,14 +922,16 @@ export async function deleteGoalMilestone(
   milestoneId: string,
   nowMs: number = Date.now(),
 ): Promise<GoalDetail> {
-  const goal = await requireGoalRow(db, goalId);
-  if (goal.status === 'archived') throw AppError.conflict('已归档的目标不可编辑');
-  const result = await db
-    .prepare('DELETE FROM goal_milestones WHERE id = ? AND goal_id = ?')
-    .run(milestoneId, goalId);
-  if (result.changes === 0) throw AppError.notFound('里程碑');
-  await db.prepare('UPDATE goals SET updated_at = ? WHERE id = ?').run(isoAt(nowMs), goalId);
-  return getGoalDetail(db, goalId);
+  return withTransaction(db, async (tx) => {
+    const goal = await lockGoalRow(tx, goalId);
+    if (goal.status === 'archived') throw AppError.conflict('已归档的目标不可编辑');
+    const result = await tx
+      .prepare('DELETE FROM goal_milestones WHERE id = ? AND goal_id = ?')
+      .run(milestoneId, goalId);
+    if (result.changes === 0) throw AppError.notFound('里程碑');
+    await tx.prepare('UPDATE goals SET updated_at = ? WHERE id = ?').run(isoAt(nowMs), goalId);
+    return getGoalDetail(tx, goalId);
+  });
 }
 
 export async function addGoalLink(
@@ -891,17 +940,26 @@ export async function addGoalLink(
   input: { target_type: GoalLinkTargetType; target_id: string },
   nowMs: number = Date.now(),
 ): Promise<GoalDetail> {
-  const goal = await requireGoalRow(db, goalId);
-  if (goal.status === 'archived') throw AppError.conflict('已归档的目标不可编辑');
-  await validateTargetForLink(db, input.target_type, input.target_id);
-  const relation = await assertTargetNotLinkedElsewhere(db, input.target_type, input.target_id, goalId);
-  if (relation === 'same') return getGoalDetail(db, goalId);
-  const stamp = isoAt(nowMs);
-  await db
-    .prepare('INSERT INTO goal_links (id, goal_id, target_type, target_id, created_at) VALUES (?, ?, ?, ?, ?)')
-    .run(randomUUID(), goalId, input.target_type, input.target_id, stamp);
-  await db.prepare('UPDATE goals SET updated_at = ? WHERE id = ?').run(stamp, goalId);
-  return getGoalDetail(db, goalId);
+  return withTransaction(db, async (tx) => {
+    const goal = await lockGoalRow(tx, goalId);
+    if (goal.status === 'archived') throw AppError.conflict('已归档的目标不可编辑');
+    await validateTargetForLink(tx, input.target_type, input.target_id);
+    const relation = await assertTargetNotLinkedElsewhere(tx, input.target_type, input.target_id, goalId);
+    if (relation === 'same') return getGoalDetail(tx, goalId);
+    const stamp = isoAt(nowMs);
+    const inserted = await tx
+      .prepare(
+        'INSERT OR IGNORE INTO goal_links (id, goal_id, target_type, target_id, created_at) VALUES (?, ?, ?, ?, ?)',
+      )
+      .run(randomUUID(), goalId, input.target_type, input.target_id, stamp);
+    if (inserted.changes === 0) {
+      const retryRelation = await assertTargetNotLinkedElsewhere(tx, input.target_type, input.target_id, goalId);
+      if (retryRelation === 'same') return getGoalDetail(tx, goalId);
+      throw AppError.conflict('目标关联状态已变化，请重试');
+    }
+    await tx.prepare('UPDATE goals SET updated_at = ? WHERE id = ?').run(stamp, goalId);
+    return getGoalDetail(tx, goalId);
+  });
 }
 
 export async function removeGoalLink(
@@ -910,12 +968,14 @@ export async function removeGoalLink(
   linkId: string,
   nowMs: number = Date.now(),
 ): Promise<GoalDetail> {
-  const goal = await requireGoalRow(db, goalId);
-  if (goal.status === 'archived') throw AppError.conflict('已归档的目标不可编辑');
-  const result = await db.prepare('DELETE FROM goal_links WHERE id = ? AND goal_id = ?').run(linkId, goalId);
-  if (result.changes === 0) throw AppError.notFound('目标关联');
-  await db.prepare('UPDATE goals SET updated_at = ? WHERE id = ?').run(isoAt(nowMs), goalId);
-  return getGoalDetail(db, goalId);
+  return withTransaction(db, async (tx) => {
+    const goal = await lockGoalRow(tx, goalId);
+    if (goal.status === 'archived') throw AppError.conflict('已归档的目标不可编辑');
+    const result = await tx.prepare('DELETE FROM goal_links WHERE id = ? AND goal_id = ?').run(linkId, goalId);
+    if (result.changes === 0) throw AppError.notFound('目标关联');
+    await tx.prepare('UPDATE goals SET updated_at = ? WHERE id = ?').run(isoAt(nowMs), goalId);
+    return getGoalDetail(tx, goalId);
+  });
 }
 
 export function parseStoredGoalJson<T>(raw: string | null | undefined, fallback: T): T {

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   INSIGHTS_OFFSET_MINUTES,
+  REPLAN_MAX_CHANGES,
   type Event,
   type ReplanAction,
   type ReplanApplyInput,
@@ -351,6 +352,96 @@ function eventEndOnDate(event: EventLike, context: Pick<WeekContext, 'dailyPlans
   if (!isAllDay(event) && event.end_time) return timeToMinutes(event.end_time);
   const workEnd = context.dailyPlansByDate.get(event.date)?.work_end ?? context.workEndOverride;
   return timeToMinutes(workEnd ?? DEFAULT_WORK_END);
+}
+
+/** 今日已结束的限时事件（不含全天事件）；全天事件表示当日已被占用，不算结束。 */
+function isEventElapsedToday(event: EventLike, today: string, nowMinutes: number): boolean {
+  if (event.date !== today) return false;
+  if (isAllDay(event)) return false;
+  if (!event.end_time) return false;
+  return timeToMinutes(event.end_time) <= nowMinutes;
+}
+
+/** 某任务在某日是否仍有未结束的日程：过去的日期不算，今日只看未结束事件，全天事件算已占用。 */
+function hasUnfinishedEventOnDate(
+  events: EventLike[],
+  taskId: string,
+  date: string,
+  today: string,
+  nowMinutes: number,
+): boolean {
+  if (compareDates(date, today) < 0) return false;
+  return events.some(
+    (event) =>
+      event.task_id === taskId &&
+      event.date === date &&
+      !isEventElapsedToday(event, today, nowMinutes),
+  );
+}
+
+/** 任务在本周工作时段内已排的时长（与 computeDayState 的占用口径一致，供 week_unreachable 抵扣工作量）。 */
+function taskScheduledMinutesWithinWeek(
+  context: Pick<
+    WeekContext,
+    'weekStart' | 'weekEnd' | 'today' | 'nowMinutes' | 'dailyPlansByDate' | 'workStartOverride' | 'workEndOverride'
+  >,
+  events: EventLike[],
+  taskId: string,
+): number {
+  let total = 0;
+  for (const date of enumerateDates(context.weekStart, context.weekEnd, WEEK_DAYS)) {
+    const workStart = context.workStartOverride ?? context.dailyPlansByDate.get(date)?.work_start ?? DEFAULT_WORK_START;
+    const workEnd = context.workEndOverride ?? context.dailyPlansByDate.get(date)?.work_end ?? DEFAULT_WORK_END;
+    const startLimit = timeToMinutes(workStart);
+    const endLimit = timeToMinutes(workEnd);
+    if (endLimit <= startLimit) continue;
+    let windowStart = startLimit;
+    if (date === context.today) windowStart = Math.max(windowStart, context.nowMinutes);
+    if (windowStart >= endLimit) continue;
+    const dayEvents = events.filter((event) => event.task_id === taskId && event.date === date);
+    if (dayEvents.length === 0) continue;
+    if (dayEvents.some((event) => isAllDay(event))) {
+      total += endLimit - windowStart;
+      continue;
+    }
+    const intervals: MinuteInterval[] = [];
+    for (const event of dayEvents) {
+      if (!event.start_time || !event.end_time) continue;
+      const start = Math.max(windowStart, timeToMinutes(event.start_time));
+      const end = Math.min(endLimit, timeToMinutes(event.end_time));
+      if (end > start) intervals.push({ start, end });
+    }
+    total += mergeMinuteIntervals(intervals).reduce((sum, item) => sum + (item.end - item.start), 0);
+  }
+  return total;
+}
+
+/** 直接或间接依赖 taskId 的未完成任务（传递闭包，排除自身与已完成/已取消任务）。 */
+function findDependentTaskIds(context: Pick<WeekContext, 'dependencies' | 'taskById' | 'delegatedTaskIds'>, taskId: string): string[] {
+  const dependents = new Map<string, string[]>();
+  for (const [dependentId, deps] of context.dependencies) {
+    for (const depId of deps) {
+      const list = dependents.get(depId) ?? [];
+      list.push(dependentId);
+      dependents.set(depId, list);
+    }
+  }
+  const result: string[] = [];
+  const seen = new Set<string>([taskId]);
+  const queue = [taskId];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    for (const next of dependents.get(current) ?? []) {
+      if (seen.has(next)) continue;
+      seen.add(next);
+      queue.push(next);
+      const task = context.taskById.get(next);
+      if (!task) continue;
+      if (task.status !== 'todo' || task.cancelled_at || context.delegatedTaskIds.has(next)) continue;
+      result.push(next);
+    }
+  }
+  return result;
 }
 
 /** 已完成的前置忽略；未完成时必须有未来日程，返回所有前置日程中最晚的结束点。 */
@@ -1833,13 +1924,104 @@ function buildReplanPreviewInternal(
     if (index >= 0) eventState.splice(index, 1);
   };
 
+  // 被移动任务的后继若排到了新的前置结束时间之前，联动顺延到下周；无法安排时留给 apply 阶段复核回滚
+  const cascadeDependents = (movedTaskId: string): void => {
+    const dependents = findDependentTaskIds(context, movedTaskId);
+    for (let pass = 0; pass < dependents.length + 1; pass += 1) {
+      let movedAny = false;
+      for (const depId of dependents) {
+        const depTask = context.taskById.get(depId);
+        if (!depTask) continue;
+        const dependency = dependencyNotBefore(context, depId, eventState);
+        if (dependency.missing !== null || !dependency.constraint) continue;
+        const constraint = dependency.constraint;
+        const movable = eventState
+          .filter((event) => event.task_id === depId && isEventMovable(event, context.today, context.nowMinutes))
+          .sort((a, b) => a.date.localeCompare(b.date) || (a.start_time ?? '').localeCompare(b.start_time ?? ''));
+        for (const event of movable) {
+          const start = event.start_time ? timeToMinutes(event.start_time) : 0;
+          const violates =
+            compareDates(event.date, constraint.date) < 0 ||
+            (event.date === constraint.date && start < constraint.minutes);
+          if (!violates) continue;
+          if (changes.length >= REPLAN_MAX_CHANGES) return;
+          const duration = eventDurationMinutes(event) || (depTask.estimated_minutes ?? DEFAULT_TASK_MINUTES);
+          const slot = findFreeSlot({
+            ...freeSlotParams,
+            startDate: nextMonday,
+            endDate: nextWeekEnd,
+            duration,
+            events: eventState.filter((candidate) => candidate.id !== event.id),
+            notBefore: constraint,
+          });
+          if (!slot) continue;
+          changes.push(
+            makeChange({
+              changeId: `delay_cascade_move:${event.id}`,
+              task: depTask,
+              action: 'move',
+              eventId: event.id,
+              date: slot.date,
+              start_time: slot.start_time,
+              end_time: slot.end_time,
+              before: {
+                date: event.date,
+                start_time: event.start_time,
+                end_time: event.end_time,
+                due_date: depTask.due_date,
+              },
+              after: {
+                date: slot.date,
+                start_time: slot.start_time,
+                end_time: slot.end_time,
+                due_date: depTask.due_date,
+              },
+              minutesDelta: 0,
+              reason: '前置任务顺延，联动调整后继日程',
+              impact: `前置任务延后后，「${depTask.title}」不能早于 ${slot.date} ${slot.start_time} 执行，由 ${event.date} ${event.start_time ?? ''}-${event.end_time ?? ''} 调整为 ${slot.date} ${slot.start_time}-${slot.end_time}。`,
+            }),
+          );
+          removeEvent(event.id);
+          addEvent({
+            id: event.id,
+            title: event.title,
+            date: slot.date,
+            start_time: slot.start_time,
+            end_time: slot.end_time,
+            all_day: 0,
+            task_id: depId,
+          });
+          if (depTask.due_date && compareDates(depTask.due_date, slot.date) < 0) {
+            changes.push(
+              makeChange({
+                changeId: `delay_cascade_defer:${depId}`,
+                task: depTask,
+                action: 'defer',
+                target_date: slot.date,
+                before: { date: slot.date, start_time: null, end_time: null, due_date: depTask.due_date },
+                after: { date: slot.date, start_time: null, end_time: null, due_date: slot.date },
+                minutesDelta: null,
+                reason: '截止日期与联动顺延日程对齐',
+                impact: `截止日期由 ${depTask.due_date} 调整为 ${slot.date}。`,
+              }),
+            );
+          }
+          movedAny = true;
+        }
+      }
+      if (!movedAny) break;
+    }
+  };
+
   if (input.trigger === 'urgent_insert' && task) {
     const duration = task.estimated_minutes ?? DEFAULT_TASK_MINUTES;
     const existingFuture = eventState
       .filter(
         (event) =>
           event.task_id === task.id &&
-          compareDates(event.date, context.today) >= 0,
+          compareDates(event.date, weekHorizonStart) >= 0 &&
+          compareDates(event.date, context.weekEnd) <= 0 &&
+          !isEventElapsedToday(event, context.today, context.nowMinutes),
       )
       .sort((a, b) => a.date.localeCompare(b.date) || (a.start_time ?? '').localeCompare(b.start_time ?? ''));
     detected = {
@@ -2027,6 +2209,7 @@ function buildReplanPreviewInternal(
             all_day: 0,
             task_id: task.id,
           });
+          cascadeDependents(task.id);
         } else {
           changes.push(
             makeChange({
@@ -2307,6 +2490,15 @@ function buildReplanPreviewInternal(
           }),
         );
         removeEvent(reference.id);
+        addEvent({
+          id: reference.id,
+          title: task.title,
+          date: nextWeekSlot.date,
+          start_time: nextWeekSlot.start_time,
+          end_time: nextWeekSlot.end_time,
+          all_day: 0,
+          task_id: task.id,
+        });
         if (task.due_date && compareDates(task.due_date, nextWeekSlot.date) < 0) {
           changes.push(
             makeChange({
@@ -2322,6 +2514,7 @@ function buildReplanPreviewInternal(
             }),
           );
         }
+        cascadeDependents(task.id);
       } else if (nextWeekSlot) {
         deferredMinutes += duration;
         changes.push(
@@ -2384,14 +2577,20 @@ function buildReplanPreviewInternal(
           b.created_at.localeCompare(a.created_at) ||
           a.id.localeCompare(b.id),
       );
-    const workloadMinutes = candidates.reduce(
-      (sum, row) => sum + (row.estimated_minutes ?? DEFAULT_TASK_MINUTES),
-      0,
-    );
+    // 已排在本周工作时段内的时长已从容量扣除，待排工作量按任务抵扣这部分，避免重复计量
+    const pendingMinutes = new Map<string, number>();
+    for (const row of candidates) {
+      const estimated = row.estimated_minutes ?? DEFAULT_TASK_MINUTES;
+      const scheduled = taskScheduledMinutesWithinWeek(context, eventState, row.id);
+      pendingMinutes.set(row.id, Math.max(0, estimated - scheduled));
+    }
+    const workloadMinutes = candidates.reduce((sum, row) => sum + (pendingMinutes.get(row.id) ?? 0), 0);
     const remainingAllocatable = [...dayStates.values()]
       .filter((day) => !day.is_past && compareDates(day.date, context.today) >= 0)
       .reduce((sum, day) => sum + day.allocatable_minutes, 0);
     const unreachable = workloadMinutes > remainingAllocatable;
+    const batchTruncatedRef = { value: false };
+    let remainingCandidateCount = 0;
     detected = {
       workload_minutes: workloadMinutes,
       remaining_allocatable_minutes: remainingAllocatable,
@@ -2403,15 +2602,18 @@ function buildReplanPreviewInternal(
       nextActions.push({
         id: 'week_reachable',
         title: '本周容量可以覆盖到期任务',
-        text: `本周剩余可分配 ${remainingAllocatable} 分钟，可覆盖到期任务预估 ${workloadMinutes} 分钟，无需延后。`,
+        text: `本周剩余可分配 ${remainingAllocatable} 分钟，可覆盖到期任务待排 ${workloadMinutes} 分钟，无需延后。`,
         related_task_ids: [],
       });
     } else {
       overload = true;
       let needToDefer = workloadMinutes - remainingAllocatable;
-      for (const row of candidates) {
+      for (let index = 0; index < candidates.length; index += 1) {
         if (needToDefer <= 0) break;
-        const duration = row.estimated_minutes ?? DEFAULT_TASK_MINUTES;
+        const row = candidates[index]!;
+        const pending = pendingMinutes.get(row.id) ?? 0;
+        // 本周已排满的任务没有待排工作量，不需要延后
+        if (pending <= 0) continue;
         const movableWithinWeek = eventState
           .filter(
             (event) =>
@@ -2422,6 +2624,30 @@ function buildReplanPreviewInternal(
           )
           .sort((a, b) => a.date.localeCompare(b.date) || (a.start_time ?? '').localeCompare(b.start_time ?? ''));
         const reference = movableWithinWeek[0];
+        const duration = reference ? eventDurationMinutes(reference) || pending : pending;
+        // 本项需要生成的变更数：移动时可能还要同步截止日
+        let neededChanges = 1;
+        if (reference) {
+          const dependencyPreview = dependencyNotBefore(context, row.id, eventState, undefined, reference.id);
+          if (dependencyPreview.missing === null) {
+            const previewSlot = findFreeSlot({
+              ...freeSlotParams,
+              startDate: nextMonday,
+              endDate: nextWeekEnd,
+              duration,
+              events: eventState.filter((event) => event.id !== reference.id),
+              notBefore: dependencyPreview.constraint,
+            });
+            if (previewSlot && row.due_date && compareDates(row.due_date, previewSlot.date) < 0) neededChanges = 2;
+          }
+        }
+        if (changes.length + neededChanges > REPLAN_MAX_CHANGES) {
+          batchTruncatedRef.value = true;
+          for (let rest = index; rest < candidates.length; rest += 1) {
+            if ((pendingMinutes.get(candidates[rest]!.id) ?? 0) > 0) remainingCandidateCount += 1;
+          }
+          break;
+        }
         const dependency = dependencyNotBefore(context, row.id, eventState, undefined, reference?.id);
         const nextWeekSlot = dependency.missing === null
           ? findFreeSlot({
@@ -2470,8 +2696,25 @@ function buildReplanPreviewInternal(
             all_day: 0,
             task_id: row.id,
           });
+          // 日程已移出本周，截止日需同步顺延到新日程日期，否则再次预览仍会要求延期
+          if (row.due_date && compareDates(row.due_date, nextWeekSlot.date) < 0) {
+            changes.push(
+              makeChange({
+                changeId: `unreachable_defer:${row.id}`,
+                task: row,
+                action: 'defer',
+                target_date: nextWeekSlot.date,
+                before: { date: nextWeekSlot.date, start_time: null, end_time: null, due_date: row.due_date },
+                after: { date: nextWeekSlot.date, start_time: null, end_time: null, due_date: nextWeekSlot.date },
+                minutesDelta: null,
+                reason: '本周超出可分配容量，日程移至下周并同步截止日',
+                impact: `截止日期由 ${row.due_date} 调整为 ${nextWeekSlot.date}。`,
+              }),
+            );
+          }
           deferredMinutes += duration;
           needToDefer -= duration;
+          cascadeDependents(row.id);
         } else if (reference) {
           changes.push(
             makeChange({
@@ -2493,6 +2736,21 @@ function buildReplanPreviewInternal(
           );
           removeEvent(reference.id);
           reclaimed += duration;
+          // 未完成前置失去唯一日程时，提示其仍需时长的后继，确认阶段会复核是否可保留
+          const blockedDependents = findDependentTaskIds(context, row.id).filter((depId) => {
+            const dependency = dependencyNotBefore(context, depId, eventState);
+            return dependency.missing !== null;
+          });
+          if (blockedDependents.length > 0) {
+            nextActions.push({
+              id: 'unreachable_release_blocked_dependents',
+              title: '释放日程后后继失去前置日程',
+              text: `「${row.title}」释放后，后继任务 ${blockedDependents
+                .map((depId) => `「${context.taskById.get(depId)?.title ?? depId}」`)
+                .join('、')} 需要的日程已不存在，请改为移至下周或一并调整后继，否则确认时会整体回滚。`,
+              related_task_ids: blockedDependents,
+            });
+          }
           changes.push(
             makeChange({
               changeId: `unreachable_defer:${row.id}`,
@@ -2501,13 +2759,13 @@ function buildReplanPreviewInternal(
               target_date: nextMonday,
               before: { date: null, start_time: null, end_time: null, due_date: row.due_date },
               after: { date: null, start_time: null, end_time: null, due_date: nextMonday },
-              minutesDelta: duration,
+              minutesDelta: pending,
               reason: '本周超出可分配容量，截止日延后到下周',
               impact: `截止日期由 ${row.due_date} 调整为 ${nextMonday}。`,
             }),
           );
-          deferredMinutes += duration;
-          needToDefer -= duration;
+          deferredMinutes += pending;
+          needToDefer -= pending;
         } else {
           changes.push(
             makeChange({
@@ -2517,14 +2775,27 @@ function buildReplanPreviewInternal(
               target_date: nextMonday,
               before: { date: null, start_time: null, end_time: null, due_date: row.due_date },
               after: { date: null, start_time: null, end_time: null, due_date: nextMonday },
-              minutesDelta: duration,
+              minutesDelta: pending,
               reason: '本周超出可分配容量，截止日延后到下周',
-              impact: `截止日期由 ${row.due_date} 调整为 ${nextMonday}，减轻本周 ${duration} 分钟负荷。`,
+              impact: `截止日期由 ${row.due_date} 调整为 ${nextMonday}，减轻本周 ${pending} 分钟负荷。`,
             }),
           );
-          deferredMinutes += duration;
-          needToDefer -= duration;
+          deferredMinutes += pending;
+          needToDefer -= pending;
         }
+      }
+      detected = {
+        ...detected,
+        batch_truncated: batchTruncatedRef.value,
+        remaining_candidate_count: remainingCandidateCount,
+      };
+      if (batchTruncatedRef.value) {
+        nextActions.push({
+          id: 'unreachable_batch_limit',
+          title: '超出单批应用上限',
+          text: `本次仅生成前 ${REPLAN_MAX_CHANGES} 项变更以符合单批应用上限，确认应用后再次预览可处理剩余 ${remainingCandidateCount} 项。`,
+          related_task_ids: [],
+        });
       }
       nextActions.push({
         id: 'unreachable_confirm',
@@ -2634,6 +2905,8 @@ export async function applyReplan(
     const keptTaskIds: string[] = [];
     const deduplicatedItems: Array<{ task_id: string; date: string; reason: string }> = [];
     const appliedChanges: ReplanChange[] = [];
+    const affectedTaskIds = new Set<string>();
+    let releasedMinutes = 0;
 
     const findTask = async (taskId: string): Promise<TaskRow> => {
       const row = await tx.prepare<TaskRow>('SELECT * FROM tasks WHERE id = ?').get(taskId);
@@ -2774,6 +3047,8 @@ export async function applyReplan(
         await tx.prepare('DELETE FROM events WHERE id = ?').run(eventId);
         events.splice(index, 1);
         releasedEventIds.push(eventId);
+        affectedTaskIds.add(task.id);
+        releasedMinutes += eventDurationMinutes(like);
         appliedChanges.push(
           makeChange({
             changeId: change.change_id ?? `apply_release:${eventId}`,
@@ -2832,6 +3107,7 @@ export async function applyReplan(
           });
         const updated = { ...event, date: change.date, start_time: change.start_time, end_time: change.end_time, updated_at: stamp };
         events[index] = updated;
+        affectedTaskIds.add(task.id);
         movedEvents.push({
           id: updated.id,
           title: updated.title,
@@ -2880,13 +3156,8 @@ export async function applyReplan(
       assertSchedulable(task);
       assertFutureSlot(change.date, change.start_time, today, minutesNow);
       assertDependencyOrder(task.id, change.date, change.start_time);
-      const sameDayExisting = events.find((event) => event.task_id === task.id && event.date === change.date);
-      const sameDayElapsed =
-        sameDayExisting !== undefined &&
-        sameDayExisting.date === today &&
-        sameDayExisting.end_time !== null &&
-        timeToMinutes(sameDayExisting.end_time) <= minutesNow;
-      if (sameDayExisting && !sameDayElapsed) {
+      // 当日只要还有任一未结束的同任务事件（全天事件算占用）就视为已有安排，避免写入第三条重复日程
+      if (hasUnfinishedEventOnDate(events.map(toEventLike), task.id, change.date, today, minutesNow)) {
         deduplicatedItems.push({
           task_id: task.id,
           date: change.date,
@@ -2901,7 +3172,7 @@ export async function applyReplan(
         change.date,
         start,
         end,
-        sameDayElapsed ? sameDayExisting.id : null,
+        null,
         task.title,
         task.id,
       );
@@ -2950,6 +3221,7 @@ export async function applyReplan(
         updated_at: stamp,
       });
       createdEvents.push(created);
+      affectedTaskIds.add(task.id);
       appliedChanges.push(
         makeChange({
           changeId: change.change_id ?? `apply_schedule:${task.id}:${change.date}`,
@@ -2972,22 +3244,67 @@ export async function applyReplan(
       );
     }
 
+    // 按最终日程复核受影响任务及其后继的依赖顺序：移动/释放/新建导致后继早于前置或失去必要前置时整批回滚
+    const liveEvents = events.map(toEventLike);
+    const checkedTasks = new Set<string>();
+    for (const affectedId of affectedTaskIds) {
+      const chain = [affectedId, ...findDependentTaskIds(context, affectedId)];
+      for (const taskId of chain) {
+        if (checkedTasks.has(taskId)) continue;
+        checkedTasks.add(taskId);
+        const dependency = dependencyNotBefore(context, taskId, liveEvents);
+        if (dependency.missing !== null) {
+          const missing = typeof dependency.missing === 'string' ? dependency.missing : dependency.missing.title;
+          throw AppError.conflict(`需先为前置任务「${missing}」安排日程`, { task_id: taskId });
+        }
+        if (!dependency.constraint) continue;
+        const taskEvents = liveEvents
+          .filter(
+            (event) =>
+              event.task_id === taskId &&
+              !isEventElapsedToday(event, today, minutesNow) &&
+              compareDates(event.date, today) >= 0,
+          )
+          .sort((a, b) => a.date.localeCompare(b.date) || (a.start_time ?? '').localeCompare(b.start_time ?? ''));
+        const earliest = taskEvents[0];
+        if (!earliest) continue;
+        const earliestStart = earliest.start_time ? timeToMinutes(earliest.start_time) : 0;
+        if (
+          compareDates(earliest.date, dependency.constraint.date) < 0 ||
+          (earliest.date === dependency.constraint.date && earliestStart < dependency.constraint.minutes)
+        ) {
+          const title = context.taskById.get(taskId)?.title ?? taskId;
+          throw AppError.conflict(
+            `前置任务到 ${dependency.constraint.date} ${minutesToTime(dependency.constraint.minutes)} 才结束，不能把「${title}」排到更早的 ${earliest.date} ${earliest.start_time ?? ''}`,
+            {
+              task_id: taskId,
+              date: earliest.date,
+              start_time: earliest.start_time,
+              dependency_date: dependency.constraint.date,
+              dependency_end_time: minutesToTime(dependency.constraint.minutes),
+            },
+          );
+        }
+      }
+    }
+
+    // 汇总按事务内实际写入与最终日程重算，只确认部分变更时不会保留未确认的预览收益
+    const finalEventLikes = events.map(toEventLike);
+    const summary = summaryFromState({
+      context,
+      dayStates,
+      events: finalEventLikes,
+      extra: {
+        reclaimed_minutes: roundTo(releasedMinutes, 1),
+        deferred_minutes: deltaMinutesFromDeferred(deferredTasks, context),
+        overload: preview.summary.overload,
+      },
+    });
+
     const result: ReplanApplyResult = {
       ...preview,
       changes: appliedChanges,
-      summary: {
-        ...preview.summary,
-        reclaimed_minutes: Math.max(
-          preview.summary.reclaimed_minutes,
-          appliedChanges
-            .filter((item) => item.action === 'release')
-            .reduce((sum, item) => sum + Math.abs(item.minutes_delta ?? 0), 0),
-        ),
-        deferred_minutes: Math.max(
-          preview.summary.deferred_minutes,
-          deltaMinutesFromDeferred(deferredTasks, context),
-        ),
-      },
+      summary,
       applied: {
         created_events: createdEvents,
         moved_events: movedEvents,

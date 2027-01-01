@@ -65,6 +65,7 @@ import {
   GOAL_PRIORITY_SHORT,
   GOAL_STATUS_LABELS,
 } from '@/modules/goals/engine';
+import { v14Api } from '@/modules/goals/api';
 import { getAiStatusMeta, useAiDelegationsStore } from '@/stores/aiDelegations';
 import { useDashboardStore } from '@/stores/dashboard';
 import { useFocusTimerStore } from '@/stores/focusTimer';
@@ -314,6 +315,41 @@ const showWeeklyGoals = computed(
     goalsStore.error === null &&
     (goalsStore.loading || weeklyGoalOverview.value.items.length > 0),
 );
+
+/**
+ * 本周投入：服务端 goal-insights 的 this_week 核心聚焦分钟数（按周窗口裁剪并按区间去重），
+ * 不能用目标 invested_minutes（全周期累计）冒充本周。
+ * null 表示洞察接口不可用，此时只隐藏该数值，其余本周目标信息照常展示。
+ */
+const weeklyInvestedMinutes = ref<number | null>(null);
+let insightsRequestSeq = 0;
+
+// 专注轮次/专注分钟或日期变化都会改变本周投入，需重新取服务端周窗口数据
+watch(
+  () => [
+    dashboard.data?.date,
+    dashboard.data?.focus_summary?.completed_sessions,
+    dashboard.data?.focus_summary?.focus_minutes,
+  ],
+  () => {
+    void fetchWeeklyInvestedMinutes();
+  },
+);
+
+async function fetchWeeklyInvestedMinutes(): Promise<void> {
+  if (goalsStore.available === false) return;
+  const seq = ++insightsRequestSeq;
+  try {
+    const res = await v14Api.getGoalInsights({ period: 'this_week' });
+    if (seq !== insightsRequestSeq) return;
+    const minutes = res.metrics?.investment?.core_focus_minutes;
+    weeklyInvestedMinutes.value = typeof minutes === 'number' && Number.isFinite(minutes) ? minutes : null;
+  } catch {
+    if (seq !== insightsRequestSeq) return;
+    weeklyInvestedMinutes.value = null;
+  }
+}
+
 const greeting = computed(() => getGreeting());
 const fullDateLabel = computed(() => formatChineseDateFull(todayStr.value));
 
@@ -429,6 +465,15 @@ async function refresh(): Promise<void> {
   await dashboard.fetchToday({ silent: true });
 }
 
+/** 任务完成/撤销、关联里程碑变化后，目标进度与本周投入都需要跟着刷新 */
+async function refreshGoalsProgress(): Promise<void> {
+  if (goalsStore.available === false) return;
+  await Promise.all([
+    goalsStore.fetchGoals({ status: 'active', limit: 200 }, { silent: true }),
+    fetchWeeklyInvestedMinutes(),
+  ]);
+}
+
 function restoreQuickTaskFocus(): void {
   const activeEl = document.activeElement;
   const shouldRestore =
@@ -475,7 +520,7 @@ async function toggleTaskStatus(task: Task): Promise<void> {
   const nextStatus = task.status === 'done' ? 'todo' : 'done';
   try {
     await api.updateTask(task.id, { status: nextStatus });
-    await refresh();
+    await Promise.all([refresh(), refreshGoalsProgress()]);
   } catch (err) {
     message.error(err instanceof Error ? err.message : '更新任务状态失败');
   }
@@ -750,6 +795,7 @@ function openEditLink(link: Link): void {
 onMounted(() => {
   void dashboard.fetchToday({ silent: Boolean(dashboard.data) });
   void goalsStore.ensureLoaded();
+  void fetchWeeklyInvestedMinutes();
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
     compactMediaQuery = window.matchMedia(COMPACT_BREAKPOINT_QUERY);
     handleCompactMediaChange();
@@ -1076,7 +1122,10 @@ onUnmounted(() => {
               平均完成率
               <strong>{{ weeklyGoalOverview.averagePercent === null ? '—' : `${weeklyGoalOverview.averagePercent}%` }}</strong>
             </span>
-            <span>本周投入 <strong>{{ formatGoalDuration(weeklyGoalOverview.totalInvestedMinutes) }}</strong></span>
+            <span>
+              本周投入
+              <strong>{{ weeklyInvestedMinutes === null ? '—' : formatGoalDuration(weeklyInvestedMinutes) }}</strong>
+            </span>
             <span>
               里程碑
               <strong>{{ weeklyGoalOverview.milestonesDone }} / {{ weeklyGoalOverview.milestonesTotal }}</strong>

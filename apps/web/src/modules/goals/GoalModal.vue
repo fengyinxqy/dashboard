@@ -72,27 +72,27 @@ const progressOptions = [
   { label: '按自定义数值', value: 'custom_value' },
 ];
 
-const periodError = computed(() => {
-  const res = resolveGoalPeriod({
-    period_type: form.period_type,
-    period_start: form.period_start,
-    period_end: form.period_end,
-  });
-  if (!res.ok) return res.error;
-  return validateDeadlineInPeriod({
-    period_start: res.period_start,
-    period_end: res.period_end,
-    deadline: form.deadline,
-  });
-});
-
 const resolvedPeriod = computed(() =>
   resolveGoalPeriod({
     period_type: form.period_type,
     period_start: form.period_start,
-    period_end: form.period_end,
+    period_end: form.period_type === 'custom' ? form.period_end : null,
   }),
 );
+
+watch(resolvedPeriod, (period) => {
+  if (form.period_type !== 'custom') form.period_end = period.period_end;
+});
+
+const periodError = computed(() => {
+  const period = resolvedPeriod.value;
+  if (!period.ok) return period.error;
+  return validateDeadlineInPeriod({
+    period_start: period.period_start,
+    period_end: period.period_end,
+    deadline: form.deadline,
+  });
+});
 
 function applyPreset(type: GoalPeriodType): void {
   const preset = presets.value.find((p) => p.type === type) ?? presets.value[0];
@@ -265,7 +265,6 @@ async function handleSubmit(): Promise<void> {
               value-format="yyyy-MM-dd"
               clearable
               style="width: 100%"
-              :disabled="form.period_type === 'year'"
               aria-label="目标开始日期"
             />
           </NFormItem>

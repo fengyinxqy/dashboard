@@ -423,6 +423,8 @@ function refreshPreview(): void {
 
 function handleMove(allocationId: string, targetDate: string): void {
   if (!plan.value || applying.value) return;
+  todayStr.value = getBusinessToday();
+  nowMinutes.value = getBusinessNowMinutes();
   if (targetDate === allocations.value.find((a) => a.allocation_id === allocationId)?.date) return;
   const result = moveAllocationToDate(allocations.value, allocationId, targetDate, {
     today: todayStr.value,
@@ -443,6 +445,8 @@ function handleMove(allocationId: string, targetDate: string): void {
 
 function handleTimeChange(allocationId: string, startTime: string, endTime: string): void {
   if (!plan.value || applying.value) return;
+  todayStr.value = getBusinessToday();
+  nowMinutes.value = getBusinessNowMinutes();
   const current = allocations.value.find((a) => a.allocation_id === allocationId);
   if (!current) return;
   const cap = plan.value.summary.daily_capacity.find((c) => c.date === current.date);
@@ -541,6 +545,8 @@ function handleDragEnd(): void {
 
 function openConfirm(): void {
   if (!plan.value) return;
+  todayStr.value = getBusinessToday();
+  nowMinutes.value = getBusinessNowMinutes();
   if (validation.value.errors.length > 0) {
     message.warning(`请先修正 ${validation.value.errors.length} 项排程问题`);
     return;
@@ -549,8 +555,29 @@ function openConfirm(): void {
   confirmMode.value = true;
 }
 
+/**
+ * 弹窗可能长时间停留，任何移动/改时段/确认前都按当前业务时钟重新校验。
+ * 保持同步语义：确认按钮依赖同步进入 applying 状态来阻止重复提交。
+ */
+function syncBusinessClock(): boolean {
+  const today = getBusinessToday();
+  todayStr.value = today;
+  nowMinutes.value = getBusinessNowMinutes();
+  const monday = getMondayOf(today);
+  if (weekStart.value >= monday) return true;
+  message.warning('当前周已过去，已刷新到最新一周，请重新确认排程');
+  weekStart.value = monday;
+  selectedMobileDate.value = monday;
+  resetMobileDate();
+  confirmMode.value = false;
+  void loadPreview();
+  return false;
+}
+
 async function confirmApply(): Promise<void> {
   if (!plan.value || applying.value) return;
+  if (!syncBusinessClock()) return;
+  if (!plan.value) return;
   if (validation.value.errors.length > 0) {
     message.warning('存在排程冲突或无效时间，请返回调整');
     return;
@@ -565,6 +592,7 @@ async function confirmApply(): Promise<void> {
   }
   applying.value = true;
   conflictError.value = null;
+  error.value = null;
   try {
     // 服务端拒绝写入已过去日期的每日计划，因此仅提交今天及之后的每日重点
     const focusRows = deriveDailyFocusFromAllocations(allocations.value, weekDates.value).filter(
@@ -824,6 +852,12 @@ onUnmounted(() => {
         </section>
 
         <!-- 冲突提示 -->
+        <NAlert v-if="error" type="error" :bordered="false" :title="error">
+          <div class="alert-row">
+            <span>当前手动调整已保留，可按提示修改后重新应用，或刷新最新预览。</span>
+            <NButton size="small" :disabled="applying" @click="error = null">保留编辑</NButton>
+          </div>
+        </NAlert>
         <NAlert v-if="conflictError" type="warning" :bordered="false" title="本周排程基线已变化">
           <div class="alert-row">
             <span>{{ conflictError }}。请重新加载最新预览后再确认，当前手动调整不会自动覆盖服务端数据。</span>

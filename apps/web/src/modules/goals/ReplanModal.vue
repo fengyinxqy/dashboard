@@ -18,7 +18,7 @@ import {
 import { describeV14Error, isConflictError, isEndpointUnavailableError, v14Api } from './api';
 import { AlertTriangle, ArrowRight, CheckCircle2, RefreshCw, ShieldCheck, WifiOff, X } from 'lucide-vue-next';
 import { NAlert, NButton, NModal, NSkeleton, NTag, useMessage } from 'naive-ui';
-import { computed, ref, watch } from 'vue';
+import { computed, onUnmounted, ref, watch } from 'vue';
 
 const props = defineProps<{
   show: boolean;
@@ -65,7 +65,10 @@ function invalidatePreviewRequest(): void {
   loading.value = false;
 }
 
+onUnmounted(invalidatePreviewRequest);
+
 async function loadPreview(): Promise<void> {
+  if (!props.show || applying.value) return;
   invalidatePreviewRequest();
   const seq = previewRequestSeq;
   const controller = new AbortController();
@@ -104,25 +107,30 @@ async function loadPreview(): Promise<void> {
 watch(
   () => [props.show, props.trigger, props.taskId, props.weekStart] as const,
   ([visible]) => {
-    invalidatePreviewRequest();
-    if (!visible) return;
-    appliedResult.value = null;
     applying.value = false;
+    appliedResult.value = null;
+    if (!visible) {
+      invalidatePreviewRequest();
+      preview.value = null;
+      return;
+    }
     void loadPreview();
   },
   { immediate: true },
 );
 
 async function confirmApply(): Promise<void> {
-  if (!preview.value || applying.value) return;
+  if (!props.show || !preview.value || applying.value || appliedResult.value || conflictError.value) return;
+  const seq = previewRequestSeq;
   if (preview.value.changes.length === 0) {
     message.info('当前没有需要调整的排程');
     return;
   }
   applying.value = true;
-  conflictError.value = null;
+  error.value = null;
   try {
     const result = await v14Api.applyReplan(buildReplanApplyInput(preview.value));
+    if (seq !== previewRequestSeq || !props.show) return;
     appliedResult.value = result;
     if (result.deduplicated) {
       message.info('该调整已应用过（幂等去重），未重复写入');
@@ -131,6 +139,7 @@ async function confirmApply(): Promise<void> {
     }
     emit('applied', result);
   } catch (err) {
+    if (seq !== previewRequestSeq || !props.show) return;
     if (isConflictError(err)) {
       conflictError.value = describeV14Error(err, '方案已过期，请重新预览后再确认');
     } else if (isEndpointUnavailableError(err)) {
@@ -139,12 +148,12 @@ async function confirmApply(): Promise<void> {
       error.value = describeV14Error(err, '应用调整失败');
     }
   } finally {
-    applying.value = false;
+    if (seq === previewRequestSeq) applying.value = false;
   }
 }
 
 function close(): void {
-  emit('update:show', false);
+  if (!applying.value) emit('update:show', false);
 }
 </script>
 
@@ -156,7 +165,10 @@ function close(): void {
     style="width: 760px; max-width: calc(100dvw - 16px)"
     :bordered="true"
     :content-style="{ maxHeight: '74dvh', overflowY: 'auto' }"
-    @update:show="emit('update:show', $event)"
+    :closable="!applying"
+    :mask-closable="!applying"
+    :close-on-esc="!applying"
+    @update:show="!$event && close()"
   >
     <div class="replan-body">
       <p class="replan-hint">
@@ -304,6 +316,7 @@ function close(): void {
 
     <template #footer>
       <div class="replan-footer">
+        <span v-if="applying" role="status">正在保存调整，完成后可关闭。</span>
         <NButton :disabled="applying" @click="close">
           <template #icon><X :size="13" /></template>
           {{ appliedResult ? '关闭' : loading ? '取消预览' : '拒绝，不调整' }}

@@ -9,6 +9,7 @@ import {
   ssrContextKey,
   unref,
 } from 'vue';
+import { renderToString } from 'vue/server-renderer';
 import { ApiError } from '@/api/client';
 import { api } from '@/api/endpoints';
 import { v14Api } from '@/modules/goals/api';
@@ -18,6 +19,7 @@ import type {
   GoalDecomposePreviewResponse,
   GoalDecompositionDraft,
   GoalDetail,
+  GoalInsightsResponse,
   ReplanApplyResult,
   ReplanChange,
   ReplanPreviewResponse,
@@ -26,7 +28,8 @@ import type {
   WeeklyPlanAllocation,
 } from '@/modules/goals/types';
 
-const { messageMocks, dialogMocks } = vi.hoisted(() => ({
+const { messageMocks, dialogMocks, modalEvents } = vi.hoisted(() => ({
+  modalEvents: vi.fn(),
   messageMocks: {
     info: vi.fn(),
     success: vi.fn(),
@@ -64,7 +67,8 @@ vi.mock('naive-ui', async () => {
   for (const name of names) {
     stubs[name] = define({
       name,
-      setup(_props, { slots }) {
+      setup(_props, { slots, emit, attrs }) {
+        if (name === 'NModal') modalEvents(attrs, () => emit('update:show', false));
         return () => createVNode('div', [slots.default?.()]);
       },
     });
@@ -76,6 +80,12 @@ vi.mock('naive-ui', async () => {
   };
 });
 
+vi.mock('vue-router', () => ({ useRouter: () => ({}), RouterLink: 'a' }));
+vi.mock('grid-layout-plus', () => ({ GridItem: 'div', GridLayout: 'div' }));
+import { useDashboardStore } from '@/stores/dashboard';
+import { useGoalsStore } from '@/stores/goals';
+import TodayView from '@/views/TodayView.vue';
+import GoalModal from '@/modules/goals/GoalModal.vue';
 import GoalDecomposeModal from '@/modules/goals/GoalDecomposeModal.vue';
 import GoalDetailModal from '@/modules/goals/GoalDetailModal.vue';
 import ReplanModal from '@/modules/goals/ReplanModal.vue';
@@ -191,6 +201,7 @@ function mountWithSetup<Props extends Record<string, unknown>>(
   return {
     state,
     setProp,
+    renderHtml: () => renderToString(h({ ...component, setup: () => setupState }, state), { modules: new Set() }),
     get setup() {
       return setupState;
     },
@@ -486,6 +497,220 @@ describe('goals UI component closed-loop flows', () => {
     while (mountedApps.length > 0) mountedApps.pop()?.();
     vi.useRealTimers();
     vi.restoreAllMocks();
+  });
+
+  it.each([
+    ['quarter', '2026-04-01', '2026-06-30'],
+    ['month', '2028-02-01', '2028-02-29'],
+    ['year', '2031-01-01', '2031-12-31'],
+    ['quarter', '2027-01-01', '2027-03-31'],
+  ])('GoalModal derives and saves %s starting %s', async (type, start, end) => {
+    const save = vi.spyOn(v14Api, 'updateGoal').mockResolvedValue(makeGoalDetail('g'));
+    const modal = mountWithSetup(GoalModal as never, { show: true, goal: makeGoalDetail('g') });
+    modal.setup.handlePeriodTypeChange(type);
+    modal.setup.form.period_start = start;
+    await nextTick();
+    expect(modal.setup.form.period_end).toBe(end);
+    await modal.setup.handleSubmit();
+    expect(save).toHaveBeenCalledWith('g', expect.objectContaining({ period_start: start, period_end: end }));
+  });
+
+  it('GoalModal keeps custom end dates and validates deadlines against the new range', async () => {
+    const save = vi.spyOn(v14Api, 'createGoal').mockResolvedValue(makeGoalDetail('g'));
+    const modal = mountWithSetup(GoalModal as never, { show: true });
+    modal.setup.handlePeriodTypeChange('custom');
+    Object.assign(modal.setup.form, { title: '目标', period_start: '2026-12-10', period_end: '2027-01-03', deadline: '2027-01-04' });
+    await modal.setup.handleSubmit();
+    expect(save).not.toHaveBeenCalled();
+    modal.setup.form.deadline = null;
+    await modal.setup.handleSubmit();
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ period_end: '2027-01-03' }));
+  });
+
+  it.each([true, false])('GoalDecomposeModal blocks creation during regeneration (fails=%s)', async (fails) => {
+    const next = deferred<GoalDecomposePreviewResponse>();
+    vi.spyOn(v14Api, 'previewDecomposition').mockResolvedValueOnce(previewResponse(makeDraft())).mockReturnValueOnce(next.promise);
+    const apply = vi.spyOn(v14Api, 'applyDecomposition').mockImplementation(async ({ draft }) => applyResponse(draft));
+    const modal = mountWithSetup(GoalDecomposeModal as never, { show: true });
+    modal.setup.text = 'A';
+    await modal.setup.generatePreview();
+    modal.setup.text = 'B';
+    const loading = modal.setup.generatePreview();
+    await modal.setup.applyDecomposition();
+    expect(apply).not.toHaveBeenCalled();
+    const b = makeDraft();
+    b.tasks[0]!.description = 'B 任务';
+    if (fails) next.reject(new Error('生成失败'));
+    else next.resolve(previewResponse(b));
+    await loading;
+    await modal.setup.applyDecomposition();
+    if (fails) expect(apply).not.toHaveBeenCalled();
+    else expect(apply.mock.calls[0]![0].draft.tasks[0]!.description).toBe('B 任务');
+  });
+
+  it('GoalDecomposeModal delegates only the submitted snapshot and unlocks after a failed create', async () => {
+    const draft = makeDraft();
+    draft.tasks[0]!.description = '提交时说明';
+    const preview = vi.spyOn(v14Api, 'previewDecomposition').mockResolvedValue(previewResponse(draft));
+    const pending = deferred<GoalDecomposeApplyResponse>();
+    const apply = vi.spyOn(v14Api, 'applyDecomposition').mockRejectedValueOnce(new Error('提交失败')).mockReturnValueOnce(pending.promise);
+    const delegate = vi.spyOn(api, 'createAiDelegation').mockResolvedValue({ created: true, data: { id: 'd1', status: 'running' } as never });
+    const modal = mountWithSetup(GoalDecomposeModal as never, { show: true });
+    modal.setup.text = 'A';
+    await modal.setup.generatePreview();
+    await modal.setup.applyDecomposition();
+    expect(modal.setup.error).toContain('提交失败');
+    expect(modal.setup.delegatableTasks).toEqual([]);
+    const creating = modal.setup.applyDecomposition();
+    await modal.setup.generatePreview();
+    expect(preview).toHaveBeenCalledTimes(1);
+    Object.assign(modal.setup.draft.tasks[0], { description: '未提交说明', delegate_hint: '未提交交付物' });
+    pending.resolve(applyResponse(draft));
+    await creating;
+    modal.setup.selectedDelegations = ['task-1'];
+    await modal.setup.confirmDelegations();
+    expect(delegate).toHaveBeenCalledWith(expect.objectContaining({ source_task_id: 'task-1', description: '提交时说明', expected_deliverable: '交付设计文档' }));
+    expect(apply.mock.calls[1]![0].draft.tasks[0]!.description).toBe('提交时说明');
+    expect(await modal.renderHtml()).toContain('尚未排入日程');
+  });
+
+  it.each([true, false])('GoalDecomposeModal retries only the failed delegation by ID (created=%s)', async (created) => {
+    vi.spyOn(v14Api, 'previewDecomposition').mockResolvedValue(previewResponse(makeDraft()));
+    vi.spyOn(v14Api, 'applyDecomposition').mockResolvedValue(applyResponse(makeDraft()));
+    const failed = { id: 'd1', status: 'failed', error: '桥接离线' };
+    const create = vi.spyOn(api, 'createAiDelegation')
+      .mockResolvedValueOnce({ created, data: failed as never })
+      .mockResolvedValueOnce({ created: true, data: { id: 'd2', status: 'running' } as never });
+    const retry = vi.spyOn(api, 'retryAiDelegation').mockResolvedValueOnce(failed as never)
+      .mockResolvedValueOnce({ id: 'd1', status: 'running' } as never);
+    const modal = mountWithSetup(GoalDecomposeModal as never, { show: true });
+    modal.setup.text = '目标';
+    await modal.setup.generatePreview();
+    await modal.setup.applyDecomposition();
+    messageMocks.success.mockClear();
+    modal.setup.selectedDelegations = ['task-1', 'task-2'];
+    await modal.setup.confirmDelegations();
+    expect(modal.setup.delegatedTaskIds).toEqual(['task-2']);
+    expect(modal.setup.selectedDelegations).toEqual(['task-1']);
+    expect(modal.setup.delegationError).toContain('桥接离线');
+    expect(messageMocks.success).not.toHaveBeenCalled();
+    await modal.setup.confirmDelegations();
+    expect(retry).toHaveBeenCalledWith('d1');
+    expect(modal.setup.delegationError).toContain('桥接离线');
+    await modal.setup.confirmDelegations();
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(retry.mock.calls).toEqual([['d1'], ['d1']]);
+    expect(modal.setup.delegationError).toBeNull();
+    expect(modal.setup.delegatedTaskIds).toEqual(['task-2', 'task-1']);
+  });
+
+  it.each(['success', 'failure'])('ReplanModal guards NModal close and ignores late apply %s', async (outcome) => {
+    const a = makeReplanPreview('timeout');
+    const b = makeReplanPreview('urgent_insert');
+    vi.spyOn(v14Api, 'previewReplan').mockResolvedValueOnce(a).mockResolvedValueOnce(b);
+    const old = deferred<ReplanApplyResult>();
+    const latest = deferred<ReplanApplyResult>();
+    vi.spyOn(v14Api, 'applyReplan').mockReturnValueOnce(old.promise).mockReturnValueOnce(latest.promise);
+    const closed = vi.fn();
+    const applied = vi.fn();
+    const modal = mountWithSetup(ReplanModal as never, { show: true, trigger: 'timeout' }, {
+      'onUpdate:show': closed, onApplied: applied,
+    });
+    await flushPromises();
+    const applyingA = modal.setup.confirmApply();
+    await modal.renderHtml();
+    const [attrs, dismiss] = modalEvents.mock.calls.at(-1)!;
+    dismiss();
+    modal.setup.close();
+    expect(closed).not.toHaveBeenCalled();
+    expect(attrs).toMatchObject({ 'close-on-esc': false, 'mask-closable': false, closable: false });
+    await modal.setProp('show', false);
+    await modal.setProp('trigger', 'urgent_insert');
+    await modal.setProp('show', true);
+    const applyingB = modal.setup.confirmApply();
+    if (outcome === 'success') old.resolve(makeReplanApplyResult(a));
+    else old.reject(new ApiError(409, 'CONFLICT', '旧冲突'));
+    await applyingA;
+    expect(modal.setup.applying).toBe(true);
+    expect(modal.setup.appliedResult).toBeNull();
+    expect(modal.setup.conflictError).toBeNull();
+    expect(applied).not.toHaveBeenCalled();
+    latest.resolve(makeReplanApplyResult(b));
+    await applyingB;
+    expect(modal.setup.appliedResult.trigger).toBe('urgent_insert');
+    expect(applied).toHaveBeenCalledTimes(1);
+    modal.setup.close();
+    expect(closed).toHaveBeenCalledWith(false);
+  });
+
+  it('WeeklyPlanModal refreshes the business clock for edits and confirmation across minutes and days', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-01-06T00:30:00Z'));
+    vi.spyOn(v14Api, 'previewWeeklyPlan').mockResolvedValue(makeWeeklyPlan());
+    vi.spyOn(api, 'listTasks').mockResolvedValue({ data: [] } as never);
+    const apply = vi.spyOn(v14Api, 'applyWeeklyPlan').mockRejectedValue(new Error('不能提交'));
+    const modal = mountWithSetup(WeeklyPlanModal as never, { show: true, initialWeekStart: '2026-01-05' });
+    await flushPromises();
+    modal.setup.openConfirm();
+    vi.setSystemTime(new Date('2026-01-06T01:01:00Z'));
+    await modal.setup.confirmApply();
+    expect(apply).not.toHaveBeenCalled();
+    expect(modal.setup.validation.errors[0]).toContain('已开始');
+    vi.setSystemTime(new Date('2026-01-06T02:30:00Z'));
+    modal.setup.handleTimeChange('a1', '10:00', '11:00');
+    expect(modal.setup.allocations[0].start_time).toBe('09:00');
+    modal.setup.handleMove('a1', '2026-01-08');
+    vi.setSystemTime(new Date('2026-01-06T16:01:00Z'));
+    modal.setup.handleMove('a1', '2026-01-06');
+    expect(modal.setup.allocations[0].date).toBe('2026-01-08');
+    await modal.setup.confirmApply();
+    expect(modal.setup.validation.errors.join()).toContain('已过去');
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('WeeklyPlanModal renders the apply error alongside the retained edits', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-01-06T00:30:00Z'));
+    vi.spyOn(v14Api, 'previewWeeklyPlan').mockResolvedValue(makeWeeklyPlan());
+    vi.spyOn(api, 'listTasks').mockResolvedValue({ data: [] } as never);
+    vi.spyOn(v14Api, 'applyWeeklyPlan').mockRejectedValue(new ApiError(400, 'BAD_REQUEST', '依赖顺序错误'));
+    const modal = mountWithSetup(WeeklyPlanModal as never, { show: true, initialWeekStart: '2026-01-05' });
+    await flushPromises();
+    modal.setup.handleTimeChange('a1', '10:00', '11:00');
+    modal.setup.openConfirm();
+    await modal.setup.confirmApply();
+    expect(modal.setup.allocations[0].start_time).toBe('10:00');
+    expect(await modal.renderHtml()).toContain('依赖顺序错误');
+  });
+
+  it('TodayView uses deduplicated weekly focus and reloads goal progress on completion and undo', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-01-06T00:30:00Z'));
+    const dashboard = useDashboardStore();
+    vi.spyOn(dashboard, 'fetchToday').mockResolvedValue(undefined);
+    dashboard.data = { date: '2026-01-06', focus_summary: { completed_sessions: 0, focus_minutes: 0 } } as never;
+    const goal = { ...makeGoalDetail('g'), invested_minutes: 60, progress_percent: 0 };
+    const goals = useGoalsStore();
+    const list = vi.spyOn(v14Api, 'listGoals').mockResolvedValue({ data: [goal], total: 1 });
+    await goals.ensureLoaded();
+    const insights = vi.spyOn(v14Api, 'getGoalInsights').mockResolvedValue({
+      period: { start: '2026-01-05' }, metrics: { investment: { core_focus_minutes: 0 } },
+    } as GoalInsightsResponse);
+    vi.spyOn(api, 'updateTask').mockResolvedValue({} as never);
+    const modal = mountWithSetup(TodayView as never, {});
+    await flushPromises();
+    expect(insights.mock.calls[0]?.[0]).toMatchObject({ period: 'this_week' });
+    expect(modal.setup.weeklyInvestedMinutes).toBe(0);
+    list.mockResolvedValueOnce({ data: [{ ...goal, progress_percent: 100 }], total: 1 });
+    await modal.setup.toggleTaskStatus({ id: 't1', status: 'todo' });
+    expect(modal.setup.weeklyGoalOverview.averagePercent).toBe(100);
+    await modal.setup.toggleTaskStatus({ id: 't1', status: 'done' });
+    expect(modal.setup.weeklyGoalOverview.averagePercent).toBe(0);
+    insights.mockRejectedValueOnce(new Error('洞察不可用'));
+    dashboard.data!.focus_summary.completed_sessions++;
+    await flushPromises();
+    expect(modal.setup.weeklyInvestedMinutes).toBeNull();
+    expect(modal.setup.showWeeklyGoals).toBe(true);
   });
 
   it('WeeklyPlanModal adjusts allocation time, posts edited items once, and blocks duplicate confirm', async () => {

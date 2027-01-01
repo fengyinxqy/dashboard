@@ -54,7 +54,7 @@ import {
   useDialog,
   useMessage,
 } from 'naive-ui';
-import { computed, ref, watch } from 'vue';
+import { computed, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { api } from '@/api/endpoints';
 
 const props = defineProps<{ show: boolean }>();
@@ -88,6 +88,8 @@ const delegationError = ref<string | null>(null);
 let previewRequestSeq = 0;
 let previewAbort: AbortController | null = null;
 const delegationRequestIds = new Map<string, string>();
+const failedDelegations = ref(new Map<string, string>());
+const submittedDraft = shallowRef<GoalDecompositionDraft | null>(null);
 
 const periodTypeOptions = [
   { label: '年度', value: 'year' as const },
@@ -186,6 +188,8 @@ function isTaskInFirstWeek(tempId: string): boolean {
 function resetState(): void {
   invalidatePreviewRequest();
   delegationRequestIds.clear();
+  failedDelegations.value.clear();
+  submittedDraft.value = null;
   text.value = '';
   useAi.value = false;
   loading.value = false;
@@ -217,8 +221,10 @@ watch(
   { immediate: true },
 );
 
+onUnmounted(invalidatePreviewRequest);
+
 async function generatePreview(): Promise<void> {
-  if (applying.value) return;
+  if (!props.show || applying.value || createdResult.value) return;
   const trimmed = text.value.trim();
   if (trimmed.length < 1) {
     message.warning('请先用自然语言描述目标');
@@ -405,23 +411,24 @@ function moveMilestone(index: number, delta: number): void {
 }
 
 async function applyDecomposition(): Promise<void> {
-  if (!draft.value || applying.value || createdResult.value) return;
-  const normalized = normalizedDraft.value;
-  if (!normalized) return;
+  if (!props.show || loading.value || applying.value || createdResult.value || !draft.value) return;
+  syncFirstWeekFlags();
   if (!validation.value.ok) {
     message.warning(`请先修正 ${validation.value.errors.length} 项草稿问题`);
     return;
   }
-  syncFirstWeekFlags();
+  const seq = previewRequestSeq;
+  const snapshot = cloneDraft(recalcFirstWeekTotal(draft.value));
   applying.value = true;
   error.value = null;
   conflictError.value = null;
   try {
-    const key = buildDecompositionApplyKey(normalized);
     const result = await v14Api.applyDecomposition({
-      draft: normalized,
-      idempotency_key: key,
+      draft: snapshot,
+      idempotency_key: buildDecompositionApplyKey(snapshot),
     });
+    if (seq !== previewRequestSeq || !props.show) return;
+    submittedDraft.value = snapshot;
     delegationRequestIds.clear();
     createdResult.value = result;
     selectedDelegations.value = [];
@@ -433,6 +440,7 @@ async function applyDecomposition(): Promise<void> {
     }
     emit('created', result.goal);
   } catch (err) {
+    if (seq !== previewRequestSeq || !props.show) return;
     if (isConflictError(err)) {
       conflictError.value = describeV14Error(err, '目标或任务数据已变化，请重新生成预览后再确认');
     } else if (isEndpointUnavailableError(err)) {
@@ -441,17 +449,18 @@ async function applyDecomposition(): Promise<void> {
       error.value = describeV14Error(err, '创建目标与任务失败');
     }
   } finally {
-    applying.value = false;
+    if (seq === previewRequestSeq) applying.value = false;
   }
 }
 
 const delegatableTasks = computed(() => {
   const result = createdResult.value;
-  if (!result || !draft.value) return [];
+  const snapshot = submittedDraft.value;
+  if (!result || !snapshot) return [];
   return result.tasks
     .filter((t) => result.delegatable_task_ids.includes(t.id))
     .map((t) => {
-      const draftTask = draft.value?.tasks.find((dt) => dt.temp_id === t.temp_id);
+      const draftTask = snapshot.tasks.find((dt) => dt.temp_id === t.temp_id);
       return {
         id: t.id,
         title: t.title,
@@ -478,41 +487,50 @@ function getDelegationRequestId(taskId: string): string {
 }
 
 async function confirmDelegations(): Promise<void> {
-  if (delegating.value) return;
+  if (!props.show || delegating.value || !createdResult.value) return;
   const targets = pendingDelegations.value;
   if (targets.length === 0) return;
+  const seq = previewRequestSeq;
+  const failures: string[] = [];
+  let reused = 0;
+  let succeeded = 0;
   delegating.value = true;
   delegationError.value = null;
-  const succeeded: string[] = [];
-  let reused = 0;
   try {
     for (const task of targets) {
-      const res = await api.createAiDelegation({
-        request_id: getDelegationRequestId(task.id),
-        source_task_id: task.id,
-        title: task.title,
-        description: task.description || `来自目标「${createdResult.value?.goal.title ?? ''}」的任务：${task.title}`,
-        expected_deliverable: task.hint || `完成「${task.title}」并回传可验收结果`,
-      });
-      if (!res.created) reused += 1;
-      succeeded.push(task.id);
-      delegatedTaskIds.value = [...delegatedTaskIds.value, task.id];
+      const existingId = failedDelegations.value.get(task.id);
+      const { data, created } = existingId
+        ? { data: await api.retryAiDelegation(existingId), created: false }
+        : await api.createAiDelegation({
+            request_id: getDelegationRequestId(task.id),
+            source_task_id: task.id,
+            title: task.title,
+            description: task.description || `来自目标「${createdResult.value.goal.title}」的任务：${task.title}`,
+            expected_deliverable: task.hint || `完成「${task.title}」并回传可验收结果`,
+          });
+      if (seq !== previewRequestSeq || !props.show) return;
+      if (data.status === 'failed') {
+        failedDelegations.value.set(task.id, data.id);
+        failures.push(`「${task.title}」已记录，远端提交失败（${data.error || '桥接暂不可用'}）`);
+        continue;
+      }
+      failedDelegations.value.delete(task.id);
+      if (!created) reused += 1;
+      succeeded += 1;
+      delegatedTaskIds.value.push(task.id);
     }
-    if (reused > 0) {
-      message.success(`已确认委派 ${succeeded.length} 项 AI 任务（其中 ${reused} 项复用已有委派记录，未重复创建）`);
-    } else {
-      message.success(`已单独确认委派 ${succeeded.length} 项 AI 任务`);
-    }
-    selectedDelegations.value = selectedDelegations.value.filter(
-      (id) => !delegatedTaskIds.value.includes(id),
-    );
   } catch (err) {
-    selectedDelegations.value = selectedDelegations.value.filter(
-      (id) => !delegatedTaskIds.value.includes(id),
-    );
-    delegationError.value = describeV14Error(err, '创建 AI 委派失败');
+    failures.push(describeV14Error(err, '创建 AI 委派失败'));
   } finally {
-    delegating.value = false;
+    if (seq === previewRequestSeq) delegating.value = false;
+  }
+  if (seq !== previewRequestSeq || !props.show) return;
+  selectedDelegations.value = selectedDelegations.value.filter((id) => !delegatedTaskIds.value.includes(id));
+  if (failures.length) {
+    delegationError.value = `已委派 ${succeeded} 项。${failures.join('。')}。可重试所选任务或到 AI 任务中心核对记录。`;
+  } else {
+    const note = reused ? `（其中 ${reused} 项复用已有委派记录，未重复创建）` : '';
+    message.success(`已确认委派 ${succeeded} 项 AI 任务${note}`);
   }
 }
 
@@ -591,7 +609,7 @@ function methodTagType(m: 'local' | 'ai' | 'fallback'): 'success' | 'info' | 'wa
             {{ loading ? '正在生成草稿…' : '生成可编辑草稿' }}
           </NButton>
         </div>
-        <p class="gd-hint">生成后只得到可编辑草稿；只有点击「确认创建」才会写入目标、里程碑、任务与首周计划，AI 委派需另行确认。</p>
+        <p class="gd-hint">确认创建后会保存目标、里程碑和任务。首周安排仅为建议，请在「周一规划」中另行预览并确认排程。AI 委派也需单独确认。</p>
       </section>
 
       <!-- 不可用 -->
@@ -612,12 +630,12 @@ function methodTagType(m: 'local' | 'ai' | 'fallback'): 'success' | 'info' | 'wa
         <NButton size="small" type="primary" @click="generatePreview">重试</NButton>
       </section>
 
-      <div v-else-if="loading && !draft" class="gd-skeleton">
+      <div v-else-if="loading || applying" class="gd-skeleton">
         <NSkeleton text :repeat="7" />
       </div>
 
       <!-- 已创建结果 -->
-      <template v-if="createdResult && draft">
+      <template v-if="createdResult">
         <section class="created-banner" aria-live="polite">
           <CheckCircle2 :size="20" class="created-icon" aria-hidden="true" />
           <div class="created-copy">
@@ -626,8 +644,8 @@ function methodTagType(m: 'local' | 'ai' | 'fallback'): 'success' | 'info' | 'wa
             </strong>
             <span class="tabular-nums">
               目标「{{ createdResult.goal.title }}」· 里程碑 {{ createdResult.milestones.length }} 个 · 任务
-              {{ createdResult.tasks.length }} 个 · 依赖 {{ createdResult.dependencies.length }} 条 · 首周计划
-              {{ createdResult.first_week_plan.total_minutes }} 分钟
+              {{ createdResult.tasks.length }} 个 · 依赖 {{ createdResult.dependencies.length }} 条 · 首周建议
+              {{ createdResult.first_week_plan.total_minutes }} 分钟，尚未排入日程。请在「周一规划」中预览并确认。
             </span>
           </div>
         </section>
@@ -691,12 +709,13 @@ function methodTagType(m: 'local' | 'ai' | 'fallback'): 'success' | 'info' | 'wa
                 >
                   已委派
                 </NTag>
+                <NTag v-else-if="failedDelegations.has(task.id)" size="tiny" type="error">远端提交失败</NTag>
               </li>
             </ul>
             <NAlert v-if="delegationError" type="error" :bordered="false">
               <div class="alert-row">
                 <span>{{ delegationError }}</span>
-                <NButton size="tiny" :disabled="delegating" @click="confirmDelegations">重试</NButton>
+                <NButton size="tiny" :disabled="delegating || !pendingDelegations.length" @click="confirmDelegations">重试所选任务</NButton>
               </div>
             </NAlert>
             <div class="delegation-actions">
@@ -716,7 +735,7 @@ function methodTagType(m: 'local' | 'ai' | 'fallback'): 'success' | 'info' | 'wa
       </template>
 
       <!-- 可编辑草稿 -->
-      <template v-if="draft && !createdResult">
+      <template v-if="draft && !createdResult && !loading && !applying">
         <NAlert v-if="conflictError" type="warning" :bordered="false" title="提交冲突">
           {{ conflictError }}
         </NAlert>
@@ -999,7 +1018,7 @@ function methodTagType(m: 'local' | 'ai' | 'fallback'): 'success' | 'info' | 'wa
         <!-- 首周计划 -->
         <section class="draft-section">
           <div class="gd-section-head">
-            <h3 class="gd-section-title">首周计划（{{ draft.first_week_plan.week_start }} ~ {{ draft.first_week_plan.week_end }}）</h3>
+            <h3 class="gd-section-title">首周建议（{{ draft.first_week_plan.week_start }} ~ {{ draft.first_week_plan.week_end }}）</h3>
             <div class="fw-head-right">
               <span class="tabular-nums fw-total">合计 {{ normalizedDraft?.first_week_plan.total_minutes ?? 0 }} 分钟</span>
               <NButton size="tiny" secondary @click="addFirstWeekItem">
@@ -1074,7 +1093,7 @@ function methodTagType(m: 'local' | 'ai' | 'fallback'): 'success' | 'info' | 'wa
             v-if="draft && !createdResult"
             type="primary"
             :loading="applying"
-            :disabled="applying || !validation.ok"
+            :disabled="loading || applying || !validation.ok"
             @click="applyDecomposition"
           >
             <template #icon><ShieldCheck :size="14" /></template>

@@ -16,6 +16,7 @@ import InsightsHeatmapCard from '@/components/insights/InsightsHeatmapCard.vue';
 import InsightsKpiSummary from '@/components/insights/InsightsKpiSummary.vue';
 import InsightsMilestonesCard from '@/components/insights/InsightsMilestonesCard.vue';
 import InsightsModuleBoundary from '@/components/insights/InsightsModuleBoundary.vue';
+import GoalInsightsPanel from '@/modules/goals/GoalInsightsPanel.vue';
 import { ensureInsightsModulesBootstrapped } from '@/modules/insights/bootstrap';
 import {
   getInsightsDetailTab,
@@ -524,6 +525,9 @@ onMounted(async () => {
         @update:week-start="(w: string | null) => (store.weeklyReportWeekStart = w)"
       />
     </InsightsModuleBoundary>
+
+    <!-- v1.4 目标洞察与下周建议带入（接口未就绪时仅展示降级提示，不影响既有复盘） -->
+    <GoalInsightsPanel v-if="!isFirstUse" :query="store.activeQuery" />
 
     <!-- Layer 4: Registered Trend & Detail Single-Card Tabs (Collapsed by Default per ARIE-39 #2 & #3) -->
     <section

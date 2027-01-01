@@ -10,6 +10,12 @@ const router = createRouter({
       meta: { title: '今日工作台' },
     },
     {
+      path: '/goals',
+      name: 'goals',
+      component: () => import('@/modules/goals/GoalsView.vue'),
+      meta: { title: '目标' },
+    },
+    {
       path: '/insights',
       name: 'insights',
       component: () => import('@/views/InsightsView.vue'),

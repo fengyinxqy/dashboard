@@ -4,6 +4,7 @@ import {
   Archive,
   Bot,
   CalendarPlus,
+  CalendarRange,
   Check,
   CheckCircle2,
   Circle,
@@ -36,6 +37,7 @@ import AiDelegationDetailDrawer from '@/components/AiDelegationDetailDrawer.vue'
 import EventModal from '@/components/EventModal.vue';
 import HabitModal from '@/components/HabitModal.vue';
 import TaskModal from '@/components/TaskModal.vue';
+import WeeklyPlanModal from '@/modules/goals/WeeklyPlanModal.vue';
 import { getAiStatusMeta, useAiDelegationsStore } from '@/stores/aiDelegations';
 import { formatLocalDate, formatShortDate, getRecentDates, getWeekdayLabel } from '@/utils/date';
 
@@ -78,6 +80,16 @@ const quickTitle = ref('');
 const addingTask = ref(false);
 
 const taskModalOpen = ref(false);
+const weeklyPlanModalOpen = ref(false);
+
+function openWeeklyPlan(): void {
+  weeklyPlanModalOpen.value = true;
+}
+
+function handleWeeklyPlanChanged(): void {
+  void loadTasks();
+  void loadAuxiliary();
+}
 const editingTask = ref<Task | null>(null);
 
 // AI delegation & scheduling modals
@@ -375,6 +387,10 @@ onUnmounted(() => {
         <p class="page-subtitle">管理全部待办事项，并用 14 天矩阵追踪每日习惯连续打卡。</p>
       </div>
       <div class="header-btns">
+        <NButton secondary @click="openWeeklyPlan">
+          <template #icon><CalendarRange :size="15" aria-hidden="true" /></template>
+          周一规划
+        </NButton>
         <NButton secondary @click="openCreateHabit">
           <template #icon><Flame :size="15" aria-hidden="true" /></template>
           新建习惯
@@ -862,6 +878,7 @@ onUnmounted(() => {
       :delegation-id="activeDelegationId"
       @updated="() => { loadTasks(); loadAuxiliary(); }"
     />
+    <WeeklyPlanModal v-model:show="weeklyPlanModalOpen" @changed="handleWeeklyPlanChanged" />
   </div>
 </template>
 

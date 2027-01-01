@@ -1819,7 +1819,7 @@ function buildReplanPreviewInternal(
   if (input.trigger !== 'week_unreachable' && !task) {
     throw AppError.notFound('任务');
   }
-  if (task && (input.trigger === 'urgent_insert' || input.trigger === 'timeout')) {
+  if (task && input.trigger === 'urgent_insert') {
     assertTaskSchedulable(context, task.id);
   }
 
@@ -1968,6 +1968,8 @@ function buildReplanPreviewInternal(
         related_task_ids: [task.id],
       });
     } else {
+      // 只有确实需要排期的 todo 任务才校验活动委派
+      assertTaskSchedulable(context, task.id);
       const movableFuture = eventState
         .filter(
           (event) =>
@@ -2248,6 +2250,13 @@ function buildReplanPreviewInternal(
         id: 'delay_task_closed',
         title: '任务已结束',
         text: '该任务已完成或已取消，无需继续延期处理。',
+        related_task_ids: [task.id],
+      });
+    } else if (context.delegatedTaskIds.has(task.id)) {
+      nextActions.push({
+        id: 'delay_task_delegated',
+        title: '任务已交给 AI 执行',
+        text: '该任务由 AI 委派执行，不参与个人日程重排与截止日延期。',
         related_task_ids: [task.id],
       });
     } else {
@@ -2714,6 +2723,9 @@ export async function applyReplan(
       if (change.action === 'defer') {
         if (task.status !== 'todo' || task.cancelled_at) {
           throw AppError.conflict(`任务「${task.title}」已完成或已取消，无法延期`);
+        }
+        if (context.delegatedTaskIds.has(task.id)) {
+          throw AppError.conflict(`任务「${task.title}」已交给 AI 执行，不可延后个人截止日期`);
         }
         const targetDate = change.target_date;
         if (!targetDate) throw AppError.badRequest('defer 需要 target_date');

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { applyReplan, applyWeeklyPlan, createWeeklyPlanPreview, getWeeklyPlan, previewReplan } from '../src/services/weekly-plans';
 import {
-  apiCall, createV14Env, seedDelegation, seedDependency, seedEvent, seedTask,
+  apiCall, createV14Env, seedCarryover, seedDelegation, seedDependency, seedEvent, seedTask,
   V14_NOW_MS as noon, V14_TODAY as today, type V14Env,
 } from './v14-helpers';
 
@@ -182,5 +182,42 @@ describe('任务可排程状态', () => {
       ],
     }, noon)).rejects.toMatchObject(conflict);
     expect(await env.db.prepare('SELECT * FROM events').all()).toEqual([]);
+  });
+});
+
+describe('超时与连续延期预览的状态处理', () => {
+  const overdue = '2026-03-09';
+  it('已完成任务的 timeout 预览返回提示而非 409', async () => {
+    await seedTask(env.db, { id: 'done', status: 'done', completed_at: new Date(noon).toISOString(), due_date: overdue });
+    const res = await previewReplan(env.db, { trigger: 'timeout', task_id: 'done' }, noon);
+    expect(res.next_actions).toMatchObject([{ id: 'timeout_task_done', related_task_ids: ['done'] }]);
+    expect(res.changes).toEqual([]);
+  });
+
+  it('已取消任务的 timeout 预览返回未检测到超时而非 409', async () => {
+    await seedTask(env.db, { id: 'cancelled', cancelled_at: new Date(noon).toISOString(), due_date: overdue });
+    const res = await previewReplan(env.db, { trigger: 'timeout', task_id: 'cancelled' }, noon);
+    expect(res.next_actions).toMatchObject([{ id: 'timeout_not_detected', related_task_ids: ['cancelled'] }]);
+    expect(res.changes).toEqual([]);
+  });
+
+  it('已委派任务的 timeout 预览仍返回 409', async () => {
+    await seedTask(env.db, { id: 'delegated', due_date: overdue });
+    await seedDelegation(env.db, { id: 'd', source_task_id: 'delegated' });
+    await expect(previewReplan(env.db, { trigger: 'timeout', task_id: 'delegated' }, noon)).rejects.toMatchObject(conflict);
+  });
+
+  it('已委派任务的连续延期预览不生成变更，应用 defer 返回 409', async () => {
+    await seedTask(env.db, { id: 'delegated', due_date: overdue });
+    await seedDelegation(env.db, { id: 'd', source_task_id: 'delegated' });
+    await seedCarryover(env.db, { id: 'c1', date: '2026-03-06', task_id: 'delegated', action: 'move', target_date: '2026-03-07' });
+    const preview = await previewReplan(env.db, { trigger: 'consecutive_delay', task_id: 'delegated' }, noon);
+    expect(preview.changes).toEqual([]);
+    expect(preview.next_actions).toMatchObject([{ id: 'delay_task_delegated', related_task_ids: ['delegated'] }]);
+    await expect(applyReplan(env.db, {
+      trigger: 'consecutive_delay', baseline_version: preview.baseline_version, idempotency_key: 'defer-delegated',
+      changes: [{ action: 'defer', task_id: 'delegated', target_date: tomorrow }],
+    }, noon)).rejects.toMatchObject(conflict);
+    expect(await env.db.prepare('SELECT due_date FROM tasks WHERE id = ?').get('delegated')).toMatchObject({ due_date: overdue });
   });
 });

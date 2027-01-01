@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { CountdownWithDays, Event, Task } from '@dashboard/shared';
 import {
+  CalendarRange,
   ChevronLeft,
   ChevronRight,
   Hourglass,
@@ -21,6 +22,7 @@ import {
   type TimelineEventDragResult,
   useTimelineEventDrag,
 } from '@/composables/useTimelineEventDrag';
+import WeeklyPlanModal from '@/modules/goals/WeeklyPlanModal.vue';
 import { useDashboardStore } from '@/stores/dashboard';
 import {
   addDays,
@@ -71,6 +73,16 @@ const countdowns = ref<CountdownWithDays[]>([]);
 const countdownsLoading = ref(false);
 
 const eventModalOpen = ref(false);
+const weeklyPlanModalOpen = ref(false);
+
+function openWeeklyPlan(): void {
+  weeklyPlanModalOpen.value = true;
+}
+
+function handleWeeklyPlanChanged(): void {
+  void loadEvents();
+  void dashboardStore.fetchToday({ silent: true });
+}
 const editingEvent = ref<Event | null>(null);
 const defaultEventDate = ref(formatLocalDate());
 const defaultEventStart = ref('09:00');
@@ -468,6 +480,10 @@ onUnmounted(() => {
         <p class="page-subtitle">按日 / 周点击或竖向拖选排期，上下拖动日程可快速调整时间，并管理重要节点倒计时。</p>
       </div>
       <div class="header-btns">
+        <NButton secondary @click="openWeeklyPlan">
+          <template #icon><CalendarRange :size="15" /></template>
+          周一规划
+        </NButton>
         <NButton secondary @click="openCreateCountdown">
           <template #icon><Hourglass :size="15" /></template>
           新建倒计时
@@ -798,6 +814,11 @@ onUnmounted(() => {
       v-model:show="countdownModalOpen"
       :countdown="editingCountdown"
       @saved="loadCountdowns"
+    />
+
+    <WeeklyPlanModal
+      v-model:show="weeklyPlanModalOpen"
+      @changed="handleWeeklyPlanChanged"
     />
   </div>
 </template>

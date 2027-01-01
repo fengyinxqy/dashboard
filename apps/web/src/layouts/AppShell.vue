@@ -16,6 +16,7 @@ import {
   Search,
   StretchHorizontal,
   Sun,
+  Target,
   Timer,
 } from 'lucide-vue-next';
 import { NButton, NDrawer, NDrawerContent, NTooltip, useMessage } from 'naive-ui';
@@ -69,6 +70,7 @@ const aiAttentionCount = computed(() => aiStore.attentionCount);
 
 const navItems = [
   { to: '/', label: '今日工作台', icon: LayoutDashboard },
+  { to: '/goals', label: '目标', icon: Target },
   { to: '/insights', label: '洞察', icon: LineChart },
   { to: '/tasks', label: '任务与习惯', icon: CheckSquare },
   { to: '/ai-tasks', label: 'AI 任务中心', icon: Bot },

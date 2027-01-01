@@ -56,9 +56,19 @@ import LinkBadge from '@/components/LinkBadge.vue';
 import LinkModal from '@/components/LinkModal.vue';
 import TaskModal from '@/components/TaskModal.vue';
 import TodayWidgetFrame from '@/components/TodayWidgetFrame.vue';
+import {
+  computeWeeklyGoalOverview,
+  formatDuration as formatGoalDuration,
+  formatGoalProgress,
+  getMondayOf,
+  getSundayOf,
+  GOAL_PRIORITY_SHORT,
+  GOAL_STATUS_LABELS,
+} from '@/modules/goals/engine';
 import { getAiStatusMeta, useAiDelegationsStore } from '@/stores/aiDelegations';
 import { useDashboardStore } from '@/stores/dashboard';
 import { useFocusTimerStore } from '@/stores/focusTimer';
+import { useGoalsStore } from '@/stores/goals';
 import { useThemeStore } from '@/stores/theme';
 import { useTodayLayoutStore } from '@/stores/todayLayout';
 import {
@@ -289,6 +299,21 @@ const editingLink = ref<Link | null>(null);
 
 const todayStr = computed(() => dashboard.data?.date ?? formatLocalDate());
 const isPastToday = computed(() => isPastDate(todayStr.value));
+
+// v1.4 本周目标进展：接口未就绪时自动隐藏，不影响今日工作台既有模块
+const goalsStore = useGoalsStore();
+const weeklyGoalOverview = computed(() =>
+  computeWeeklyGoalOverview(goalsStore.goals, getMondayOf(todayStr.value)),
+);
+const weeklyGoalRange = computed(
+  () => `${getMondayOf(todayStr.value)} ~ ${getSundayOf(getMondayOf(todayStr.value))}`,
+);
+const showWeeklyGoals = computed(
+  () =>
+    goalsStore.available !== false &&
+    goalsStore.error === null &&
+    (goalsStore.loading || weeklyGoalOverview.value.items.length > 0),
+);
 const greeting = computed(() => getGreeting());
 const fullDateLabel = computed(() => formatChineseDateFull(todayStr.value));
 
@@ -724,6 +749,7 @@ function openEditLink(link: Link): void {
 
 onMounted(() => {
   void dashboard.fetchToday({ silent: Boolean(dashboard.data) });
+  void goalsStore.ensureLoaded();
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
     compactMediaQuery = window.matchMedia(COMPACT_BREAKPOINT_QUERY);
     handleCompactMediaChange();
@@ -1021,6 +1047,76 @@ onUnmounted(() => {
             </button>
           </div>
         </div>
+      </section>
+
+      <!-- v1.4 本周目标进展 -->
+      <section
+        v-if="showWeeklyGoals"
+        class="surface-card weekly-goals-card"
+        aria-label="本周目标进展"
+      >
+        <div class="weekly-goals-head">
+          <div class="weekly-goals-title-row">
+            <h2 class="weekly-goals-title">本周目标进展</h2>
+            <span class="weekly-goals-range tabular-nums">{{ weeklyGoalRange }}</span>
+          </div>
+          <RouterLink to="/goals" class="weekly-goals-link">
+            查看全部目标
+            <ArrowUpRight :size="13" aria-hidden="true" />
+          </RouterLink>
+        </div>
+
+        <div v-if="goalsStore.loading && weeklyGoalOverview.items.length === 0" class="weekly-goals-loading">
+          <NSkeleton text :repeat="2" />
+        </div>
+        <template v-else>
+          <div class="weekly-goals-summary tabular-nums">
+            <span>本周推进 <strong>{{ weeklyGoalOverview.items.length }}</strong> 个目标</span>
+            <span>
+              平均完成率
+              <strong>{{ weeklyGoalOverview.averagePercent === null ? '—' : `${weeklyGoalOverview.averagePercent}%` }}</strong>
+            </span>
+            <span>本周投入 <strong>{{ formatGoalDuration(weeklyGoalOverview.totalInvestedMinutes) }}</strong></span>
+            <span>
+              里程碑
+              <strong>{{ weeklyGoalOverview.milestonesDone }} / {{ weeklyGoalOverview.milestonesTotal }}</strong>
+            </span>
+          </div>
+          <ul class="weekly-goals-list">
+            <li v-for="goal in weeklyGoalOverview.items.slice(0, 4)" :key="goal.id" class="weekly-goal-item">
+              <div class="weekly-goal-main">
+                <div class="weekly-goal-title-row">
+                  <RouterLink to="/goals" class="weekly-goal-title">{{ goal.title }}</RouterLink>
+                  <NTag size="tiny" :bordered="false" :type="goal.priority === 'high' ? 'error' : goal.priority === 'medium' ? 'warning' : 'default'">
+                    {{ GOAL_PRIORITY_SHORT[goal.priority] }}
+                  </NTag>
+                  <NTag v-if="goal.status !== 'active'" size="tiny" :bordered="false">
+                    {{ GOAL_STATUS_LABELS[goal.status] }}
+                  </NTag>
+                </div>
+                <div class="weekly-goal-progress">
+                  <div class="weekly-goal-bar" aria-hidden="true">
+                    <div
+                      class="weekly-goal-bar-fill"
+                      :style="{ width: `${formatGoalProgress(goal).percent ?? 0}%` }"
+                    />
+                  </div>
+                  <span class="weekly-goal-percent tabular-nums">
+                    {{
+                      formatGoalProgress(goal).percent !== null
+                        ? `${formatGoalProgress(goal).percent}%`
+                        : formatGoalProgress(goal).nullReasonText
+                    }}
+                  </span>
+                </div>
+              </div>
+              <div class="weekly-goal-meta tabular-nums">
+                <span>投入 {{ formatGoalDuration(goal.invested_minutes) }}</span>
+                <span>截止 {{ goal.effective_deadline }}</span>
+              </div>
+            </li>
+          </ul>
+        </template>
       </section>
 
       <!-- Collapsible "AI 正在为我工作" Card -->
@@ -2914,6 +3010,155 @@ onUnmounted(() => {
 
 @media (max-width: 600px) {
   .hud-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* v1.4 本周目标进展 */
+.weekly-goals-card {
+  padding: 14px 16px;
+  margin-bottom: var(--section-gap);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.weekly-goals-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.weekly-goals-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.weekly-goals-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.weekly-goals-range {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.weekly-goals-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.weekly-goals-link:hover {
+  text-decoration: underline;
+}
+
+.weekly-goals-summary {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.weekly-goals-summary strong {
+  color: var(--text-primary);
+}
+
+.weekly-goals-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.weekly-goal-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.weekly-goal-main {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.weekly-goal-title-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.weekly-goal-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.weekly-goal-title:hover {
+  color: var(--accent);
+}
+
+.weekly-goal-progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.weekly-goal-bar {
+  flex: 1;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+  overflow: hidden;
+}
+
+.weekly-goal-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.weekly-goal-percent {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.weekly-goal-meta {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+@media (max-width: 767px) {
+  .weekly-goals-list {
     grid-template-columns: 1fr;
   }
 }

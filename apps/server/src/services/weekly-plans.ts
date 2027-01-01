@@ -284,11 +284,13 @@ function findFreeSlot(input: {
   events: EventLike[];
   dailyPlansByDate: Map<string, DailyPlanRow>;
   dueDate?: string | null;
+  notBefore?: EndPoint | null;
   workStartOverride?: string;
   workEndOverride?: string;
 }): FreeSlot | null {
-  const from = compareDates(input.startDate, input.today) < 0 ? input.today : input.startDate;
-  const dates = enumerateDates(from, input.endDate, 60);
+  let from = compareDates(input.startDate, input.today) < 0 ? input.today : input.startDate;
+  if (input.notBefore && compareDates(input.notBefore.date, from) > 0) from = input.notBefore.date;
+  const dates = enumerateDates(from, input.endDate, 30);
   for (const date of dates) {
     // 已逾期的截止日不再约束新排期（由调用方给出延后建议）
     if (
@@ -310,11 +312,12 @@ function findFreeSlot(input: {
     if (state.allocatable_minutes < input.duration) continue;
     let remainingCapacity = state.allocatable_minutes;
     for (const gap of state.gaps) {
-      const gapMinutes = gap.end - gap.start;
+      const earliest = input.notBefore?.date === date ? Math.max(gap.start, input.notBefore.minutes) : gap.start;
+      const gapMinutes = gap.end - earliest;
       if (gapMinutes <= 0) continue;
       const usable = Math.min(gapMinutes, remainingCapacity);
       if (usable >= input.duration) {
-        const start = gap.start;
+        const start = earliest;
         const end = start + input.duration;
         return {
           date,
@@ -333,6 +336,53 @@ function findFreeSlot(input: {
 }
 
 // ---------- 周上下文 ----------
+
+interface EndPoint { date: string; minutes: number }
+
+function assertTaskSchedulable(context: Pick<WeekContext, 'taskById' | 'delegatedTaskIds'>, taskId: string): TaskRow {
+  const task = context.taskById.get(taskId);
+  if (!task) throw AppError.conflict(`任务不存在：${taskId}`);
+  if (task.status !== 'todo' || task.cancelled_at) throw AppError.conflict(`任务「${task.title}」已完成或已取消，不可安排`);
+  if (context.delegatedTaskIds.has(task.id)) throw AppError.conflict(`任务「${task.title}」已交给 AI 执行，不可安排日程`);
+  return task;
+}
+
+function eventEndOnDate(event: EventLike, context: Pick<WeekContext, 'dailyPlansByDate' | 'workStartOverride' | 'workEndOverride'>): number {
+  if (!isAllDay(event) && event.end_time) return timeToMinutes(event.end_time);
+  const workEnd = context.dailyPlansByDate.get(event.date)?.work_end ?? context.workEndOverride;
+  return timeToMinutes(workEnd ?? DEFAULT_WORK_END);
+}
+
+/** 已完成的前置忽略；未完成时必须有未来日程，返回所有前置日程中最晚的结束点。 */
+function dependencyNotBefore(
+  context: Pick<WeekContext, 'today' | 'nowMinutes' | 'taskById' | 'dependencies' | 'delegatedTaskIds' | 'dailyPlansByDate' | 'workStartOverride' | 'workEndOverride'>,
+  taskId: string,
+  events: EventLike[],
+  allocatedEnds?: Map<string, EndPoint>,
+  ignoreEventId?: string | null,
+): { constraint: EndPoint | null; missing: TaskRow | string | null } {
+  let constraint: EndPoint | null = null;
+  for (const depId of context.dependencies.get(taskId) ?? []) {
+    if (depId === taskId) continue;
+    const dep = context.taskById.get(depId);
+    if (dep && dep.status === 'done' && !dep.cancelled_at) continue;
+    const depEnds: EndPoint[] = [];
+    const scheduled = allocatedEnds?.get(depId);
+    if (scheduled) depEnds.push(scheduled);
+    for (const event of events) {
+      if (event.task_id !== depId || event.id === ignoreEventId) continue;
+      if (compareDates(event.date, context.today) < 0) continue;
+      const end = eventEndOnDate(event, context);
+      if (event.date === context.today && end <= context.nowMinutes) continue;
+      depEnds.push({ date: event.date, minutes: end });
+    }
+    if (depEnds.length === 0) return { constraint: null, missing: dep ?? depId };
+    for (const point of depEnds) {
+      if (!constraint || point.date > constraint.date || (point.date === constraint.date && point.minutes > constraint.minutes)) constraint = point;
+    }
+  }
+  return { constraint, missing: null };
+}
 
 interface WeekContext {
   weekStart: string;
@@ -482,7 +532,9 @@ export async function computeBaselineVersion(db: Db, weekStart: string, weekEnd:
       `SELECT id, source_task_id, status, archived_at, returned_to_self_at FROM ai_delegations ORDER BY id ASC`,
     )
     .all();
+  const carryovers = await db.prepare<CarryoverRow>('SELECT * FROM daily_plan_carryovers ORDER BY id ASC').all();
   const snapshot = {
+    carryovers,
     week_start: weekStart,
     week_end: weekEnd,
     tasks,
@@ -884,7 +936,8 @@ async function buildWeeklyPlan(
 
   const allocations: WeeklyPlanAllocation[] = [];
   const deferred: WeeklyPlanDeferredItem[] = [];
-  const scheduledTaskIds = new Set<string>();
+  const allocatedEnds = new Map<string, EndPoint>();
+  const previewEvents = eventLikes(context);
   const nextMonday = addDays(weekEnd, 1);
 
   for (const item of ordered) {
@@ -918,17 +971,9 @@ async function buildWeeklyPlan(
       });
       continue;
     }
-    const deps = context.dependencies.get(task.id) ?? [];
-    let dependencyMissing: string | null = null;
-    for (const depId of deps) {
-      if (depId === task.id) continue;
-      const depTask = context.taskById.get(depId);
-      const depDone = Boolean(depTask && depTask.status === 'done' && !depTask.cancelled_at);
-      if (depDone || scheduledTaskIds.has(depId)) continue;
-      dependencyMissing = depTask?.title ?? depId;
-      break;
-    }
-    if (dependencyMissing !== null) {
+    const dependency = dependencyNotBefore(context, task.id, previewEvents, allocatedEnds);
+    if (dependency.missing !== null) {
+      const dependencyMissing = typeof dependency.missing === 'string' ? dependency.missing : dependency.missing.title;
       deferred.push({
         item_id: `task:${task.id}`,
         task_id: task.id,
@@ -969,15 +1014,19 @@ async function buildWeeklyPlan(
       ) {
         continue;
       }
+      if (dependency.constraint && date < dependency.constraint.date) continue;
+      const notBefore = dependency.constraint?.date === date ? dependency.constraint.minutes : 0;
       const day = allocationStates.get(date)!;
       if (day.remainingAllocatable < duration) continue;
-      const gapIndex = day.gaps.findIndex((gap) => gap.end - gap.start >= duration);
+      const gapIndex = day.gaps.findIndex((gap) => gap.end - Math.max(gap.start, notBefore) >= duration);
       if (gapIndex < 0) continue;
       const gap = day.gaps[gapIndex]!;
-      const start = gap.start;
+      const start = Math.max(gap.start, notBefore);
       const end = start + duration;
-      gap.start = end;
-      if (gap.start >= gap.end) day.gaps.splice(gapIndex, 1);
+      const originalEnd = gap.end;
+      day.gaps.splice(gapIndex, 1);
+      if (gap.start < start) day.gaps.splice(gapIndex, 0, { start: gap.start, end: start });
+      if (end < originalEnd) day.gaps.splice(gap.start < start ? gapIndex + 1 : gapIndex, 0, { start: end, end: originalEnd });
       day.remainingAllocatable -= duration;
       allocations.push({
         allocation_id: `alloc:${weekStart}:${task.id}:${date}:${minutesToTime(start)}`,
@@ -992,7 +1041,16 @@ async function buildWeeklyPlan(
         is_focus: focusTaskIds.has(task.id),
         reason: item.reason,
       });
-      scheduledTaskIds.add(task.id);
+      allocatedEnds.set(task.id, { date, minutes: end });
+      previewEvents.push({
+        id: `preview:${task.id}:${date}:${minutesToTime(start)}`,
+        title: task.title,
+        date,
+        start_time: minutesToTime(start),
+        end_time: minutesToTime(end),
+        all_day: false,
+        task_id: task.id,
+      });
       placed = true;
       break;
     }
@@ -1070,30 +1128,35 @@ async function buildWeeklyPlan(
     notes,
   };
 
-  await withTransaction(db, async (tx) => {
-    await tx
-      .prepare(
-        `UPDATE weekly_plans SET status = 'superseded', updated_at = @updated_at
-         WHERE week_start = @week_start AND status = 'preview'`,
-      )
-      .run({ week_start: weekStart, updated_at: stamp });
-    await tx
-      .prepare(
-        `INSERT INTO weekly_plans (id, week_start, week_end, status, method, baseline_version, plan_json, confirmed_at, created_at, updated_at)
-         VALUES (@id, @week_start, @week_end, 'preview', 'local', @baseline_version, @plan_json, NULL, @created_at, @updated_at)`,
-      )
-      .run({
-        id,
-        week_start: weekStart,
-        week_end: weekEnd,
-        baseline_version: baselineVersion,
-        plan_json: JSON.stringify(plan),
-        created_at: stamp,
-        updated_at: stamp,
-      });
-  });
+  await db
+    .prepare(
+      `UPDATE weekly_plans SET status = 'superseded', updated_at = @updated_at
+       WHERE week_start = @week_start AND status = 'preview'`,
+    )
+    .run({ week_start: weekStart, updated_at: stamp });
+  await db
+    .prepare(
+      `INSERT INTO weekly_plans (id, week_start, week_end, status, method, baseline_version, plan_json, confirmed_at, created_at, updated_at)
+       VALUES (@id, @week_start, @week_end, 'preview', 'local', @baseline_version, @plan_json, NULL, @created_at, @updated_at)`,
+    )
+    .run({
+      id,
+      week_start: weekStart,
+      week_end: weekEnd,
+      baseline_version: baselineVersion,
+      plan_json: JSON.stringify(plan),
+      created_at: stamp,
+      updated_at: stamp,
+    });
 
   return { plan, baselineVersion };
+}
+
+function withPlanPreview<T>(db: Db, fn: (tx: Db) => Promise<T>): Promise<T> {
+  return withTransaction(db, async (tx) => {
+    if (tx.dialect === 'postgres') await tx.exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+    return fn(tx);
+  });
 }
 
 export async function createWeeklyPlanPreview(
@@ -1101,8 +1164,10 @@ export async function createWeeklyPlanPreview(
   input: WeeklyPlanPreviewRequest,
   nowMs: number = Date.now(),
 ): Promise<WeeklyPlan> {
-  const { plan } = await buildWeeklyPlan(db, input, nowMs);
-  return plan;
+  return withPlanPreview(db, async (tx) => {
+    const { plan } = await buildWeeklyPlan(tx, input, nowMs);
+    return plan;
+  });
 }
 
 interface WeeklyPlanRow {
@@ -1199,9 +1264,23 @@ async function findApplicationByPlan(db: Db, planId: string): Promise<Applicatio
     .get(planId);
 }
 
-function isUniqueViolation(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return /unique constraint|duplicate key/i.test(message);
+type PlanClock = number | (() => number);
+
+// 基线覆盖所有周。SQLite 通过连接队列串行执行，PostgreSQL 还需隔离其他连接的业务写入。
+function withPlanWrite<T>(db: Db, fn: (tx: Db) => Promise<T>): Promise<T> {
+  return withTransaction(db, async (tx) => {
+    if (tx.dialect === 'postgres') {
+      await tx.exec(`LOCK TABLE tasks, events, daily_plans, daily_plan_carryovers, goals, goal_milestones,
+        goal_links, task_dependencies, ai_delegations, weekly_plans IN SHARE ROW EXCLUSIVE MODE`);
+    }
+    return fn(tx);
+  });
+}
+
+function assertFutureSlot(date: string, startTime: string, today: string, minutesNow: number): void {
+  if (date < today || (date === today && timeToMinutes(startTime) < minutesNow)) {
+    throw AppError.conflict('不能安排到过去日期或已开始的时段，请重新预览', { date, start_time: startTime });
+  }
 }
 
 function parseDailyPlanFocusIds(raw: string | null | undefined): string[] | null {
@@ -1222,315 +1301,383 @@ export async function applyWeeklyPlan(
   db: Db,
   planId: string,
   input: WeeklyPlanApplyInput,
-  nowMs: number = Date.now(),
+  clock: PlanClock = Date.now,
 ): Promise<WeeklyPlanApplyResult> {
-  const existingByKey = await findApplicationByKey(db, input.idempotency_key);
-  if (existingByKey) {
-    if (existingByKey.kind !== 'weekly_plan') {
-      throw AppError.conflict('幂等键已被其他计划使用', { idempotency_key: input.idempotency_key });
+  return withPlanWrite(db, async (tx) => {
+    const existingByKey = await findApplicationByKey(tx, input.idempotency_key);
+    if (existingByKey) {
+      if (existingByKey.kind !== 'weekly_plan' || existingByKey.plan_id !== planId) {
+        throw AppError.conflict('幂等键已被其他计划使用', { idempotency_key: input.idempotency_key });
+      }
+      const stored = parseJsonColumn<WeeklyPlanApplyResult>(existingByKey.result_json, {} as WeeklyPlanApplyResult);
+      return { ...stored, deduplicated: true };
     }
-    const stored = parseJsonColumn<WeeklyPlanApplyResult>(existingByKey.result_json, {} as WeeklyPlanApplyResult);
-    return { ...stored, plan: await getWeeklyPlan(db, planId).catch(() => stored.plan), deduplicated: true };
-  }
 
-  const row = await db.prepare<WeeklyPlanRow>('SELECT * FROM weekly_plans WHERE id = ?').get(planId);
-  if (!row) throw AppError.notFound('周计划');
-  if (row.status === 'superseded') {
-    throw AppError.conflict('周计划预览已被更新的预览替代，请重新生成预览');
-  }
-  if (row.status === 'confirmed') {
-    const application = await findApplicationByPlan(db, planId);
-    if (!application) throw AppError.conflict('周计划已确认，无法重复应用');
-    const stored = parseJsonColumn<WeeklyPlanApplyResult>(application.result_json, {} as WeeklyPlanApplyResult);
-    return { ...stored, plan: mapPlanRow(row), deduplicated: true };
-  }
-  if (input.baseline_version !== row.baseline_version) {
-    throw AppError.conflict('基线版本不匹配，请重新获取周计划预览', {
-      expected: row.baseline_version,
-      received: input.baseline_version,
-    });
-  }
-  const currentBaseline = await computeBaselineVersion(db, row.week_start, row.week_end);
-  if (currentBaseline !== row.baseline_version) {
-    throw AppError.conflict('业务数据已发生变化，请重新生成周计划预览', {
-      expected: row.baseline_version,
-      current: currentBaseline,
-    });
-  }
-
-  const plan = mapPlanRow(row);
-  const { today, minutesNow } = nowParts(nowMs);
-  const stamp = isoAt(nowMs);
-  const finalItems: AppliedItem[] =
-    input.items ??
-    plan.allocations.map((allocation) => ({
-      task_id: allocation.task_id,
-      date: allocation.date,
-      start_time: allocation.start_time,
-      end_time: allocation.end_time,
-    }));
-
-  for (const item of finalItems) {
-    if (compareDates(item.date, row.week_start) < 0 || compareDates(item.date, row.week_end) > 0) {
-      throw AppError.badRequest(`日程日期 ${item.date} 不在周计划范围内（${row.week_start} ~ ${row.week_end}）`);
+    const row = await tx.prepare<WeeklyPlanRow>('SELECT * FROM weekly_plans WHERE id = ?').get(planId);
+    if (!row) throw AppError.notFound('周计划');
+    if (row.status === 'superseded') {
+      throw AppError.conflict('周计划预览已被更新的预览替代，请重新生成预览');
     }
-    if (compareDates(item.date, today) < 0) {
-      throw AppError.conflict(`不能修改过去日期（${item.date}）的日程`);
+    if (row.status === 'confirmed') {
+      const application = await findApplicationByPlan(tx, planId);
+      if (!application) throw AppError.conflict('周计划已确认，无法重复应用');
+      const stored = parseJsonColumn<WeeklyPlanApplyResult>(application.result_json, {} as WeeklyPlanApplyResult);
+      return { ...stored, plan: mapPlanRow(row), deduplicated: true };
     }
-  }
-  for (const focus of input.daily_focus ?? []) {
-    if (compareDates(focus.date, row.week_start) < 0 || compareDates(focus.date, row.week_end) > 0) {
-      throw AppError.badRequest(`每日计划日期 ${focus.date} 不在周计划范围内`);
+    if (input.baseline_version !== row.baseline_version) {
+      throw AppError.conflict('基线版本不匹配，请重新获取周计划预览', {
+        expected: row.baseline_version,
+        received: input.baseline_version,
+      });
     }
-    if (compareDates(focus.date, today) < 0) {
-      throw AppError.conflict(`不能修改过去日期（${focus.date}）的每日计划`);
+    const currentBaseline = await computeBaselineVersion(tx, row.week_start, row.week_end);
+    if (currentBaseline !== row.baseline_version) {
+      throw AppError.conflict('业务数据已发生变化，请重新生成周计划预览', {
+        expected: row.baseline_version,
+        current: currentBaseline,
+      });
     }
-  }
 
-  const writeEvents = input.write_events !== false;
-  const writeDailyPlans = input.write_daily_plans !== false;
+    const plan = mapPlanRow(row);
+    const nowMs = typeof clock === 'function' ? clock() : clock;
+    const { today, minutesNow } = nowParts(nowMs);
+    const stamp = isoAt(nowMs);
+    const finalItems: AppliedItem[] =
+      input.items ??
+      plan.allocations.map((allocation) => ({
+        task_id: allocation.task_id,
+        date: allocation.date,
+        start_time: allocation.start_time,
+        end_time: allocation.end_time,
+      }));
 
-  try {
-    const result = await withTransaction(db, async (tx) => {
-      const duplicateKeyInTx = await findApplicationByKey(tx, input.idempotency_key);
-      if (duplicateKeyInTx) {
-        const stored = parseJsonColumn<WeeklyPlanApplyResult>(
-          duplicateKeyInTx.result_json,
-          {} as WeeklyPlanApplyResult,
+    for (const item of finalItems) {
+      if (compareDates(item.date, row.week_start) < 0 || compareDates(item.date, row.week_end) > 0) {
+        throw AppError.badRequest(`日程日期 ${item.date} 不在周计划范围内（${row.week_start} ~ ${row.week_end}）`);
+      }
+      assertFutureSlot(item.date, item.start_time, today, minutesNow);
+    }
+    for (const focus of input.daily_focus ?? []) {
+      if (compareDates(focus.date, row.week_start) < 0 || compareDates(focus.date, row.week_end) > 0) {
+        throw AppError.badRequest(`每日计划日期 ${focus.date} 不在周计划范围内`);
+      }
+      if (compareDates(focus.date, today) < 0) {
+        throw AppError.conflict(`不能修改过去日期（${focus.date}）的每日计划`);
+      }
+    }
+
+    const writeEvents = input.write_events !== false;
+    const writeDailyPlans = input.write_daily_plans !== false;
+
+
+    const delegatedRows = await tx
+      .prepare<AiDelegationRow>('SELECT * FROM ai_delegations')
+      .all();
+    const delegatedTaskIds = new Set<string>();
+    for (const delegation of delegatedRows) {
+      if (!delegation.source_task_id) continue;
+      if (delegation.archived_at !== null || delegation.returned_to_self_at !== null) continue;
+      if (delegation.status === 'failed' || delegation.status === 'cancelled') continue;
+      delegatedTaskIds.add(delegation.source_task_id);
+    }
+
+    const assertItemSchedulable = async (taskId: string): Promise<TaskRow> => {
+      const task = await tx.prepare<TaskRow>('SELECT * FROM tasks WHERE id = ?').get(taskId);
+      if (!task) throw AppError.conflict(`任务不存在，请重新生成周计划预览：${taskId}`);
+      if (task.status !== 'todo' || task.cancelled_at) {
+        throw AppError.conflict(`任务「${task.title}」状态已变更，请重新生成周计划预览`);
+      }
+      if (delegatedTaskIds.has(task.id)) {
+        throw AppError.conflict(`任务「${task.title}」已交给 AI 执行，不可安排日程`);
+      }
+      return task;
+    };
+    for (const item of finalItems) await assertItemSchedulable(item.task_id);
+    const eventRows = await tx.prepare<EventRow>('SELECT * FROM events').all();
+    const eventState: EventLike[] = eventRows.map(toEventLike);
+
+    // 逐条按提交顺序校验依赖：后继起点不得早于所有前置的结束点
+    const orderTasks = await tx.prepare<TaskRow>('SELECT * FROM tasks').all();
+    const orderDeps = await tx.prepare<{ task_id: string; depends_on_task_id: string }>('SELECT task_id, depends_on_task_id FROM task_dependencies').all();
+    const orderPlans = await tx.prepare<DailyPlanRow>('SELECT * FROM daily_plans').all();
+    const orderDependencies = new Map<string, string[]>();
+    for (const row of orderDeps) {
+      const list = orderDependencies.get(row.task_id) ?? [];
+      list.push(row.depends_on_task_id);
+      orderDependencies.set(row.task_id, list);
+    }
+    const orderContext = {
+      today,
+      nowMinutes: minutesNow,
+      taskById: new Map(orderTasks.map((row) => [row.id, row])),
+      dependencies: orderDependencies,
+      delegatedTaskIds,
+      dailyPlansByDate: new Map(orderPlans.map((row) => [row.date, row])),
+      workStartOverride: undefined,
+      workEndOverride: undefined,
+    };
+    const orderedEnds = new Map<string, EndPoint>();
+    for (const item of finalItems) {
+      const dependency = dependencyNotBefore(orderContext, item.task_id, eventState, orderedEnds);
+      if (dependency.missing !== null) {
+        const missing = typeof dependency.missing === 'string' ? dependency.missing : dependency.missing.title;
+        throw AppError.conflict(`需先为前置任务「${missing}」安排日程，再确认「${item.task_id}」`, {
+          task_id: item.task_id,
+          dependency_id: typeof dependency.missing === 'string' ? dependency.missing : dependency.missing.id,
+        });
+      }
+      const start = timeToMinutes(item.start_time);
+      if (
+        dependency.constraint &&
+        (item.date < dependency.constraint.date ||
+          (item.date === dependency.constraint.date && start < dependency.constraint.minutes))
+      ) {
+        throw AppError.conflict(`前置任务到 ${dependency.constraint.date} ${minutesToTime(dependency.constraint.minutes)} 才结束，不能把「${item.task_id}」排到更早的 ${item.date} ${item.start_time}`, {
+          task_id: item.task_id,
+          date: item.date,
+          start_time: item.start_time,
+        });
+      }
+      orderedEnds.set(item.task_id, { date: item.date, minutes: timeToMinutes(item.end_time) });
+    }
+    const createdEvents: Event[] = [];
+    const deduplicatedItems: Array<{ task_id: string; date: string; reason: string }> = [];
+
+    if (writeEvents) {
+      for (const item of finalItems) {
+        const task = await assertItemSchedulable(item.task_id);
+        const sameTaskSameDay = eventState.find(
+          (event) => event.task_id === task.id && event.date === item.date,
         );
-        return { ...stored, deduplicated: true };
-      }
-      const freshPlanRow = await tx.prepare<WeeklyPlanRow>('SELECT * FROM weekly_plans WHERE id = ?').get(planId);
-      if (!freshPlanRow || freshPlanRow.status !== 'preview') {
-        throw AppError.conflict('周计划状态已变化，请刷新后重试');
-      }
-
-      const delegatedRows = await tx
-        .prepare<AiDelegationRow>('SELECT * FROM ai_delegations')
-        .all();
-      const delegatedTaskIds = new Set<string>();
-      for (const delegation of delegatedRows) {
-        if (!delegation.source_task_id) continue;
-        if (delegation.archived_at !== null || delegation.returned_to_self_at !== null) continue;
-        if (delegation.status === 'failed' || delegation.status === 'cancelled') continue;
-        delegatedTaskIds.add(delegation.source_task_id);
-      }
-
-      const eventRows = await tx.prepare<EventRow>('SELECT * FROM events').all();
-      const eventState: EventLike[] = eventRows.map(toEventLike);
-      const createdEvents: Event[] = [];
-      const deduplicatedItems: Array<{ task_id: string; date: string; reason: string }> = [];
-
-      if (writeEvents) {
-        for (const item of finalItems) {
-          const task = await tx.prepare<TaskRow>('SELECT * FROM tasks WHERE id = ?').get(item.task_id);
-          if (!task) throw AppError.conflict(`任务不存在，请重新生成周计划预览：${item.task_id}`);
-          if (task.status !== 'todo' || task.cancelled_at) {
-            throw AppError.conflict(`任务「${task.title}」状态已变更，请重新生成周计划预览`);
-          }
-          if (delegatedTaskIds.has(task.id)) {
-            throw AppError.conflict(`任务「${task.title}」已交给 AI 执行，不可安排日程`);
-          }
-          const sameTaskSameDay = eventState.find(
-            (event) => event.task_id === task.id && event.date === item.date,
-          );
-          if (sameTaskSameDay) {
-            deduplicatedItems.push({
-              task_id: task.id,
-              date: item.date,
-              reason: `当日已有该任务日程（${sameTaskSameDay.start_time ?? '全天'}-${sameTaskSameDay.end_time ?? ''}），跳过避免重复`,
-            });
-            continue;
-          }
-          const start = timeToMinutes(item.start_time);
-          const end = timeToMinutes(item.end_time);
-          if (end <= start) throw AppError.badRequest('结束时间必须晚于开始时间');
-          const dayEvents = eventState.filter((event) => event.date === item.date);
-          if (dayEvents.some((event) => isAllDay(event))) {
-            throw AppError.conflict(`「${item.date}」存在全天日程，无法安排「${task.title}」`, {
-              date: item.date,
-              task_id: task.id,
-            });
-          }
-          const conflict = dayEvents.find(
-            (event) =>
-              event.start_time &&
-              event.end_time &&
-              intervalOverlap(
-                { start, end },
-                { start: timeToMinutes(event.start_time), end: timeToMinutes(event.end_time) },
-              ),
-          );
-          if (conflict) {
-            throw AppError.conflict(`「${task.title}」与现有日程「${conflict.title}」时间冲突`, {
-              date: item.date,
-              task_id: task.id,
-              conflicting_event_id: conflict.id,
-            });
-          }
-          const eventId = randomUUID();
-          const created: Event = {
-            id: eventId,
-            title: task.title,
-            date: item.date,
-            start_time: item.start_time,
-            end_time: item.end_time,
-            all_day: false,
-            color: '',
-            note: '周计划',
+        if (sameTaskSameDay) {
+          deduplicatedItems.push({
             task_id: task.id,
+            date: item.date,
+            reason: `当日已有该任务日程（${sameTaskSameDay.start_time ?? '全天'}-${sameTaskSameDay.end_time ?? ''}），跳过避免重复`,
+          });
+          continue;
+        }
+        const start = timeToMinutes(item.start_time);
+        const end = timeToMinutes(item.end_time);
+        if (end <= start) throw AppError.badRequest('结束时间必须晚于开始时间');
+        const dayEvents = eventState.filter((event) => event.date === item.date);
+        if (dayEvents.some((event) => isAllDay(event))) {
+          throw AppError.conflict(`「${item.date}」存在全天日程，无法安排「${task.title}」`, {
+            date: item.date,
+            task_id: task.id,
+          });
+        }
+        const conflict = dayEvents.find(
+          (event) =>
+            event.start_time &&
+            event.end_time &&
+            intervalOverlap(
+              { start, end },
+              { start: timeToMinutes(event.start_time), end: timeToMinutes(event.end_time) },
+            ),
+        );
+        if (conflict) {
+          throw AppError.conflict(`「${task.title}」与现有日程「${conflict.title}」时间冲突`, {
+            date: item.date,
+            task_id: task.id,
+            conflicting_event_id: conflict.id,
+          });
+        }
+        const eventId = randomUUID();
+        const created: Event = {
+          id: eventId,
+          title: task.title,
+          date: item.date,
+          start_time: item.start_time,
+          end_time: item.end_time,
+          all_day: false,
+          color: '',
+          note: '周计划',
+          task_id: task.id,
+          created_at: stamp,
+          updated_at: stamp,
+        };
+        await tx
+          .prepare(
+            `INSERT INTO events (id, title, date, start_time, end_time, all_day, color, note, task_id, created_at, updated_at)
+             VALUES (@id, @title, @date, @start_time, @end_time, 0, @color, @note, @task_id, @created_at, @updated_at)`,
+          )
+          .run({
+            id: created.id,
+            title: created.title,
+            date: created.date,
+            start_time: created.start_time,
+            end_time: created.end_time,
+            color: created.color,
+            note: created.note,
+            task_id: created.task_id,
             created_at: stamp,
             updated_at: stamp,
-          };
-          await tx
-            .prepare(
-              `INSERT INTO events (id, title, date, start_time, end_time, all_day, color, note, task_id, created_at, updated_at)
-               VALUES (@id, @title, @date, @start_time, @end_time, 0, @color, @note, @task_id, @created_at, @updated_at)`,
-            )
-            .run({
-              id: created.id,
-              title: created.title,
-              date: created.date,
-              start_time: created.start_time,
-              end_time: created.end_time,
-              color: created.color,
-              note: created.note,
-              task_id: created.task_id,
-              created_at: stamp,
-              updated_at: stamp,
-            });
-          createdEvents.push(created);
-          eventState.push(toEventLike({ ...created, all_day: 0 } as unknown as EventRow));
+          });
+        createdEvents.push(created);
+        eventState.push(toEventLike({ ...created, all_day: 0 } as unknown as EventRow));
+      }
+    }
+
+    const dailyPlanResults: WeeklyPlanApplyResult['daily_plans'] = [];
+    const focusByDate = new Map<string, string[]>();
+    if (writeDailyPlans) {
+      if (input.daily_focus && input.daily_focus.length > 0) {
+        for (const focus of input.daily_focus) {
+          for (const taskId of focus.focus_task_ids) {
+            await assertItemSchedulable(taskId);
+          }
+          focusByDate.set(focus.date, [...focus.focus_task_ids]);
+        }
+      } else {
+        for (const item of finalItems) {
+          if (compareDates(item.date, today) < 0) continue;
+          const list = focusByDate.get(item.date) ?? [];
+          if (list.length < 3 && !list.includes(item.task_id)) list.push(item.task_id);
+          focusByDate.set(item.date, list);
         }
       }
-
-      const dailyPlanResults: WeeklyPlanApplyResult['daily_plans'] = [];
-      if (writeDailyPlans) {
-        const focusByDate = new Map<string, string[]>();
-        if (input.daily_focus && input.daily_focus.length > 0) {
-          for (const focus of input.daily_focus) {
-            for (const taskId of focus.focus_task_ids) {
-              const task = await tx
-                .prepare<Pick<TaskRow, 'id' | 'cancelled_at'>>('SELECT id, cancelled_at FROM tasks WHERE id = ?')
-                .get(taskId);
-              if (!task) throw AppError.badRequest(`专注任务不存在：${taskId}`);
-              if (task.cancelled_at) throw AppError.badRequest(`专注任务已取消：${taskId}`);
-            }
-            focusByDate.set(focus.date, [...focus.focus_task_ids]);
-          }
-        } else {
-          for (const item of finalItems) {
-            if (compareDates(item.date, today) < 0) continue;
-            const list = focusByDate.get(item.date) ?? [];
-            if (list.length < 3 && !list.includes(item.task_id)) list.push(item.task_id);
-            focusByDate.set(item.date, list);
-          }
-        }
-        const capacityByDate = new Map(plan.summary.daily_capacity.map((day) => [day.date, day]));
-        for (const date of [...focusByDate.keys()].sort(compareDates)) {
-          const focusIds = focusByDate.get(date) ?? [];
-          if (focusIds.length === 0) continue;
-          const existing = await tx.prepare<DailyPlanRow>('SELECT * FROM daily_plans WHERE date = ?').get(date);
-          const previousFocus = existing ? parseDailyPlanFocusIds(existing.focus_task_ids) : null;
-          const sameFocus =
-            existing !== undefined &&
-            previousFocus !== null &&
-            previousFocus.length === focusIds.length &&
-            previousFocus.every((id, index) => id === focusIds[index]);
-          if (sameFocus) {
-            dailyPlanResults.push({
-              date,
-              focus_task_ids: focusIds,
-              created: false,
-              previous_focus_task_ids: previousFocus,
-              deduplicated: true,
-            });
-            continue;
-          }
-          const capacity = capacityByDate.get(date);
-          const workStart = existing?.work_start ?? capacity?.work_start ?? DEFAULT_WORK_START;
-          const workEnd = existing?.work_end ?? capacity?.work_end ?? DEFAULT_WORK_END;
-          if (existing) {
-            await tx
-              .prepare('UPDATE daily_plans SET focus_task_ids = @focus_task_ids, updated_at = @updated_at WHERE date = @date')
-              .run({ date, focus_task_ids: JSON.stringify(focusIds), updated_at: stamp });
-          } else {
-            await tx
-              .prepare(
-                `INSERT INTO daily_plans (date, work_start, work_end, focus_task_ids, skipped_at, created_at, updated_at)
-                 VALUES (@date, @work_start, @work_end, @focus_task_ids, NULL, @created_at, @updated_at)`,
-              )
-              .run({
-                date,
-                work_start: workStart,
-                work_end: workEnd,
-                focus_task_ids: JSON.stringify(focusIds),
-                created_at: stamp,
-                updated_at: stamp,
-              });
-          }
+      const capacityByDate = new Map(plan.summary.daily_capacity.map((day) => [day.date, day]));
+      for (const date of [...focusByDate.keys()].sort(compareDates)) {
+        const focusIds = focusByDate.get(date) ?? [];
+        if (focusIds.length === 0) continue;
+        const existing = await tx.prepare<DailyPlanRow>('SELECT * FROM daily_plans WHERE date = ?').get(date);
+        const previousFocus = existing ? parseDailyPlanFocusIds(existing.focus_task_ids) : null;
+        const sameFocus =
+          existing !== undefined &&
+          previousFocus !== null &&
+          previousFocus.length === focusIds.length &&
+          previousFocus.every((id, index) => id === focusIds[index]);
+        if (sameFocus) {
           dailyPlanResults.push({
             date,
             focus_task_ids: focusIds,
-            created: existing === undefined,
+            created: false,
             previous_focus_task_ids: previousFocus,
-            deduplicated: false,
+            deduplicated: true,
           });
+          continue;
         }
-      }
-
-      const updatedPlan: WeeklyPlan = {
-        ...plan,
-        status: 'confirmed',
-        confirmed_at: stamp,
-        updated_at: stamp,
-      };
-      await tx
-        .prepare(
-          `UPDATE weekly_plans SET status = 'confirmed', confirmed_at = @confirmed_at,
-             plan_json = @plan_json, updated_at = @updated_at WHERE id = @id`,
-        )
-        .run({
-          id: planId,
-          confirmed_at: stamp,
-          plan_json: JSON.stringify(updatedPlan),
-          updated_at: stamp,
+        const capacity = capacityByDate.get(date);
+        const workStart = existing?.work_start ?? capacity?.work_start ?? DEFAULT_WORK_START;
+        const workEnd = existing?.work_end ?? capacity?.work_end ?? DEFAULT_WORK_END;
+        if (existing) {
+          await tx
+            .prepare('UPDATE daily_plans SET focus_task_ids = @focus_task_ids, updated_at = @updated_at WHERE date = @date')
+            .run({ date, focus_task_ids: JSON.stringify(focusIds), updated_at: stamp });
+        } else {
+          await tx
+            .prepare(
+              `INSERT INTO daily_plans (date, work_start, work_end, focus_task_ids, skipped_at, created_at, updated_at)
+               VALUES (@date, @work_start, @work_end, @focus_task_ids, NULL, @created_at, @updated_at)`,
+            )
+            .run({
+              date,
+              work_start: workStart,
+              work_end: workEnd,
+              focus_task_ids: JSON.stringify(focusIds),
+              created_at: stamp,
+              updated_at: stamp,
+            });
+        }
+        dailyPlanResults.push({
+          date,
+          focus_task_ids: focusIds,
+          created: existing === undefined,
+          previous_focus_task_ids: previousFocus,
+          deduplicated: false,
         });
-
-      const result: WeeklyPlanApplyResult = {
-        plan: updatedPlan,
-        created_events: createdEvents,
-        deduplicated_items: deduplicatedItems,
-        daily_plans: dailyPlanResults,
-        deduplicated: false,
-        applied_at: stamp,
-      };
-      await tx
-        .prepare(
-          `INSERT INTO weekly_plan_applications (id, plan_id, week_start, kind, trigger, idempotency_key, result_json, created_at)
-           VALUES (?, ?, ?, 'weekly_plan', NULL, ?, ?, ?)`,
-        )
-        .run(
-          randomUUID(),
-          planId,
-          row.week_start,
-          input.idempotency_key,
-          JSON.stringify(result),
-          stamp,
-        );
-      return result;
-    });
-    return result;
-  } catch (error) {
-    if (isUniqueViolation(error)) {
-      const existing = await findApplicationByKey(db, input.idempotency_key);
-      if (existing) {
-        const stored = parseJsonColumn<WeeklyPlanApplyResult>(existing.result_json, {} as WeeklyPlanApplyResult);
-        return { ...stored, deduplicated: true };
       }
     }
-    throw error;
-  }
+
+    const activeGoalRows = await tx
+      .prepare<Pick<GoalRow, 'id'>>("SELECT id FROM goals WHERE status <> 'archived'")
+      .all();
+    const activeGoalIds = new Set(activeGoalRows.map((goal) => goal.id));
+    const applyLinks = await tx
+      .prepare<GoalLinkRow>("SELECT * FROM goal_links WHERE target_type = 'task' ORDER BY created_at ASC")
+      .all();
+    const goalByTaskForApply = new Map<string, string>();
+    for (const link of applyLinks) {
+      if (!activeGoalIds.has(link.goal_id) || goalByTaskForApply.has(link.target_id)) continue;
+      goalByTaskForApply.set(link.target_id, link.goal_id);
+    }
+    const focusIdsForApply = focusByDate;
+
+    // 确认后计划反映用户实际提交的分配与时长，刷新和幂等重放读取同一份数据
+    const confirmedAllocations: WeeklyPlanAllocation[] = finalItems.map((item, index) => {
+      const start = timeToMinutes(item.start_time);
+      const end = timeToMinutes(item.end_time);
+      const matched = plan.allocations.find(
+        (allocation) => allocation.task_id === item.task_id && allocation.date === item.date,
+      );
+      const task = orderContext.taskById.get(item.task_id);
+      const goalId = matched?.goal_id ?? goalByTaskForApply.get(item.task_id) ?? null;
+      return {
+        allocation_id: `alloc:${row.week_start}:${item.task_id}:${item.date}:${item.start_time}`,
+        date: item.date,
+        start_time: item.start_time,
+        end_time: item.end_time,
+        minutes: Math.max(0, end - start),
+        task_id: item.task_id,
+        title: task?.title ?? matched?.title ?? '',
+        goal_id: goalId,
+        goal_title: goalId ? (plan.allocations.find((allocation) => allocation.goal_id === goalId)?.goal_title ?? null) : null,
+        is_focus: focusIdsForApply?.get(item.date)?.includes(item.task_id) ?? matched?.is_focus ?? false,
+        reason: matched?.reason ?? '按确认的分配写入',
+      };
+    });
+    const confirmedPlanned = confirmedAllocations.reduce((sum, allocation) => sum + allocation.minutes, 0);
+    const updatedPlan: WeeklyPlan = {
+      ...plan,
+      allocations: confirmedAllocations,
+      summary: {
+        ...plan.summary,
+        totals: {
+          ...plan.summary.totals,
+          planned_minutes: confirmedPlanned,
+          unallocated_minutes: Math.max(0, plan.summary.totals.allocatable_minutes - confirmedPlanned),
+        },
+      },
+      status: 'confirmed',
+      confirmed_at: stamp,
+      updated_at: stamp,
+    };
+    await tx
+      .prepare(
+        `UPDATE weekly_plans SET status = 'confirmed', confirmed_at = @confirmed_at,
+           plan_json = @plan_json, updated_at = @updated_at WHERE id = @id`,
+      )
+      .run({
+        id: planId,
+        confirmed_at: stamp,
+        plan_json: JSON.stringify(updatedPlan),
+        updated_at: stamp,
+      });
+
+    const result: WeeklyPlanApplyResult = {
+      plan: updatedPlan,
+      created_events: createdEvents,
+      deduplicated_items: deduplicatedItems,
+      daily_plans: dailyPlanResults,
+      deduplicated: false,
+      applied_at: stamp,
+    };
+    await tx
+      .prepare(
+        `INSERT INTO weekly_plan_applications (id, plan_id, week_start, kind, trigger, idempotency_key, result_json, created_at)
+         VALUES (?, ?, ?, 'weekly_plan', NULL, ?, ?, ?)`,
+      )
+      .run(
+        randomUUID(),
+        planId,
+        row.week_start,
+        input.idempotency_key,
+        JSON.stringify(result),
+        stamp,
+      );
+    return result;
+  });
 }
 
 // ---------- 动态重排预览 ----------
@@ -1672,6 +1819,9 @@ function buildReplanPreviewInternal(
   if (input.trigger !== 'week_unreachable' && !task) {
     throw AppError.notFound('任务');
   }
+  if (task && (input.trigger === 'urgent_insert' || input.trigger === 'timeout')) {
+    assertTaskSchedulable(context, task.id);
+  }
 
   const weekHorizonStart = compareDates(context.today, context.weekStart) > 0 ? context.today : context.weekStart;
   const weekEvents = (): EventLike[] => eventState;
@@ -1708,14 +1858,27 @@ function buildReplanPreviewInternal(
         related_task_ids: [task.id],
       });
     } else {
-      const slot = findFreeSlot({
-        ...freeSlotParams,
-        startDate: weekHorizonStart,
-        endDate: context.weekEnd,
-        duration,
-        events: weekEvents(),
-        dueDate: task.due_date,
-      });
+      const dependency = dependencyNotBefore(context, task.id, eventState);
+      if (dependency.missing !== null) {
+        const missing = typeof dependency.missing === 'string' ? dependency.missing : dependency.missing.title;
+        nextActions.push({
+          id: 'urgent_insert_dependency',
+          title: '先完成前置任务',
+          text: `「${task.title}」依赖「${missing}」，需先为其安排日程或完成后再插入。`,
+          related_task_ids: [task.id],
+        });
+      }
+      const slot = dependency.missing === null
+        ? findFreeSlot({
+            ...freeSlotParams,
+            startDate: weekHorizonStart,
+            endDate: context.weekEnd,
+            duration,
+            events: weekEvents(),
+            dueDate: task.due_date,
+            notBefore: dependency.constraint,
+          })
+        : null;
       if (slot) {
         changes.push(
           makeChange({
@@ -1813,13 +1976,17 @@ function buildReplanPreviewInternal(
         )
         .sort((a, b) => a.date.localeCompare(b.date) || (a.start_time ?? '').localeCompare(b.start_time ?? ''));
       const reference = movableFuture[0];
-      const slot = findFreeSlot({
-        ...freeSlotParams,
-        startDate: weekHorizonStart,
-        endDate: context.weekEnd,
-        duration,
-        events: eventState.filter((event) => event.id !== reference?.id),
-      });
+      const dependency = dependencyNotBefore(context, task.id, eventState, undefined, reference?.id);
+      const slot = dependency.missing === null
+        ? findFreeSlot({
+            ...freeSlotParams,
+            startDate: weekHorizonStart,
+            endDate: context.weekEnd,
+            duration,
+            events: eventState.filter((event) => event.id !== reference?.id),
+            notBefore: dependency.constraint,
+          })
+        : null;
       if (slot) {
         if (reference) {
           changes.push(
@@ -2013,13 +2180,17 @@ function buildReplanPreviewInternal(
         )[0];
       if (candidate) {
         const duration = candidate.task.estimated_minutes ?? DEFAULT_TASK_MINUTES;
-        const slot = findFreeSlot({
-          ...freeSlotParams,
-          startDate: weekHorizonStart,
-          endDate: context.weekEnd,
-          duration,
-          events: weekEvents(),
-        });
+        const dependency = dependencyNotBefore(context, candidate.task.id, eventState);
+        const slot = dependency.missing === null
+          ? findFreeSlot({
+              ...freeSlotParams,
+              startDate: weekHorizonStart,
+              endDate: context.weekEnd,
+              duration,
+              events: weekEvents(),
+              notBefore: dependency.constraint,
+            })
+          : null;
         if (slot) {
           changes.push(
             makeChange({
@@ -2087,13 +2258,17 @@ function buildReplanPreviewInternal(
         )
         .sort((a, b) => a.date.localeCompare(b.date) || (a.start_time ?? '').localeCompare(b.start_time ?? ''));
       const reference = movableFuture[0];
-      const nextWeekSlot = findFreeSlot({
-        ...freeSlotParams,
-        startDate: nextMonday,
-        endDate: nextWeekEnd,
-        duration,
-        events: eventState.filter((event) => event.id !== reference?.id),
-      });
+      const dependency = dependencyNotBefore(context, task.id, eventState, undefined, reference?.id);
+      const nextWeekSlot = dependency.missing === null
+        ? findFreeSlot({
+            ...freeSlotParams,
+            startDate: nextMonday,
+            endDate: nextWeekEnd,
+            duration,
+            events: eventState.filter((event) => event.id !== reference?.id),
+            notBefore: dependency.constraint,
+          })
+        : null;
       if (reference && nextWeekSlot) {
         deferredMinutes += duration;
         changes.push(
@@ -2238,13 +2413,17 @@ function buildReplanPreviewInternal(
           )
           .sort((a, b) => a.date.localeCompare(b.date) || (a.start_time ?? '').localeCompare(b.start_time ?? ''));
         const reference = movableWithinWeek[0];
-        const nextWeekSlot = findFreeSlot({
-          ...freeSlotParams,
-          startDate: nextMonday,
-          endDate: nextWeekEnd,
-          duration,
-          events: eventState.filter((event) => event.id !== reference?.id),
-        });
+        const dependency = dependencyNotBefore(context, row.id, eventState, undefined, reference?.id);
+        const nextWeekSlot = dependency.missing === null
+          ? findFreeSlot({
+              ...freeSlotParams,
+              startDate: nextMonday,
+              endDate: nextWeekEnd,
+              duration,
+              events: eventState.filter((event) => event.id !== reference?.id),
+              notBefore: dependency.constraint,
+            })
+          : null;
         if (reference && nextWeekSlot) {
           changes.push(
             makeChange({
@@ -2372,450 +2551,457 @@ export async function previewReplan(
   input: ReplanPreviewRequest,
   nowMs: number = Date.now(),
 ): Promise<ReplanPreviewResponse> {
-  const { today, minutesNow } = nowParts(nowMs);
-  const weekStart = input.week_start ?? mondayOf(today);
-  requireMondayOrThrow(weekStart);
-  const weekEnd = addDays(weekStart, WEEK_DAYS - 1);
-  const bufferRatio = resolveBufferRatio(input.buffer_ratio);
-  const context = await loadWeekContext(db, {
-    weekStart,
-    weekEnd,
-    today,
-    nowMinutes: minutesNow,
-    bufferRatio,
-  });
-  const dayStates = dayStatesForWeek(context);
-  const baselineVersion = await computeBaselineVersion(db, weekStart, weekEnd);
-  return buildReplanPreviewInternal(db, context, dayStates, baselineVersion, {
-    trigger: input.trigger,
-    ...(input.task_id !== undefined ? { taskId: input.task_id } : {}),
-    weekStart,
+  return withPlanPreview(db, async (tx) => {
+    const { today, minutesNow } = nowParts(nowMs);
+    const weekStart = input.week_start ?? mondayOf(today);
+    requireMondayOrThrow(weekStart);
+    const weekEnd = addDays(weekStart, WEEK_DAYS - 1);
+    const bufferRatio = resolveBufferRatio(input.buffer_ratio);
+    const context = await loadWeekContext(tx, {
+      weekStart,
+      weekEnd,
+      today,
+      nowMinutes: minutesNow,
+      bufferRatio,
+    });
+    const dayStates = dayStatesForWeek(context);
+    const baselineVersion = await computeBaselineVersion(tx, weekStart, weekEnd);
+    return buildReplanPreviewInternal(tx, context, dayStates, baselineVersion, {
+      trigger: input.trigger,
+      ...(input.task_id !== undefined ? { taskId: input.task_id } : {}),
+      weekStart,
+    });
   });
 }
 
 export async function applyReplan(
   db: Db,
   input: ReplanApplyInput,
-  nowMs: number = Date.now(),
+  clock: PlanClock = Date.now,
 ): Promise<ReplanApplyResult> {
-  const existing = await findApplicationByKey(db, input.idempotency_key);
-  if (existing) {
-    if (existing.kind !== 'replan') {
-      throw AppError.conflict('幂等键已被其他计划使用', { idempotency_key: input.idempotency_key });
-    }
-    const stored = parseJsonColumn<ReplanApplyResult>(existing.result_json, {} as ReplanApplyResult);
-    return { ...stored, deduplicated: true };
-  }
-
-  const { today, minutesNow } = nowParts(nowMs);
-  const weekStart = input.week_start ?? mondayOf(today);
-  requireMondayOrThrow(weekStart);
-  const weekEnd = addDays(weekStart, WEEK_DAYS - 1);
-  const bufferRatio = DEFAULT_BUFFER_RATIO;
-  const context = await loadWeekContext(db, {
-    weekStart,
-    weekEnd,
-    today,
-    nowMinutes: minutesNow,
-    bufferRatio,
-  });
-  const dayStates = dayStatesForWeek(context);
-  const currentBaseline = await computeBaselineVersion(db, weekStart, weekEnd);
-  if (input.baseline_version !== currentBaseline) {
-    throw AppError.conflict('业务数据已发生变化，请重新获取重排预览', {
-      expected: input.baseline_version,
-      current: currentBaseline,
-    });
-  }
-  const preview = buildReplanPreviewInternal(db, context, dayStates, currentBaseline, {
-    trigger: input.trigger,
-    ...(input.changes[0]?.task_id !== undefined ? { taskId: input.changes[0].task_id } : {}),
-    weekStart,
-  });
-  const stamp = isoAt(nowMs);
-
-  try {
-    const result = await withTransaction(db, async (tx) => {
-      const duplicateInTx = await findApplicationByKey(tx, input.idempotency_key);
-      if (duplicateInTx) {
-        const stored = parseJsonColumn<ReplanApplyResult>(duplicateInTx.result_json, {} as ReplanApplyResult);
-        return { ...stored, deduplicated: true };
+  return withPlanWrite(db, async (tx) => {
+    const existing = await findApplicationByKey(tx, input.idempotency_key);
+    if (existing) {
+      if (existing.kind !== 'replan') {
+        throw AppError.conflict('幂等键已被其他计划使用', { idempotency_key: input.idempotency_key });
       }
-      const eventRows = await tx.prepare<EventRow>('SELECT * FROM events').all();
-      const events: EventRow[] = eventRows.map((row) => ({ ...row }));
-      const createdEvents: Event[] = [];
-      const movedEvents: Event[] = [];
-      const releasedEventIds: string[] = [];
-      const deferredTasks: ReplanApplyResult['applied']['deferred_tasks'] = [];
-      const keptTaskIds: string[] = [];
-      const deduplicatedItems: Array<{ task_id: string; date: string; reason: string }> = [];
-      const appliedChanges: ReplanChange[] = [];
+      const stored = parseJsonColumn<ReplanApplyResult>(existing.result_json, {} as ReplanApplyResult);
+      return { ...stored, deduplicated: true };
+    }
 
-      const findTask = async (taskId: string): Promise<TaskRow> => {
-        const row = await tx.prepare<TaskRow>('SELECT * FROM tasks WHERE id = ?').get(taskId);
-        if (!row) throw AppError.notFound('任务');
-        return row;
-      };
+    const nowMs = typeof clock === 'function' ? clock() : clock;
+    const { today, minutesNow } = nowParts(nowMs);
+    const weekStart = input.week_start ?? mondayOf(today);
+    requireMondayOrThrow(weekStart);
+    const weekEnd = addDays(weekStart, WEEK_DAYS - 1);
+    const bufferRatio = DEFAULT_BUFFER_RATIO;
+    const context = await loadWeekContext(tx, {
+      weekStart,
+      weekEnd,
+      today,
+      nowMinutes: minutesNow,
+      bufferRatio,
+    });
+    const dayStates = dayStatesForWeek(context);
+    const currentBaseline = await computeBaselineVersion(tx, weekStart, weekEnd);
+    if (input.baseline_version !== currentBaseline) {
+      throw AppError.conflict('业务数据已发生变化，请重新获取重排预览', {
+        expected: input.baseline_version,
+        current: currentBaseline,
+      });
+    }
+    const preview = buildReplanPreviewInternal(tx, context, dayStates, currentBaseline, {
+      trigger: input.trigger,
+      ...(input.changes[0]?.task_id !== undefined ? { taskId: input.changes[0].task_id } : {}),
+      weekStart,
+    });
+    const stamp = isoAt(nowMs);
 
-      const ensureNoOverlap = (
-        date: string,
-        start: number,
-        end: number,
-        excludeEventId: string | null,
-        taskTitle: string,
-        taskId: string,
-      ): void => {
-        const dayEvents = events.filter((event) => event.date === date && event.id !== excludeEventId);
-        if (dayEvents.some((event) => isAllDay(toEventLike(event)))) {
-          throw AppError.conflict(`「${date}」存在全天或固定日程，无法安排「${taskTitle}」`, {
-            date,
-            task_id: taskId,
-          });
-        }
-        const conflict = dayEvents.find(
-          (event) =>
-            event.start_time &&
-            event.end_time &&
-            intervalOverlap(
-              { start, end },
-              { start: timeToMinutes(event.start_time), end: timeToMinutes(event.end_time) },
-            ),
+    const events = context.events.map((row) => ({ ...row }));
+    const createdEvents: Event[] = [];
+    const movedEvents: Event[] = [];
+    const releasedEventIds: string[] = [];
+    const deferredTasks: ReplanApplyResult['applied']['deferred_tasks'] = [];
+    const keptTaskIds: string[] = [];
+    const deduplicatedItems: Array<{ task_id: string; date: string; reason: string }> = [];
+    const appliedChanges: ReplanChange[] = [];
+
+    const findTask = async (taskId: string): Promise<TaskRow> => {
+      const row = await tx.prepare<TaskRow>('SELECT * FROM tasks WHERE id = ?').get(taskId);
+      if (!row) throw AppError.notFound('任务');
+      return row;
+    };
+    const assertSchedulable = (target: TaskRow): void => {
+      if (target.status !== 'todo' || target.cancelled_at) {
+        throw AppError.conflict(`任务「${target.title}」已完成或已取消，无法安排日程`);
+      }
+      if (context.delegatedTaskIds.has(target.id)) {
+        throw AppError.conflict(`任务「${target.title}」已交给 AI 执行，不可安排日程`);
+      }
+    };
+
+    // 手动确认时也不能把后继排到前置结束之前
+    const assertDependencyOrder = (taskId: string, date: string, startTime: string, ignoreEventId?: string): void => {
+      const liveEvents = events.map(toEventLike);
+      const dependency = dependencyNotBefore(context, taskId, liveEvents, undefined, ignoreEventId ?? null);
+      if (dependency.missing !== null) {
+        const missing = typeof dependency.missing === 'string' ? dependency.missing : dependency.missing.title;
+        throw AppError.conflict(`需先为前置任务「${missing}」安排日程`, { task_id: taskId });
+      }
+      const start = timeToMinutes(startTime);
+      if (
+        dependency.constraint &&
+        (date < dependency.constraint.date ||
+          (date === dependency.constraint.date && start < dependency.constraint.minutes))
+      ) {
+        throw AppError.conflict(`前置任务到 ${dependency.constraint.date} ${minutesToTime(dependency.constraint.minutes)} 才结束，不能排到更早的 ${date} ${startTime}`, {
+          task_id: taskId,
+          date,
+          start_time: startTime,
+        });
+      }
+    };
+
+    const ensureNoOverlap = (      date: string,
+      start: number,
+      end: number,
+      excludeEventId: string | null,
+      taskTitle: string,
+      taskId: string,
+    ): void => {
+      const dayEvents = events.filter((event) => event.date === date && event.id !== excludeEventId);
+      if (dayEvents.some((event) => isAllDay(toEventLike(event)))) {
+        throw AppError.conflict(`「${date}」存在全天或固定日程，无法安排「${taskTitle}」`, {
+          date,
+          task_id: taskId,
+        });
+      }
+      const conflict = dayEvents.find(
+        (event) =>
+          event.start_time &&
+          event.end_time &&
+          intervalOverlap(
+            { start, end },
+            { start: timeToMinutes(event.start_time), end: timeToMinutes(event.end_time) },
+          ),
+      );
+      if (conflict) {
+        throw AppError.conflict(`「${taskTitle}」与现有日程「${conflict.title}」时间冲突`, {
+          date,
+          task_id: taskId,
+          conflicting_event_id: conflict.id,
+        });
+      }
+    };
+
+    for (const change of input.changes) {
+      const task = await findTask(change.task_id);
+      if (change.action === 'keep') {
+        keptTaskIds.push(task.id);
+        appliedChanges.push(
+          makeChange({
+            changeId: change.change_id ?? `apply_keep:${task.id}`,
+            task,
+            action: 'keep',
+            before: { due_date: task.due_date },
+            after: { due_date: task.due_date },
+            reason: change.reason ?? '保留当前安排',
+            impact: change.impact ?? '不做改动',
+          }),
         );
-        if (conflict) {
-          throw AppError.conflict(`「${taskTitle}」与现有日程「${conflict.title}」时间冲突`, {
-            date,
-            task_id: taskId,
-            conflicting_event_id: conflict.id,
-          });
-        }
-      };
-
-      for (const change of input.changes) {
-        const task = await findTask(change.task_id);
-        if (change.action === 'keep') {
-          keptTaskIds.push(task.id);
-          appliedChanges.push(
-            makeChange({
-              changeId: change.change_id ?? `apply_keep:${task.id}`,
-              task,
-              action: 'keep',
-              before: { due_date: task.due_date },
-              after: { due_date: task.due_date },
-              reason: change.reason ?? '保留当前安排',
-              impact: change.impact ?? '不做改动',
-            }),
-          );
-          continue;
-        }
-        if (change.action === 'defer') {
-          if (task.status !== 'todo' || task.cancelled_at) {
-            throw AppError.conflict(`任务「${task.title}」已完成或已取消，无法延期`);
-          }
-          const targetDate = change.target_date;
-          if (!targetDate) throw AppError.badRequest('defer 需要 target_date');
-          if (compareDates(targetDate, today) < 0) {
-            throw AppError.conflict('不能将任务延期到过去日期', { target_date: targetDate });
-          }
-          await tx
-            .prepare('UPDATE tasks SET due_date = @due_date, updated_at = @updated_at WHERE id = @id')
-            .run({ id: task.id, due_date: targetDate, updated_at: stamp });
-          deferredTasks.push({
-            task_id: task.id,
-            title: task.title,
-            previous_due_date: task.due_date,
-            due_date: targetDate,
-          });
-          appliedChanges.push(
-            makeChange({
-              changeId: change.change_id ?? `apply_defer:${task.id}`,
-              task,
-              action: 'defer',
-              target_date: targetDate,
-              before: { date: null, start_time: null, end_time: null, due_date: task.due_date },
-              after: { date: null, start_time: null, end_time: null, due_date: targetDate },
-              ...(change.reason ? { reason: change.reason } : { reason: '延后任务截止日期' }),
-              ...(change.impact ? { impact: change.impact } : { impact: `截止日期由 ${task.due_date ?? '未设置'} 调整为 ${targetDate}` }),
-            }),
-          );
-          continue;
-        }
-        if (change.action === 'release') {
-          const eventId = change.event_id;
-          if (!eventId) throw AppError.badRequest('release 需要 event_id');
-          const index = events.findIndex((event) => event.id === eventId);
-          if (index < 0) throw AppError.notFound('日程');
-          const event = events[index]!;
-          const like = toEventLike(event);
-          if (isFixedEvent(like)) {
-            throw AppError.conflict('固定日程受保护，不能释放', { event_id: eventId });
-          }
-          if (event.task_id !== task.id) {
-            throw AppError.conflict('日程与任务不匹配，无法释放', { event_id: eventId, task_id: task.id });
-          }
-          if (
-            compareDates(event.date, today) < 0 ||
-            (event.date === today && event.end_time !== null && timeToMinutes(event.end_time) <= minutesNow)
-          ) {
-            throw AppError.conflict('过去日程受保护，不能释放', { event_id: eventId, date: event.date });
-          }
-          await tx.prepare('DELETE FROM events WHERE id = ?').run(eventId);
-          events.splice(index, 1);
-          releasedEventIds.push(eventId);
-          appliedChanges.push(
-            makeChange({
-              changeId: change.change_id ?? `apply_release:${eventId}`,
-              task,
-              action: 'release',
-              eventId,
-              before: {
-                date: event.date,
-                start_time: event.start_time,
-                end_time: event.end_time,
-                due_date: task.due_date,
-              },
-              after: { date: null, start_time: null, end_time: null, due_date: task.due_date },
-              minutesDelta: -eventDurationMinutes(like),
-              reason: change.reason ?? '释放未来日程',
-              impact: change.impact ?? `释放 ${event.date} ${event.start_time ?? ''}-${event.end_time ?? ''}`,
-            }),
-          );
-          continue;
-        }
-        if (change.action === 'move') {
-          const eventId = change.event_id;
-          if (!eventId) throw AppError.badRequest('move 需要 event_id');
-          const index = events.findIndex((event) => event.id === eventId);
-          if (index < 0) throw AppError.notFound('日程');
-          const event = events[index]!;
-          const like = toEventLike(event);
-          if (isFixedEvent(like)) {
-            throw AppError.conflict('固定日程受保护，不能移动', { event_id: eventId });
-          }
-          if (event.task_id !== task.id) {
-            throw AppError.conflict('日程与任务不匹配，无法移动', { event_id: eventId, task_id: task.id });
-          }
-          if (!change.date || !change.start_time || !change.end_time) {
-            throw AppError.badRequest('move 需要 date、start_time 与 end_time');
-          }
-          if (compareDates(event.date, today) < 0) {
-            throw AppError.conflict('过去日程受保护，不能移动', { event_id: eventId, date: event.date });
-          }
-          if (compareDates(change.date, today) < 0) {
-            throw AppError.conflict('不能把日程移动到过去日期', { date: change.date });
-          }
-          const start = timeToMinutes(change.start_time);
-          const end = timeToMinutes(change.end_time);
-          if (end <= start) throw AppError.badRequest('结束时间必须晚于开始时间');
-          ensureNoOverlap(change.date, start, end, eventId, task.title, task.id);
-          await tx
-            .prepare(
-              'UPDATE events SET date = @date, start_time = @start_time, end_time = @end_time, updated_at = @updated_at WHERE id = @id',
-            )
-            .run({
-              id: eventId,
-              date: change.date,
-              start_time: change.start_time,
-              end_time: change.end_time,
-              updated_at: stamp,
-            });
-          const updated = { ...event, date: change.date, start_time: change.start_time, end_time: change.end_time, updated_at: stamp };
-          events[index] = updated;
-          movedEvents.push({
-            id: updated.id,
-            title: updated.title,
-            date: updated.date,
-            start_time: updated.start_time,
-            end_time: updated.end_time,
-            all_day: false,
-            color: updated.color,
-            note: updated.note,
-            task_id: updated.task_id,
-            created_at: updated.created_at,
-            updated_at: updated.updated_at,
-          });
-          appliedChanges.push(
-            makeChange({
-              changeId: change.change_id ?? `apply_move:${eventId}`,
-              task,
-              action: 'move',
-              eventId,
-              date: change.date,
-              start_time: change.start_time,
-              end_time: change.end_time,
-              before: {
-                date: event.date,
-                start_time: event.start_time,
-                end_time: event.end_time,
-                due_date: task.due_date,
-              },
-              after: {
-                date: change.date,
-                start_time: change.start_time,
-                end_time: change.end_time,
-                due_date: task.due_date,
-              },
-              minutesDelta: 0,
-              reason: change.reason ?? '重排日程时间',
-              impact: change.impact ?? `由 ${event.date} ${event.start_time ?? ''}-${event.end_time ?? ''} 调整为 ${change.date} ${change.start_time}-${change.end_time}`,
-            }),
-          );
-          continue;
-        }
-        // schedule
-        if (!change.date || !change.start_time || !change.end_time) {
-          throw AppError.badRequest('schedule 需要 date、start_time 与 end_time');
-        }
+        continue;
+      }
+      if (change.action === 'defer') {
         if (task.status !== 'todo' || task.cancelled_at) {
-          throw AppError.conflict(`任务「${task.title}」已完成或已取消，无法安排日程`);
+          throw AppError.conflict(`任务「${task.title}」已完成或已取消，无法延期`);
         }
-        if (compareDates(change.date, today) < 0) {
-          throw AppError.conflict('不能把日程安排到过去日期', { date: change.date });
+        const targetDate = change.target_date;
+        if (!targetDate) throw AppError.badRequest('defer 需要 target_date');
+        if (compareDates(targetDate, today) < 0) {
+          throw AppError.conflict('不能将任务延期到过去日期', { target_date: targetDate });
         }
-        const sameDayExisting = events.find((event) => event.task_id === task.id && event.date === change.date);
-        const sameDayElapsed =
-          sameDayExisting !== undefined &&
-          sameDayExisting.date === today &&
-          sameDayExisting.end_time !== null &&
-          timeToMinutes(sameDayExisting.end_time) <= minutesNow;
-        if (sameDayExisting && !sameDayElapsed) {
-          deduplicatedItems.push({
-            task_id: task.id,
-            date: change.date,
-            reason: '当日已有该任务日程，跳过避免重复',
-          });
-          continue;
+        await tx
+          .prepare('UPDATE tasks SET due_date = @due_date, updated_at = @updated_at WHERE id = @id')
+          .run({ id: task.id, due_date: targetDate, updated_at: stamp });
+        deferredTasks.push({
+          task_id: task.id,
+          title: task.title,
+          previous_due_date: task.due_date,
+          due_date: targetDate,
+        });
+        appliedChanges.push(
+          makeChange({
+            changeId: change.change_id ?? `apply_defer:${task.id}`,
+            task,
+            action: 'defer',
+            target_date: targetDate,
+            before: { date: null, start_time: null, end_time: null, due_date: task.due_date },
+            after: { date: null, start_time: null, end_time: null, due_date: targetDate },
+            ...(change.reason ? { reason: change.reason } : { reason: '延后任务截止日期' }),
+            ...(change.impact ? { impact: change.impact } : { impact: `截止日期由 ${task.due_date ?? '未设置'} 调整为 ${targetDate}` }),
+          }),
+        );
+        continue;
+      }
+      if (change.action === 'release') {
+        const eventId = change.event_id;
+        if (!eventId) throw AppError.badRequest('release 需要 event_id');
+        const index = events.findIndex((event) => event.id === eventId);
+        if (index < 0) throw AppError.notFound('日程');
+        const event = events[index]!;
+        const like = toEventLike(event);
+        if (isFixedEvent(like)) {
+          throw AppError.conflict('固定日程受保护，不能释放', { event_id: eventId });
         }
+        if (event.task_id !== task.id) {
+          throw AppError.conflict('日程与任务不匹配，无法释放', { event_id: eventId, task_id: task.id });
+        }
+        if (!isEventMovable(like, today, minutesNow)) {
+          throw AppError.conflict('过去日程受保护，不能释放', { event_id: eventId, date: event.date });
+        }
+        await tx.prepare('DELETE FROM events WHERE id = ?').run(eventId);
+        events.splice(index, 1);
+        releasedEventIds.push(eventId);
+        appliedChanges.push(
+          makeChange({
+            changeId: change.change_id ?? `apply_release:${eventId}`,
+            task,
+            action: 'release',
+            eventId,
+            before: {
+              date: event.date,
+              start_time: event.start_time,
+              end_time: event.end_time,
+              due_date: task.due_date,
+            },
+            after: { date: null, start_time: null, end_time: null, due_date: task.due_date },
+            minutesDelta: -eventDurationMinutes(like),
+            reason: change.reason ?? '释放未来日程',
+            impact: change.impact ?? `释放 ${event.date} ${event.start_time ?? ''}-${event.end_time ?? ''}`,
+          }),
+        );
+        continue;
+      }
+      if (change.action === 'move') {
+        const eventId = change.event_id;
+        if (!eventId) throw AppError.badRequest('move 需要 event_id');
+        const index = events.findIndex((event) => event.id === eventId);
+        if (index < 0) throw AppError.notFound('日程');
+        const event = events[index]!;
+        const like = toEventLike(event);
+        if (isFixedEvent(like)) {
+          throw AppError.conflict('固定日程受保护，不能移动', { event_id: eventId });
+        }
+        if (event.task_id !== task.id) {
+          throw AppError.conflict('日程与任务不匹配，无法移动', { event_id: eventId, task_id: task.id });
+        }
+        if (!change.date || !change.start_time || !change.end_time) {
+          throw AppError.badRequest('move 需要 date、start_time 与 end_time');
+        }
+        if (!isEventMovable(like, today, minutesNow)) {
+          throw AppError.conflict('过去日程受保护，不能移动', { event_id: eventId, date: event.date });
+        }
+        assertFutureSlot(change.date, change.start_time, today, minutesNow);
+        assertDependencyOrder(task.id, change.date, change.start_time, eventId);
         const start = timeToMinutes(change.start_time);
         const end = timeToMinutes(change.end_time);
         if (end <= start) throw AppError.badRequest('结束时间必须晚于开始时间');
-        ensureNoOverlap(
-          change.date,
-          start,
-          end,
-          sameDayElapsed ? sameDayExisting.id : null,
-          task.title,
-          task.id,
-        );
-        const eventId = randomUUID();
-        const created: Event = {
-          id: eventId,
-          title: task.title,
-          date: change.date,
-          start_time: change.start_time,
-          end_time: change.end_time,
-          all_day: false,
-          color: '',
-          note: '重排',
-          task_id: task.id,
-          created_at: stamp,
-          updated_at: stamp,
-        };
+        ensureNoOverlap(change.date, start, end, eventId, task.title, task.id);
         await tx
           .prepare(
-            `INSERT INTO events (id, title, date, start_time, end_time, all_day, color, note, task_id, created_at, updated_at)
-             VALUES (@id, @title, @date, @start_time, @end_time, 0, @color, @note, @task_id, @created_at, @updated_at)`,
+            'UPDATE events SET date = @date, start_time = @start_time, end_time = @end_time, updated_at = @updated_at WHERE id = @id',
           )
           .run({
-            id: created.id,
-            title: created.title,
-            date: created.date,
-            start_time: created.start_time,
-            end_time: created.end_time,
-            color: created.color,
-            note: created.note,
-            task_id: created.task_id,
-            created_at: stamp,
-            updated_at: stamp,
-          });
-        events.push({
-          id: eventId,
-          title: task.title,
-          date: change.date,
-          start_time: change.start_time,
-          end_time: change.end_time,
-          all_day: 0,
-          color: '',
-          note: '重排',
-          task_id: task.id,
-          created_at: stamp,
-          updated_at: stamp,
-        });
-        createdEvents.push(created);
-        appliedChanges.push(
-          makeChange({
-            changeId: change.change_id ?? `apply_schedule:${task.id}:${change.date}`,
-            task,
-            action: 'schedule',
+            id: eventId,
             date: change.date,
             start_time: change.start_time,
             end_time: change.end_time,
-            before: { date: null, start_time: null, end_time: null, due_date: task.due_date },
+            updated_at: stamp,
+          });
+        const updated = { ...event, date: change.date, start_time: change.start_time, end_time: change.end_time, updated_at: stamp };
+        events[index] = updated;
+        movedEvents.push({
+          id: updated.id,
+          title: updated.title,
+          date: updated.date,
+          start_time: updated.start_time,
+          end_time: updated.end_time,
+          all_day: false,
+          color: updated.color,
+          note: updated.note,
+          task_id: updated.task_id,
+          created_at: updated.created_at,
+          updated_at: updated.updated_at,
+        });
+        appliedChanges.push(
+          makeChange({
+            changeId: change.change_id ?? `apply_move:${eventId}`,
+            task,
+            action: 'move',
+            eventId,
+            date: change.date,
+            start_time: change.start_time,
+            end_time: change.end_time,
+            before: {
+              date: event.date,
+              start_time: event.start_time,
+              end_time: event.end_time,
+              due_date: task.due_date,
+            },
             after: {
               date: change.date,
               start_time: change.start_time,
               end_time: change.end_time,
               due_date: task.due_date,
             },
-            minutesDelta: end - start,
-            reason: change.reason ?? '重排安排日程',
-            impact: change.impact ?? `安排在 ${change.date} ${change.start_time}-${change.end_time}`,
+            minutesDelta: 0,
+            reason: change.reason ?? '重排日程时间',
+            impact: change.impact ?? `由 ${event.date} ${event.start_time ?? ''}-${event.end_time ?? ''} 调整为 ${change.date} ${change.start_time}-${change.end_time}`,
           }),
         );
+        continue;
       }
-
-      const result: ReplanApplyResult = {
-        ...preview,
-        changes: appliedChanges,
-        summary: {
-          ...preview.summary,
-          reclaimed_minutes: Math.max(
-            preview.summary.reclaimed_minutes,
-            appliedChanges
-              .filter((item) => item.action === 'release')
-              .reduce((sum, item) => sum + Math.abs(item.minutes_delta ?? 0), 0),
-          ),
-          deferred_minutes: Math.max(
-            preview.summary.deferred_minutes,
-            deltaMinutesFromDeferred(deferredTasks, context),
-          ),
-        },
-        applied: {
-          created_events: createdEvents,
-          moved_events: movedEvents,
-          released_event_ids: releasedEventIds,
-          deferred_tasks: deferredTasks,
-          kept_task_ids: keptTaskIds,
-          deduplicated_items: deduplicatedItems,
-        },
-        deduplicated: false,
-        applied_at: stamp,
+      // schedule
+      if (!change.date || !change.start_time || !change.end_time) {
+        throw AppError.badRequest('schedule 需要 date、start_time 与 end_time');
+      }
+      assertSchedulable(task);
+      assertFutureSlot(change.date, change.start_time, today, minutesNow);
+      assertDependencyOrder(task.id, change.date, change.start_time);
+      const sameDayExisting = events.find((event) => event.task_id === task.id && event.date === change.date);
+      const sameDayElapsed =
+        sameDayExisting !== undefined &&
+        sameDayExisting.date === today &&
+        sameDayExisting.end_time !== null &&
+        timeToMinutes(sameDayExisting.end_time) <= minutesNow;
+      if (sameDayExisting && !sameDayElapsed) {
+        deduplicatedItems.push({
+          task_id: task.id,
+          date: change.date,
+          reason: '当日已有该任务日程，跳过避免重复',
+        });
+        continue;
+      }
+      const start = timeToMinutes(change.start_time);
+      const end = timeToMinutes(change.end_time);
+      if (end <= start) throw AppError.badRequest('结束时间必须晚于开始时间');
+      ensureNoOverlap(
+        change.date,
+        start,
+        end,
+        sameDayElapsed ? sameDayExisting.id : null,
+        task.title,
+        task.id,
+      );
+      const eventId = randomUUID();
+      const created: Event = {
+        id: eventId,
+        title: task.title,
+        date: change.date,
+        start_time: change.start_time,
+        end_time: change.end_time,
+        all_day: false,
+        color: '',
+        note: '重排',
+        task_id: task.id,
+        created_at: stamp,
+        updated_at: stamp,
       };
       await tx
         .prepare(
-          `INSERT INTO weekly_plan_applications (id, plan_id, week_start, kind, trigger, idempotency_key, result_json, created_at)
-           VALUES (?, NULL, ?, 'replan', ?, ?, ?, ?)`,
+          `INSERT INTO events (id, title, date, start_time, end_time, all_day, color, note, task_id, created_at, updated_at)
+           VALUES (@id, @title, @date, @start_time, @end_time, 0, @color, @note, @task_id, @created_at, @updated_at)`,
         )
-        .run(
-          randomUUID(),
-          weekStart,
-          input.trigger,
-          input.idempotency_key,
-          JSON.stringify(result),
-          stamp,
-        );
-      return result;
-    });
-    return result;
-  } catch (error) {
-    if (isUniqueViolation(error)) {
-      const existingRow = await findApplicationByKey(db, input.idempotency_key);
-      if (existingRow) {
-        const stored = parseJsonColumn<ReplanApplyResult>(existingRow.result_json, {} as ReplanApplyResult);
-        return { ...stored, deduplicated: true };
-      }
+        .run({
+          id: created.id,
+          title: created.title,
+          date: created.date,
+          start_time: created.start_time,
+          end_time: created.end_time,
+          color: created.color,
+          note: created.note,
+          task_id: created.task_id,
+          created_at: stamp,
+          updated_at: stamp,
+        });
+      events.push({
+        id: eventId,
+        title: task.title,
+        date: change.date,
+        start_time: change.start_time,
+        end_time: change.end_time,
+        all_day: 0,
+        color: '',
+        note: '重排',
+        task_id: task.id,
+        created_at: stamp,
+        updated_at: stamp,
+      });
+      createdEvents.push(created);
+      appliedChanges.push(
+        makeChange({
+          changeId: change.change_id ?? `apply_schedule:${task.id}:${change.date}`,
+          task,
+          action: 'schedule',
+          date: change.date,
+          start_time: change.start_time,
+          end_time: change.end_time,
+          before: { date: null, start_time: null, end_time: null, due_date: task.due_date },
+          after: {
+            date: change.date,
+            start_time: change.start_time,
+            end_time: change.end_time,
+            due_date: task.due_date,
+          },
+          minutesDelta: end - start,
+          reason: change.reason ?? '重排安排日程',
+          impact: change.impact ?? `安排在 ${change.date} ${change.start_time}-${change.end_time}`,
+        }),
+      );
     }
-    throw error;
-  }
+
+    const result: ReplanApplyResult = {
+      ...preview,
+      changes: appliedChanges,
+      summary: {
+        ...preview.summary,
+        reclaimed_minutes: Math.max(
+          preview.summary.reclaimed_minutes,
+          appliedChanges
+            .filter((item) => item.action === 'release')
+            .reduce((sum, item) => sum + Math.abs(item.minutes_delta ?? 0), 0),
+        ),
+        deferred_minutes: Math.max(
+          preview.summary.deferred_minutes,
+          deltaMinutesFromDeferred(deferredTasks, context),
+        ),
+      },
+      applied: {
+        created_events: createdEvents,
+        moved_events: movedEvents,
+        released_event_ids: releasedEventIds,
+        deferred_tasks: deferredTasks,
+        kept_task_ids: keptTaskIds,
+        deduplicated_items: deduplicatedItems,
+      },
+      deduplicated: false,
+      applied_at: stamp,
+    };
+    await tx
+      .prepare(
+        `INSERT INTO weekly_plan_applications (id, plan_id, week_start, kind, trigger, idempotency_key, result_json, created_at)
+         VALUES (?, NULL, ?, 'replan', ?, ?, ?, ?)`,
+      )
+      .run(
+        randomUUID(),
+        weekStart,
+        input.trigger,
+        input.idempotency_key,
+        JSON.stringify(result),
+        stamp,
+      );
+    return result;
+  });
 }
 
 function deltaMinutesFromDeferred(

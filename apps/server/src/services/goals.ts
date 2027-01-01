@@ -20,7 +20,7 @@ import {
   type GoalUpdateInput,
 } from '@dashboard/shared';
 import { withTransaction, type Db } from '../db';
-import { mapTask, parseJsonColumn, type AiDelegationRow, type HabitRow, type TaskRow } from '../db/mappers';
+import { mapTask, parseJsonColumn, type AiDelegationRow, type FocusSessionRow, type HabitRow, type TaskRow } from '../db/mappers';
 import { AppError } from '../errors';
 import { likeContains } from '../validate';
 import { resolveSessionIntervals } from './insights/compute';
@@ -154,7 +154,7 @@ async function loadLinkTargets(db: Db, links: GoalLinkRow[]): Promise<TargetLook
     'id',
     delegationIds,
     (placeholders, chunk) =>
-      db.prepare<AiDelegationRow>(`SELECT * FROM ai_delegations WHERE id IN (${placeholders})`).all(...chunk),
+      db.prepare<AiDelegationRow>(`SELECT * FROM ai_delegations WHERE accessible = 1 AND id IN (${placeholders})`).all(...chunk),
   );
   return {
     tasks: new Map(taskRows.map((row) => [row.id, row])),
@@ -197,7 +197,7 @@ function summarizeTarget(link: GoalLinkRow, lookup: TargetLookup): GoalLinkTarge
   if (!row) {
     return {
       exists: false,
-      title: '已删除 AI 任务',
+      title: 'AI 任务不可用',
       status: null,
       due_date: null,
       estimated_minutes: null,
@@ -214,12 +214,17 @@ function summarizeTarget(link: GoalLinkRow, lookup: TargetLookup): GoalLinkTarge
   };
 }
 
+interface FocusInterval {
+  sessionId: string;
+  start: number;
+  end: number;
+}
+
 interface GoalMetricsContext {
   links: GoalLinkRow[];
   milestones: GoalMilestoneRow[];
   lookup: TargetLookup;
-  focusByTask: Map<string, Array<{ start: number; end: number }>>;
-  focusSessionCountByTask: Map<string, Set<string>>;
+  focusByTask: Map<string, FocusInterval[]>;
   checkinPeriodCount: Map<string, number>;
 }
 
@@ -231,36 +236,21 @@ async function loadGoalMetricsContext(db: Db, goalRows: GoalRow[], links: GoalLi
   );
   const taskIds = links.filter((link) => link.target_type === 'task').map((link) => link.target_id);
 
-  const sessionRows = await queryRowsInChunks<{
-    id: string;
-    task_id: string | null;
-    mode: string;
-    planned_minutes: number;
-    actual_minutes: number | null;
-    status: string;
-    started_at: string;
-    ended_at: string | null;
-    intervals: string | null;
-    created_at: string;
-  }>(db, 'task_id', taskIds, (placeholders, chunk) =>
+  const sessionRows = await queryRowsInChunks<FocusSessionRow>(db, 'task_id', taskIds, (placeholders, chunk) =>
     db
       .prepare(
         `SELECT * FROM focus_sessions WHERE task_id IN (${placeholders}) AND status = 'completed' AND mode = 'focus'`,
       )
       .all(...chunk),
   );
-  const focusByTask = new Map<string, Array<{ start: number; end: number }>>();
-  const focusSessionCountByTask = new Map<string, Set<string>>();
+  const focusByTask = new Map<string, FocusInterval[]>();
   for (const row of sessionRows) {
     if (!row.task_id) continue;
-    const intervals = resolveSessionIntervals(row as never);
-    if (intervals.length === 0) continue;
     const list = focusByTask.get(row.task_id) ?? [];
-    list.push(...intervals);
+    for (const interval of resolveSessionIntervals(row)) {
+      list.push({ ...interval, sessionId: row.id });
+    }
     focusByTask.set(row.task_id, list);
-    const sessions = focusSessionCountByTask.get(row.task_id) ?? new Set<string>();
-    sessions.add(row.id);
-    focusSessionCountByTask.set(row.task_id, sessions);
   }
 
   return {
@@ -268,7 +258,6 @@ async function loadGoalMetricsContext(db: Db, goalRows: GoalRow[], links: GoalLi
     milestones: milestoneRows,
     lookup,
     focusByTask,
-    focusSessionCountByTask,
     checkinPeriodCount: new Map(),
   };
 }
@@ -349,9 +338,7 @@ function computeGoalView(row: GoalRow, context: GoalMetricsContext): GoalViewInt
       const end = Math.min(interval.end, periodEndMs);
       if (end > start) {
         clippedIntervals.push({ start, end });
-        for (const sessionId of context.focusSessionCountByTask.get(taskId) ?? []) {
-          investedSessionIds.add(sessionId);
-        }
+        investedSessionIds.add(interval.sessionId);
       }
     }
   }
@@ -499,7 +486,7 @@ async function validateTargetForLink(
     if (!row) throw AppError.notFound('习惯');
     return;
   }
-  const row = await db.prepare<{ id: string }>('SELECT id FROM ai_delegations WHERE id = ?').get(targetId);
+  const row = await db.prepare<{ id: string }>('SELECT id FROM ai_delegations WHERE accessible = 1 AND id = ?').get(targetId);
   if (!row) throw AppError.notFound('AI 任务');
 }
 

@@ -118,6 +118,26 @@ describe('v1.4 目标数据服务', () => {
     expect(list.body.data[0].milestones).toBeUndefined();
   });
 
+  it('委派失权后详情与列表隐藏内容，不再计数，创建和追加关联均返回 404', async () => {
+    const input = { title: '测试目标', period_type: 'month', period_start: '2026-03-01' };
+    const link = { target_type: 'ai_delegation', target_id: 'private' };
+    await seedDelegation(env.db, { id: 'private', title: '不可见的内容' });
+    const goal = (await apiCall(env.app, 'POST', '/api/goals', { ...input, links: [link] })).body.data;
+    expect(goal.ai_delegation_count).toBe(1);
+    await env.db.prepare('UPDATE ai_delegations SET accessible = 0, remote_issue_identifier = ? WHERE id = ?')
+      .run('HIDDEN-123', 'private');
+    const detail = (await apiCall(env.app, 'GET', `/api/goals/${goal.id}`)).body.data;
+    const list = (await apiCall(env.app, 'GET', '/api/goals')).body.data;
+    for (const item of [detail, list[0]]) {
+      expect(item.ai_delegation_count).toBe(0);
+      expect(item.links[0].target).toMatchObject({ exists: false, status: null, detail: null });
+      expect(JSON.stringify(item)).not.toMatch(/不可见的内容|HIDDEN-123/);
+    }
+    expect((await apiCall(env.app, 'POST', `/api/goals/${goal.id}/links`, link)).status).toBe(404);
+    expect((await apiCall(env.app, 'POST', '/api/goals', { ...input, links: [link] })).status).toBe(404);
+    expect(await env.db.prepare('SELECT id FROM goals').all()).toHaveLength(1);
+  });
+
   it('关联任务/习惯/AI 任务，同一记录只能归属一个目标并排查冲突', async () => {
     await seedTask(env.db, { id: 't1', title: '任务一' });
     await seedTask(env.db, { id: 't2', title: '任务二' });
@@ -354,7 +374,7 @@ describe('v1.4 目标数据服务', () => {
     const detail = (await apiCall(env.app, 'GET', `/api/goals/${goal.id}`)).body.data;
     // 90 + 30 + 40 = 160 分钟
     expect(detail.invested_minutes).toBe(160);
-    expect(detail.invested_focus_sessions).toBe(5);
+    expect(detail.invested_focus_sessions).toBe(4);
     expect(detail.linked_tasks).toEqual({ total: 2, done: 0, todo: 2, cancelled: 0 });
     void V14_TODAY;
   });

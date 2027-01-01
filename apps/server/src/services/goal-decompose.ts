@@ -12,9 +12,7 @@ import {
   type GoalDecompositionDraft,
   type GoalPriority,
   type GoalProgressMode,
-  type GoalStatus,
   type GoalPeriodType,
-  type Task,
 } from '@dashboard/shared';
 import { withTransaction, type Db } from '../db';
 import { mapTask, parseJsonColumn, type TaskRow } from '../db/mappers';
@@ -594,8 +592,8 @@ export async function applyGoalDecomposition(
   const stamp = isoAt(nowMs);
   const goalId = randomUUID();
 
-  const run = async (): Promise<GoalDecomposeApplyResponse> => {
-    const result = await withTransaction(db, async (tx) => {
+  try {
+    return await withTransaction(db, async (tx) => {
       if (key) {
         const duplicate = await tx
           .prepare<DecompositionApplicationRow>('SELECT * FROM goal_decomposition_applications WHERE idempotency_key = ?')
@@ -636,7 +634,6 @@ export async function applyGoalDecomposition(
           updated_at: stamp,
         });
 
-      const milestoneRows: Array<{ id: string; temp_id: string }> = [];
       for (const milestone of draft.milestones) {
         const milestoneId = randomUUID();
         await tx
@@ -645,17 +642,12 @@ export async function applyGoalDecomposition(
              VALUES (?, ?, ?, ?, 'pending', ?, NULL, ?, ?)`,
           )
           .run(milestoneId, goalId, milestone.title, milestone.due_date, milestone.sort_order, stamp, stamp);
-        milestoneRows.push({ id: milestoneId, temp_id: milestone.temp_id });
       }
 
       const tempToTaskId = new Map<string, string>();
       const createdTasks: Array<{
         temp_id: string;
         id: string;
-        title: string;
-        dueDate: string | null;
-        estimatedMinutes: number;
-        linkId: string;
         dependsOnTemp: string[];
       }> = [];
       for (const [index, task] of draft.tasks.entries()) {
@@ -686,10 +678,6 @@ export async function applyGoalDecomposition(
         createdTasks.push({
           temp_id: task.temp_id,
           id: taskId,
-          title: task.title,
-          dueDate: task.due_date,
-          estimatedMinutes: task.estimated_minutes,
-          linkId,
           dependsOnTemp: task.depends_on,
         });
       }
@@ -708,13 +696,11 @@ export async function applyGoalDecomposition(
         }
       }
 
-      const taskRows: Task[] = [];
       const resultTasks: GoalDecomposeApplyResponse['tasks'] = [];
       for (const created of createdTasks) {
         const row = await tx.prepare<TaskRow>('SELECT * FROM tasks WHERE id = ?').get(created.id);
         if (!row) throw new AppError('INTERNAL_ERROR', 500, '创建任务失败');
         const mapped = mapTask(row);
-        taskRows.push(mapped);
         resultTasks.push({
           ...mapped,
           temp_id: created.temp_id,
@@ -724,63 +710,10 @@ export async function applyGoalDecomposition(
         });
       }
 
+      const goal = await getGoalDetail(tx, goalId);
       const result: GoalDecomposeApplyResponse = {
-        goal: {
-          id: goalId,
-          title: draft.goal.title,
-          description: draft.goal.description ?? '',
-          period_type: draft.goal.period_type,
-          period_start: period.period_start,
-          period_end: period.period_end,
-          deadline: draft.goal.deadline,
-          effective_deadline: draft.goal.deadline ?? period.period_end,
-          priority: draft.goal.priority,
-          status: 'active' as GoalStatus,
-          progress_mode: progressMode,
-          custom_value: customValue,
-          custom_target: customTarget,
-          custom_unit: customUnit,
-          progress_percent: null,
-          progress_null_reason: null,
-          completed_at: null,
-          completed_early: false,
-          paused_at: null,
-          archived_at: null,
-          created_at: stamp,
-          updated_at: stamp,
-          linked_tasks: { total: createdTasks.length, done: 0, todo: createdTasks.length, cancelled: 0 },
-          linked_milestones: {
-            total: milestoneRows.length,
-            done: 0,
-            pending: milestoneRows.length,
-            next_due_date:
-              draft.milestones
-                .map((item) => item.due_date)
-                .filter((value): value is string => value !== null)
-                .sort()[0] ?? null,
-          },
-          invested_minutes: 0,
-          invested_focus_sessions: 0,
-          habit_checkin_count: 0,
-          ai_delegation_count: 0,
-          links: createdTasks.map((created) => ({
-            id: created.linkId,
-            goal_id: goalId,
-            target_type: 'task' as const,
-            target_id: created.id,
-            created_at: stamp,
-            target: {
-              exists: true,
-              title: created.title,
-              status: 'todo',
-              due_date: created.dueDate,
-              estimated_minutes: created.estimatedMinutes,
-              detail: null,
-            },
-          })),
-          milestones: [],
-        },
-        milestones: [],
+        goal,
+        milestones: goal.milestones,
         tasks: resultTasks,
         dependencies: dependencyPairs,
         first_week_plan: draft.first_week_plan,
@@ -799,12 +732,6 @@ export async function applyGoalDecomposition(
       }
       return result;
     });
-    return result;
-  };
-
-  let result: GoalDecomposeApplyResponse;
-  try {
-    result = await run();
   } catch (error) {
     if (isUniqueViolation(error) && key) {
       const existing = await db
@@ -820,18 +747,4 @@ export async function applyGoalDecomposition(
     }
     throw error;
   }
-  if (result.deduplicated) return result;
-  // 从库中补齐完整目标详情（链接、里程碑、进度），并回写幂等记录便于后续重放
-  const detail = await getGoalDetail(db, goalId);
-  const enriched: GoalDecomposeApplyResponse = {
-    ...result,
-    goal: detail,
-    milestones: detail.milestones,
-  };
-  if (key) {
-    await db
-      .prepare('UPDATE goal_decomposition_applications SET result_json = ? WHERE idempotency_key = ?')
-      .run(JSON.stringify(enriched), key);
-  }
-  return enriched;
 }

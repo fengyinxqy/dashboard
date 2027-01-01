@@ -437,10 +437,12 @@ export async function computeGoalInsights(
   }
   const stalledItems: GoalInsightStalledItem[] = [];
   for (const goal of goalRows) {
-    if (goal.status !== 'active') continue;
+    if (goal.status !== 'active' || compareDates(goal.deadline ?? goal.period_end, window.today) < 0) continue;
     const dates: string[] = [];
     const createdDate = localDate(goal.created_at, offset);
     if (createdDate) dates.push(createdDate);
+    const updatedDate = localDate(goal.updated_at, offset);
+    if (updatedDate) dates.push(updatedDate);
     for (const link of linksByGoal.get(goal.id) ?? []) {
       if (link.target_type === 'task') {
         const task = taskById.get(link.target_id);
@@ -472,7 +474,7 @@ export async function computeGoalInsights(
       effective_deadline: goal.deadline ?? goal.period_end,
       days_since_activity: daysSince,
       last_activity_date: lastActivityDate,
-      reason: `已连续 ${daysSince} 天没有关联任务完成、专注投入、习惯打卡或里程碑完成记录`,
+      reason: `已连续 ${daysSince} 天没有目标更新、关联任务完成、专注投入、习惯打卡或里程碑完成记录`,
     });
   }
   stalledItems.sort((a, b) => b.days_since_activity - a.days_since_activity || a.goal_id.localeCompare(b.goal_id));

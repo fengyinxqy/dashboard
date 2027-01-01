@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { GoalDecompositionDraft } from '@dashboard/shared';
+import { applyGoalDecomposition } from '../src/services/goal-decompose';
 import type { WeeklyAiChannel } from '../src/services/insights/weekly-report';
 import {
   apiCall,
@@ -20,6 +21,19 @@ describe('v1.4 目标洞察（完成率、核心投入、计划执行、停滞�
 
   afterEach(async () => {
     if (env) await env.cleanup();
+  });
+
+  it('刚更新数值和已过期目标不计停滞，截止当天仍按最近活动判断', async () => {
+    env = await createV14Env();
+    await seedGoal(env.db, { id: 'recent', progress_mode: 'custom_value', custom_value: 0, custom_target: 100 });
+    await seedGoal(env.db, { id: 'expired', deadline: '2026-03-09' });
+    await seedGoal(env.db, { id: 'due', deadline: '2026-03-10', updated_at: '2026-03-02T16:00:00Z' });
+    const updated = await apiCall(env.app, 'PATCH', '/api/goals/recent', { custom_value: 55 });
+    expect(updated.body.data.progress_percent).toBe(55);
+    const response = await apiCall(env.app, 'GET', '/api/insights/goals?stall_days=7');
+    expect(response.body.data.stalled_goals.items).toMatchObject([
+      { goal_id: 'due', last_activity_date: '2026-03-03', days_since_activity: 7 },
+    ]);
   });
 
   it('this_week 口径返回完整指标、目标列表与下周建议', async () => {
@@ -53,7 +67,7 @@ describe('v1.4 目标洞察（完成率、核心投入、计划执行、停滞�
       period_type: 'month',
       period_start: '2026-03-01',
       period_end: '2026-03-31',
-      deadline: '2026-03-08',
+      deadline: '2026-03-15',
       priority: 'high',
       created_at: '2026-02-20T00:00:00.000Z',
     });
@@ -197,7 +211,7 @@ describe('v1.4 目标洞察（完成率、核心投入、计划执行、停滞�
       title: '停滞目标',
       priority: 'high',
       progress_percent: null,
-      effective_deadline: '2026-03-08',
+      effective_deadline: '2026-03-15',
       days_since_activity: 18,
       last_activity_date: '2026-02-20',
     });
@@ -214,7 +228,7 @@ describe('v1.4 目标洞察（完成率、核心投入、计划执行、停滞�
       },
     });
 
-    expect(data.goals.map((item: any) => item.goal_id)).toEqual(['g2', 'g3', 'g1', 'gDone']);
+    expect(data.goals.map((item: any) => item.goal_id)).toEqual(['g3', 'g1', 'gDone', 'g2']);
     const g1Item = data.goals.find((item: any) => item.goal_id === 'g1');
     expect(g1Item).toMatchObject({
       title: '本周到期目标',
@@ -665,6 +679,22 @@ describe('v1.4 自然语言拆解与预览/应用', () => {
     expect(second.body.data.goal.id).not.toBe(result.goal.id);
     expect(await countOf('goals')).toBe(2);
     expect(await countOf('tasks')).toBe(10);
+  });
+
+  it('同键并发应用与后续重放均返回完整的目标快照', async () => {
+    env = await createV14Env();
+    const { app, db } = env;
+    const response = await apiCall(app, 'POST', '/api/goals/decompose/preview', { text: SAMPLE_TEXT, use_ai: false });
+    const input = { draft: response.body.data.draft as GoalDecompositionDraft, idempotency_key: 'concurrent' };
+    const apply = () => applyGoalDecomposition(db, input, V14_NOW_MS);
+    const results = await Promise.all([apply(), apply()]);
+    expect(results.map((r) => r.deduplicated).sort()).toEqual([false, true]);
+    const first = results.find((r) => !r.deduplicated)!;
+    expect(first.goal.milestones).toHaveLength(3);
+    expect(first.goal.progress_percent).toBe(0);
+    expect(results.find((r) => r.deduplicated)).toEqual({ ...first, deduplicated: true });
+    expect(await apply()).toEqual({ ...first, deduplicated: true });
+    expect(await db.prepare('SELECT id FROM goals').all()).toHaveLength(1);
   });
 
   it('应用拆解拒绝非法草稿（自依赖/环/空任务/首周引用不存在的任务）', async () => {

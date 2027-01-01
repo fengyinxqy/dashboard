@@ -41,7 +41,7 @@ export function registerWeeklyPlanRoutes(app: FastifyInstance, ctx: AppContext):
 
   app.post('/api/weekly-plans/replan/apply', async (request) => {
     const body = parseOrThrow(replanApplySchema, request.body ?? {});
-    return { data: await applyReplan(db, body, nowMs()) };
+    return { data: await applyReplan(db, body, nowMs) };
   });
 
   app.get('/api/weekly-plans/:id', async (request) => {
@@ -52,6 +52,6 @@ export function registerWeeklyPlanRoutes(app: FastifyInstance, ctx: AppContext):
   app.post('/api/weekly-plans/:id/apply', async (request) => {
     const { id } = parseOrThrow(idParamSchema, request.params);
     const body = parseOrThrow(weeklyPlanApplySchema, request.body ?? {});
-    return { data: await applyWeeklyPlan(db, id, body, nowMs()) };
+    return { data: await applyWeeklyPlan(db, id, body, nowMs) };
   });
 }

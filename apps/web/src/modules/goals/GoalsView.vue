@@ -456,7 +456,12 @@ onUnmounted(() => {
 
           <div class="goal-progress-block">
             <div class="progress-head">
-              <span class="progress-text">{{ progressOf(goal).text }}</span>
+              <span
+                v-if="progressOf(goal).percent !== null || goal.progress_mode === 'custom_value'"
+                class="progress-text"
+              >
+                {{ progressOf(goal).text }}
+              </span>
               <span v-if="goal.completed_early" class="early-badge">
                 <Trophy :size="12" aria-hidden="true" />
                 提前完成

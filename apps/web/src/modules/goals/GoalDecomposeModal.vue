@@ -10,6 +10,7 @@ import type {
 import {
   buildDecompositionApplyKey,
   formatGoalStatus,
+  getMondayOf,
   GOAL_PRIORITY_LABELS,
   GOAL_STATUS_LABELS,
   makeTempId,
@@ -197,7 +198,7 @@ async function generatePreview(): Promise<void> {
     const res = await v14Api.previewDecomposition({
       text: trimmed,
       use_ai: useAi.value,
-      week_start: formatLocalDate(),
+      week_start: getMondayOf(formatLocalDate()),
     });
     const cloned = cloneDraft(res.draft);
     draft.value = cloned;

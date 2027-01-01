@@ -39,7 +39,6 @@ import {
   ChevronRight,
   Clock,
   Flag,
-  GripVertical,
   RefreshCw,
   ShieldCheck,
   Sparkles,
@@ -121,6 +120,7 @@ const selectedMobileDate = ref(weekStart.value);
 const pendingTrigger = ref<ReplanTrigger | null>(null);
 const replanTaskId = ref<string | null>(null);
 const replanModalOpen = ref(false);
+const replanChanged = ref(false);
 const activeReplanTrigger = ref<ReplanTrigger>('week_unreachable');
 
 const weekDates = computed(() => getWeekDateList(weekStart.value));
@@ -548,9 +548,20 @@ function openPendingReplan(): void {
 
 function handleReplanApplied(): void {
   emit('changed');
-  pendingTrigger.value = null;
-  replanTaskId.value = null;
-  void loadPreview();
+  replanChanged.value = true;
+}
+
+function handleReplanShowChange(value: boolean): void {
+  replanModalOpen.value = value;
+  if (!value) {
+    pendingTrigger.value = null;
+    replanTaskId.value = null;
+    // 重排结果在关闭预览后再刷新周规划，避免覆盖重排弹窗里的已应用结果
+    if (replanChanged.value) {
+      replanChanged.value = false;
+      void loadPreview();
+    }
+  }
 }
 
 function requestClose(): void {
@@ -823,17 +834,6 @@ onUnmounted(() => {
               </label>
             </div>
 
-            <div class="confirm-actions">
-              <NButton :disabled="applying" @click="confirmMode = false">返回调整</NButton>
-              <NButton
-                type="primary"
-                :loading="applying"
-                :disabled="applying || validation.errors.length > 0 || (validation.overload && !overloadAcknowledged)"
-                @click="confirmApply"
-              >
-                {{ applying ? '正在应用…' : '确认应用到每日排程' }}
-              </NButton>
-            </div>
           </section>
         </template>
 
@@ -1123,9 +1123,7 @@ onUnmounted(() => {
                     @dragend="handleDragEnd"
                   >
                     <div class="alloc-head">
-                      <GripVertical v-if="alloc.date >= todayStr" :size="12" class="drag-grip" aria-hidden="true" />
                       <span class="alloc-time tabular-nums">{{ alloc.start_time }}-{{ alloc.end_time }}</span>
-                      <span class="alloc-mins tabular-nums">{{ alloc.minutes }}m</span>
                       <button
                         type="button"
                         class="star-btn"
@@ -1142,7 +1140,9 @@ onUnmounted(() => {
                     <div v-if="alloc.goal_title || alloc.goal_id" class="alloc-goal">
                       {{ alloc.goal_title ?? '关联目标' }}
                     </div>
-                    <div class="alloc-reason">{{ alloc.reason }}</div>
+                    <div class="alloc-reason">
+                      <span class="alloc-mins tabular-nums">{{ alloc.minutes }} 分钟</span> · {{ alloc.reason }}
+                    </div>
                     <div class="alloc-actions">
                       <NSelect
                         :value="alloc.date"
@@ -1312,11 +1312,12 @@ onUnmounted(() => {
   </NModal>
 
   <ReplanModal
-    v-model:show="replanModalOpen"
+    :show="replanModalOpen"
     :trigger="activeReplanTrigger"
     :task-id="replanTaskId"
     :week-start="weekStart"
     :task-title="replanTaskTitle"
+    @update:show="handleReplanShowChange"
     @applied="handleReplanApplied"
   />
 </template>
@@ -1867,23 +1868,25 @@ onUnmounted(() => {
 .alloc-head {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 4px;
   font-size: 10.5px;
   color: var(--text-muted);
-}
-
-.drag-grip {
-  color: var(--text-muted);
-  flex-shrink: 0;
+  min-width: 0;
 }
 
 .alloc-time {
   font-weight: 600;
   color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .alloc-mins {
-  margin-left: auto;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 .star-btn,

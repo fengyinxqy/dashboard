@@ -121,8 +121,15 @@ export interface WeeklyAiInput {
   metrics: WeeklyReportMetricSnapshot[];
 }
 
+export interface WeeklyAiCompletionInput {
+  system: string;
+  user: string;
+}
+
 export interface WeeklyAiChannel {
   suggestBuffer?(metrics: { samples: number; medianRatio: number; availableMinutes: number; loadMinutes: number }): Promise<unknown>;
+  /** v1.4 自然语言拆解复用同一模型通道：按给定系统/用户提示词返回解析后的 JSON */
+  complete?(input: WeeklyAiCompletionInput): Promise<unknown>;
   readonly name: string;
   generate(input: WeeklyAiInput): Promise<unknown>;
 }

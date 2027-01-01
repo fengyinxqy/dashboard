@@ -34,6 +34,7 @@ const MIGRATIONS: Migration[] = [
       );
     },
   },
+  { version: 13, file: '011_v14_goals_weekly_plans.sql' },
 ];
 
 /**
@@ -50,10 +51,11 @@ function readMigrationSql(file: string): string {
 }
 
 /** 将 SQLite 迁移 DDL 调整为 PostgreSQL 可执行形式（其余语法两者通用） */
-function toPostgresDdl(sql: string): string {
+export function toPostgresDdl(sql: string): string {
   return sql
     .replace(/\)\s*WITHOUT\s+ROWID\s*;/gi, ');')
     .replace(/\bBLOB\b/gi, 'BYTEA')
+    .replace(/\bREAL\b/gi, 'DOUBLE PRECISION')
     .replace(
       /\bALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+(?!IF\s+NOT\s+EXISTS\b)/gi,
       'ALTER TABLE $1 ADD COLUMN IF NOT EXISTS ',

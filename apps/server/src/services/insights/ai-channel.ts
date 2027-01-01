@@ -382,6 +382,9 @@ export function createModelWeeklyAiChannel(options: WeeklyAiModelChannelOptions)
     generate(input: WeeklyAiInput) {
       return send(buildSystemPrompt(), buildUserPrompt(input));
     },
+    complete(input) {
+      return send(input.system, input.user);
+    },
     suggestBuffer(metrics) {
       return send(
         '根据已完成任务样本数、实际与预计耗时比中位数、可用分钟和负荷分钟，建议统一的任务时长系数。只返回 JSON {"factor":1.1}，范围 0.75 到 1.5。',

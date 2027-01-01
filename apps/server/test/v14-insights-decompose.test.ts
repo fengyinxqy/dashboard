@@ -36,6 +36,54 @@ describe('v1.4 目标洞察（完成率、核心投入、计划执行、停滞�
     ]);
   });
 
+  it('已跳过的日计划不计入 planned_pairs 与分母', async () => {
+    env = await createV14Env({ nowMs: V14_NOW_MS });
+    await seedTask(env.db, {
+      id: 't1', title: '已完成任务', status: 'done', due_date: '2026-03-09',
+      completed_at: '2026-03-09T02:00:00.000Z',
+    });
+    await seedTask(env.db, { id: 't2', title: '待办任务', due_date: '2026-03-12' });
+    await seedDailyPlan(env.db, { date: '2026-03-09', focus_task_ids: ['t1'] });
+    await seedDailyPlan(env.db, {
+      date: '2026-03-10', focus_task_ids: ['t2'], skipped_at: '2026-03-10T01:00:00.000Z',
+    });
+    const response = await apiCall(env.app, 'GET', '/api/insights/goals?period=this_week');
+    expect(response.status).toBe(200);
+    const data = response.body.data;
+    expect(data.metrics.plan_execution).toMatchObject({
+      rate: { numerator: 1, denominator: 1, value: 100, unit: 'percent' },
+      planned_items: 1,
+      completed_items: 1,
+      planned_pairs: ['2026-03-09|t1'],
+      completed_pairs: ['2026-03-09|t1'],
+    });
+    expect(data.next_week_suggestions.suggestions.map((item: any) => item.action)).not.toContain('tighten_plan');
+  });
+
+  it('窗口起点之前已逾期的目标计入 goals_overdue 并触发高优先级建议', async () => {
+    env = await createV14Env({ nowMs: V14_NOW_MS });
+    await seedGoal(env.db, {
+      id: 'g-late', title: '早逾期的年度目标', period_type: 'year',
+      period_start: '2026-01-01', period_end: '2026-12-31', deadline: '2026-02-28',
+    });
+    const response = await apiCall(env.app, 'GET', '/api/insights/goals?period=this_week');
+    expect(response.status).toBe(200);
+    const data = response.body.data;
+    expect(data.metrics.goal_completion).toMatchObject({
+      goals_due: 0,
+      goals_overdue: 1,
+      goal_ids_due: [],
+      goal_ids_overdue: ['g-late'],
+    });
+    expect(data.next_week_suggestions.suggestions[0]).toMatchObject({
+      action: 'focus_due_goals',
+      priority: 'high',
+    });
+    expect(data.next_week_suggestions.suggestions[0].evidence).toContainEqual({
+      metric: 'goals_overdue', value: 1, unit: 'count',
+    });
+  });
+
   it('this_week 口径返回完整指标、目标列表与下周建议', async () => {
     env = await createV14Env({ nowMs: V14_NOW_MS });
     await seedTask(env.db, {

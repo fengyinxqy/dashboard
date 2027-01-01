@@ -174,14 +174,18 @@ function buildNextWeekSuggestions(input: SuggestionInput): WeeklyPlanSuggestion[
   const { goalCompletion, investment, planExecution, stalled, aiCompleted, nextWeek } = input;
   const suggestions: Array<WeeklyPlanSuggestion & { rank: number }> = [];
 
-  if (goalCompletion.goals_due > 0) {
+  if (goalCompletion.goals_due > 0 || goalCompletion.goals_overdue > 0) {
+    const dueText =
+      goalCompletion.goals_due > 0
+        ? `上周有 ${goalCompletion.goals_due} 个到期目标，按期完成 ${goalCompletion.goals_completed_on_time} 个${
+            goalCompletion.goals_overdue > 0 ? `，仍有 ${goalCompletion.goals_overdue} 个逾期未完成` : ''
+          }。`
+        : `当前有 ${goalCompletion.goals_overdue} 个逾期未完成的目标。`;
     suggestions.push({
       id: `v14:goal_due:${nextWeek.week_start}`,
       action: 'focus_due_goals',
       title: '聚焦到期目标',
-      text: `上周有 ${goalCompletion.goals_due} 个到期目标，按期完成 ${goalCompletion.goals_completed_on_time} 个${
-        goalCompletion.goals_overdue > 0 ? `，仍有 ${goalCompletion.goals_overdue} 个逾期未完成` : ''
-      }。下周排程优先为这些目标预留时间。`,
+      text: `${dueText}下周排程优先为这些目标预留时间。`,
       evidence: [
         { metric: 'goals_due', value: goalCompletion.goals_due, unit: 'count' },
         { metric: 'goals_completed_on_time', value: goalCompletion.goals_completed_on_time, unit: 'count' },
@@ -344,9 +348,12 @@ export async function computeGoalInsights(
       if (completedDate && compareDates(completedDate, deadline) <= 0) {
         goalIdsCompletedOnTime.push(row.id);
       }
-    } else if (row.status === 'active' || row.status === 'paused') {
-      if (compareDates(deadline, window.today) < 0) goalIdsOverdue.push(row.id);
     }
+  }
+  for (const row of goalRows) {
+    if (row.status !== 'active' && row.status !== 'paused') continue;
+    const deadline = row.deadline ?? row.period_end;
+    if (compareDates(deadline, window.today) < 0) goalIdsOverdue.push(row.id);
   }
   const goalCompletion = {
     rate: percentRate(goalIdsCompletedOnTime.length, goalIdsDue.length),
@@ -391,6 +398,7 @@ export async function computeGoalInsights(
   const completedPairs: string[] = [];
   const seenPairs = new Set<string>();
   for (const plan of planRows) {
+    if (plan.skipped_at !== null) continue;
     if (compareDates(plan.date, window.start) < 0) continue;
     if (compareDates(plan.date, effectiveEnd) > 0) continue;
     if (compareDates(plan.date, window.today) > 0) continue;

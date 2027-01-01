@@ -35,6 +35,9 @@ export const useGoalsStore = defineStore('goals', () => {
   const detail = ref<GoalDetail | null>(null);
   const detailLoading = ref(false);
   const lastQuery = ref<GoalListQuery>({});
+  let goalsRequestSeq = 0;
+  let detailRequestSeq = 0;
+  let detailRequestId: string | null = null;
 
   const activeGoals = computed(() => goals.value.filter((g) => g.status === 'active'));
   const hasGoals = computed(() => goals.value.length > 0);
@@ -93,17 +96,20 @@ export const useGoalsStore = defineStore('goals', () => {
   }
 
   async function fetchGoals(query: GoalListQuery = {}, options?: { silent?: boolean }): Promise<void> {
+    const seq = ++goalsRequestSeq;
     lastQuery.value = { ...query };
-    if (!options?.silent) loading.value = true;
+    loading.value = !options?.silent;
     try {
       const res = await v14Api.listGoals(query);
+      if (seq !== goalsRequestSeq) return;
       goals.value = res.data;
       total.value = res.total;
       markLoaded();
     } catch (err) {
+      if (seq !== goalsRequestSeq) return;
       handleLoadError(err, '加载目标失败');
     } finally {
-      loading.value = false;
+      if (seq === goalsRequestSeq) loading.value = false;
     }
   }
 
@@ -114,17 +120,22 @@ export const useGoalsStore = defineStore('goals', () => {
   }
 
   async function fetchDetail(id: string): Promise<void> {
+    const seq = ++detailRequestSeq;
+    detailRequestId = id;
     detailLoading.value = true;
     try {
-      detail.value = await v14Api.getGoal(id);
+      const next = await v14Api.getGoal(id);
+      if (seq !== detailRequestSeq || detailRequestId !== id) return;
+      detail.value = next;
       markLoaded();
     } catch (err) {
+      if (seq !== detailRequestSeq || detailRequestId !== id) return;
       if (isEndpointUnavailableError(err)) {
         available.value = false;
       }
       throw err;
     } finally {
-      detailLoading.value = false;
+      if (seq === detailRequestSeq) detailLoading.value = false;
     }
   }
 
@@ -278,7 +289,10 @@ export const useGoalsStore = defineStore('goals', () => {
   }
 
   function resetDetail(): void {
+    detailRequestSeq += 1;
+    detailRequestId = null;
     detail.value = null;
+    detailLoading.value = false;
   }
 
   return {

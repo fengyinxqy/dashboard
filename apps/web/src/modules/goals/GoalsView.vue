@@ -6,6 +6,7 @@ import {
   formatDuration,
   formatGoalProgress,
   formatGoalStatus,
+  getBusinessToday,
   getMondayOf,
   GOAL_PERIOD_LABELS,
   GOAL_PRIORITY_SHORT,
@@ -60,7 +61,7 @@ const detailGoalId = ref<string | null>(null);
 const decomposeModalOpen = ref(false);
 const quickActionId = ref<string | null>(null);
 
-const today = formatLocalDate();
+const today = getBusinessToday();
 const currentWeekStart = getMondayOf(today);
 
 const statusTabs: Array<{ key: StatusTab; label: string }> = [

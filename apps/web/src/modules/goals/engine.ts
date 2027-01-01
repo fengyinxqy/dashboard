@@ -16,6 +16,7 @@ import type {
   WeeklyPlanApplyInput,
   WeeklyPlanDailyFocus,
   WeeklyPlanDayCapacity,
+  WeeklyPlanFixedEvent,
   WeeklyPlanStatus,
 } from './types';
 
@@ -168,6 +169,14 @@ function formatYmdFromDayNumber(dayNumber: number): string {
 
 export function getWeekDateList(monday: string): string[] {
   return Array.from({ length: 7 }, (_, i) => addYmdDays(monday, i));
+}
+
+/** 业务日期统一按后端约定 UTC+8 计算，避免非东八区跨日时段生成错误默认周/周期。 */
+export const BUSINESS_UTC_OFFSET_MINUTES = 480;
+
+export function getBusinessToday(nowMs: number = Date.now()): string {
+  const shifted = new Date(nowMs + BUSINESS_UTC_OFFSET_MINUTES * 60 * 1000);
+  return formatYmd(shifted.getUTCFullYear(), shifted.getUTCMonth() + 1, shifted.getUTCDate());
 }
 
 // ---------- 目标周期 ----------
@@ -453,11 +462,82 @@ export interface AllocationEditResult {
   error: string | null;
 }
 
+export interface AllocationEditOptions {
+  today: string;
+  weekStart: string;
+  weekEnd: string;
+  fixedEvents?: readonly WeeklyPlanFixedEvent[];
+}
+
+export function focusTaskIdsForDate(
+  allocations: readonly WeeklyPlanAllocation[],
+  date: string,
+): string[] {
+  const ids = allocations
+    .filter((a) => a.date === date && a.is_focus)
+    .sort((a, b) => a.start_time.localeCompare(b.start_time))
+    .map((a) => a.task_id);
+  return Array.from(new Set(ids));
+}
+
+function focusLimitError(
+  allocations: readonly WeeklyPlanAllocation[],
+  target: WeeklyPlanAllocation,
+): string | null {
+  if (!target.is_focus) return null;
+  const ids = new Set(
+    allocations
+      .filter(
+        (a) =>
+          a.date === target.date &&
+          a.is_focus &&
+          a.allocation_id !== target.allocation_id,
+      )
+      .map((a) => a.task_id),
+  );
+  ids.add(target.task_id);
+  if (ids.size > 3) {
+    return `${target.date} 最多选择 3 个重点任务，请先取消其他重点后再调整`;
+  }
+  return null;
+}
+
+/** 摘要里的 fixed_events 同时包含已排任务日程（fixed=false），只有全天或非任务日程才是不可占用/不可重排的固定日程。 */
+export function isFixedEventBlocking(ev: WeeklyPlanFixedEvent): boolean {
+  return ev.fixed !== false;
+}
+
+export function findFixedEventOverlap(
+  fixedEvents: readonly WeeklyPlanFixedEvent[] | undefined,
+  date: string,
+  startTime: string,
+  endTime: string,
+): WeeklyPlanFixedEvent | null {
+  if (!fixedEvents || fixedEvents.length === 0) return null;
+  const start = parseTimeToMinutes(startTime);
+  const end = parseTimeToMinutes(endTime);
+  if (start === null || end === null || end <= start) return null;
+  for (const ev of fixedEvents) {
+    if (ev.date !== date || !isFixedEventBlocking(ev)) continue;
+    if (ev.all_day || !ev.start_time || !ev.end_time) return ev;
+    const evStart = parseTimeToMinutes(ev.start_time);
+    const evEnd = parseTimeToMinutes(ev.end_time);
+    if (evStart === null || evEnd === null) return ev;
+    if (start < evEnd && evStart < end) return ev;
+  }
+  return null;
+}
+
+export function describeFixedEventConflict(ev: WeeklyPlanFixedEvent): string {
+  const range = ev.all_day || !ev.start_time || !ev.end_time ? '全天' : `${ev.start_time}-${ev.end_time}`;
+  return `固定日程「${ev.title}」（${ev.date} ${range}）`;
+}
+
 export function moveAllocationToDate(
   allocations: readonly WeeklyPlanAllocation[],
   allocationId: string,
   targetDate: string,
-  options: { today: string; weekStart: string; weekEnd: string },
+  options: AllocationEditOptions,
 ): AllocationEditResult {
   const next = allocations.map((a) => ({ ...a, date: a.date }));
   const target = next.find((a) => a.allocation_id === allocationId);
@@ -477,6 +557,23 @@ export function moveAllocationToDate(
     return { ok: true, allocations: next, error: null };
   }
   target.date = targetDate;
+  const focusError = focusLimitError(next, target);
+  if (focusError) {
+    return { ok: false, allocations: allocations.map((a) => ({ ...a })), error: focusError };
+  }
+  const fixedConflict = findFixedEventOverlap(
+    options.fixedEvents,
+    target.date,
+    target.start_time,
+    target.end_time,
+  );
+  if (fixedConflict) {
+    return {
+      ok: false,
+      allocations: allocations.map((a) => ({ ...a })),
+      error: `目标时段与${describeFixedEventConflict(fixedConflict)}冲突，无法移动到该日期`,
+    };
+  }
   const conflict = findOverlap(next, target);
   if (conflict) {
     return {
@@ -494,7 +591,7 @@ export function updateAllocationTime(
   date: string,
   startTime: string,
   endTime: string,
-  options: { today: string; weekStart: string; weekEnd: string },
+  options: AllocationEditOptions & { workStart?: string; workEnd?: string },
 ): AllocationEditResult {
   const next = allocations.map((a) => ({ ...a }));
   const target = next.find((a) => a.allocation_id === allocationId);
@@ -518,10 +615,33 @@ export function updateAllocationTime(
   if (end <= start) {
     return { ok: false, allocations: next, error: '结束时间必须晚于开始时间' };
   }
+  if (options.workStart && options.workEnd) {
+    const ws = parseTimeToMinutes(options.workStart);
+    const we = parseTimeToMinutes(options.workEnd);
+    if (ws !== null && we !== null && (start < ws || end > we)) {
+      return {
+        ok: false,
+        allocations: allocations.map((a) => ({ ...a })),
+        error: `时间需在每日可工作时段 ${options.workStart}-${options.workEnd} 内`,
+      };
+    }
+  }
   target.date = date;
   target.start_time = startTime;
   target.end_time = endTime;
   target.minutes = end - start;
+  const focusError = focusLimitError(next, target);
+  if (focusError) {
+    return { ok: false, allocations: allocations.map((a) => ({ ...a })), error: focusError };
+  }
+  const fixedConflict = findFixedEventOverlap(options.fixedEvents, target.date, startTime, endTime);
+  if (fixedConflict) {
+    return {
+      ok: false,
+      allocations: allocations.map((a) => ({ ...a })),
+      error: `与${describeFixedEventConflict(fixedConflict)}时段重叠`,
+    };
+  }
   const conflict = findOverlap(next, target);
   if (conflict) {
     return {
@@ -607,6 +727,10 @@ export function validateWeeklyPlanEdits(
   const weekEnd = weekDates[6]!;
   const capacityMap = new Map(plan.summary.daily_capacity.map((c) => [c.date, c]));
 
+  if (plan.allocations.length > 0 && allocations.length === 0) {
+    errors.push('已移除全部排程：至少保留 1 项排程后再确认应用；关闭弹窗不会写入任何日程');
+  }
+
   const pairKeys = new Set<string>();
   const sorted = [...allocations].sort((a, b) =>
     a.date === b.date ? a.start_time.localeCompare(b.start_time) : a.date.localeCompare(b.date),
@@ -632,6 +756,15 @@ export function validateWeeklyPlanEdits(
     if (start === null || end === null || end <= start) {
       errors.push(`「${a.title}」${a.date} 的时间范围无效（${a.start_time}-${a.end_time}）`);
       continue;
+    }
+    const fixedConflict = findFixedEventOverlap(
+      plan.summary.fixed_events,
+      a.date,
+      a.start_time,
+      a.end_time,
+    );
+    if (fixedConflict) {
+      errors.push(`「${a.title}」与${describeFixedEventConflict(fixedConflict)}时间冲突`);
     }
     const cap = capacityMap.get(a.date);
     if (cap) {
@@ -810,13 +943,11 @@ export function deriveDailyFocusFromAllocations(
   allocations: readonly WeeklyPlanAllocation[],
   weekDateList: readonly string[],
 ): WeeklyPlanDailyFocus[] {
-  return weekDateList.map((date) => {
-    const ids = allocations
-      .filter((a) => a.date === date && a.is_focus)
-      .sort((a, b) => a.start_time.localeCompare(b.start_time))
-      .map((a) => a.task_id);
-    return { date, focus_task_ids: Array.from(new Set(ids)).slice(0, 3) };
-  });
+  // 不在此处静默截断：超过 3 项交由 toggle/move/validate 明确报错，避免界面与写入集合不一致。
+  return weekDateList.map((date) => ({
+    date,
+    focus_task_ids: focusTaskIdsForDate(allocations, date),
+  }));
 }
 
 export function toggleAllocationFocus(
@@ -875,6 +1006,11 @@ export function buildWeeklyApplyInput(
   const focus = dailyFocus
     ? dailyFocus.map((row) => ({ date: row.date, focus_task_ids: [...row.focus_task_ids] }))
     : deriveDailyFocusFromAllocations(edited, getWeekDateList(plan.week_start));
+  if (items.length === 0 && plan.allocations.length > 0) {
+    // 后端 items 为 min(1).optional()，省略 items 会被服务端回填为原始推荐排程；
+    // 全部移除时不能通过省略表达清空，必须由 UI 阻止确认应用。
+    throw new Error('已移除全部排程，无法应用；请至少保留 1 项排程，或关闭弹窗不写入日程');
+  }
   const payloadForHash = JSON.stringify({
     baseline: plan.baseline_version,
     week: plan.week_start,

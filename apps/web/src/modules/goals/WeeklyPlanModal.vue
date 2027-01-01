@@ -14,6 +14,7 @@ import {
   deriveDailyFocusFromAllocations,
   diffAllocations,
   formatDuration,
+  getBusinessToday,
   getMondayOf,
   getSundayOf,
   getWeekDateList,
@@ -21,7 +22,9 @@ import {
   REPLAN_TRIGGER_HINTS,
   REPLAN_TRIGGER_LABELS,
   REPLAN_TRIGGER_NEEDS_TASK,
+  isFixedEventBlocking,
   toggleAllocationFocus,
+  updateAllocationTime,
   validateWeeklyPlanEdits,
 } from './engine';
 import {
@@ -56,12 +59,13 @@ import {
   NSelect,
   NSkeleton,
   NTag,
+  NTimePicker,
   useDialog,
   useMessage,
 } from 'naive-ui';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { api } from '@/api/endpoints';
-import { formatLocalDate, formatShortDate, getWeekdayLabel } from '@/utils/date';
+import { formatShortDate, getWeekdayLabel } from '@/utils/date';
 import ReplanModal from './ReplanModal.vue';
 
 const props = withDefaults(
@@ -87,7 +91,7 @@ const emit = defineEmits<{
 const message = useMessage();
 const dialog = useDialog();
 
-const todayStr = ref(formatLocalDate());
+const todayStr = ref(getBusinessToday());
 const weekStart = ref(getMondayOf(todayStr.value));
 const workStart = ref('09:00');
 const workEnd = ref('18:00');
@@ -109,6 +113,7 @@ const allTasks = ref<Array<{ id: string; title: string }>>([]);
 // drag & drop
 const dragId = ref<string | null>(null);
 const dragOverDate = ref<string | null>(null);
+const openTimeEditId = ref<string | null>(null);
 
 // mobile day view
 const MOBILE_QUERY = '(max-width: 767px)';
@@ -273,6 +278,7 @@ async function loadPreview(): Promise<void> {
   overloadAcknowledged.value = false;
   pendingTrigger.value = null;
   replanTaskId.value = null;
+  openTimeEditId.value = null;
   try {
     const res = await v14Api.previewWeeklyPlan({
       week_start: weekStart.value,
@@ -316,7 +322,7 @@ async function loadAllTasks(): Promise<void> {
 }
 
 function openWithDefaults(): void {
-  todayStr.value = formatLocalDate();
+  todayStr.value = getBusinessToday();
   const monday = getMondayOf(todayStr.value);
   weekStart.value = props.initialWeekStart ? getMondayOf(props.initialWeekStart) : monday;
   workStart.value = '09:00';
@@ -326,6 +332,7 @@ function openWithDefaults(): void {
   resetMobileDate();
   dragId.value = null;
   dragOverDate.value = null;
+  openTimeEditId.value = null;
   pendingTrigger.value = null;
   replanTaskId.value = null;
   void loadPreview();
@@ -392,6 +399,7 @@ function handleMove(allocationId: string, targetDate: string): void {
     today: todayStr.value,
     weekStart: weekStart.value,
     weekEnd: weekEnd.value,
+    fixedEvents: plan.value.summary.fixed_events,
   });
   if (!result.ok) {
     message.warning(result.error ?? '无法移动到该日期');
@@ -400,6 +408,38 @@ function handleMove(allocationId: string, targetDate: string): void {
   allocations.value = result.allocations;
   const moved = result.allocations.find((a) => a.allocation_id === allocationId);
   announceText.value = moved ? `已将「${moved.title}」移动到 ${targetDate} ${moved.start_time}-${moved.end_time}` : '';
+  message.success(announceText.value);
+}
+
+function handleTimeChange(allocationId: string, startTime: string, endTime: string): void {
+  if (!plan.value || applying.value) return;
+  const current = allocations.value.find((a) => a.allocation_id === allocationId);
+  if (!current) return;
+  const cap = plan.value.summary.daily_capacity.find((c) => c.date === current.date);
+  const result = updateAllocationTime(
+    allocations.value,
+    allocationId,
+    current.date,
+    startTime,
+    endTime,
+    {
+      today: todayStr.value,
+      weekStart: weekStart.value,
+      weekEnd: weekEnd.value,
+      fixedEvents: plan.value.summary.fixed_events,
+      workStart: cap?.work_start ?? workStart.value,
+      workEnd: cap?.work_end ?? workEnd.value,
+    },
+  );
+  if (!result.ok) {
+    message.warning(result.error ?? '无法调整排程时间');
+    return;
+  }
+  allocations.value = result.allocations;
+  const updated = result.allocations.find((a) => a.allocation_id === allocationId);
+  announceText.value = updated
+    ? `已将「${updated.title}」时间调整为 ${updated.start_time}-${updated.end_time}（${updated.minutes} 分钟）`
+    : '';
   message.success(announceText.value);
 }
 
@@ -412,6 +452,7 @@ function handleRemoveAllocation(allocationId: string): void {
     return;
   }
   allocations.value = allocations.value.filter((a) => a.allocation_id !== allocationId);
+  if (openTimeEditId.value === allocationId) openTimeEditId.value = null;
   announceText.value = `已从本周计划中移除「${target.title}」的排程（可重新生成预览恢复）`;
   message.info('已移除该排程，确认应用后生效');
 }
@@ -485,6 +526,10 @@ async function confirmApply(): Promise<void> {
   }
   if (validation.value.overload && !overloadAcknowledged.value) {
     message.warning('请先勾选确认已知晓超载安排');
+    return;
+  }
+  if (plan.value.allocations.length > 0 && allocations.value.length === 0) {
+    message.warning('已移除全部排程：至少保留 1 项排程后再确认应用');
     return;
   }
   applying.value = true;
@@ -644,7 +689,7 @@ onUnmounted(() => {
           <span class="week-label tabular-nums">
             <CalendarRange :size="14" aria-hidden="true" />
             {{ weekStart }} ~ {{ weekEnd }}
-            <NTag v-if="isCurrentOrFutureWeek" size="tiny" :bordered="false" type="primary">本周</NTag>
+            <NTag v-if="isCurrentOrFutureWeek" size="small" :bordered="false" type="primary">本周</NTag>
           </span>
           <NButton
             size="small"
@@ -657,7 +702,7 @@ onUnmounted(() => {
           </NButton>
           <NButton
             v-if="weekStart !== getMondayOf(todayStr)"
-            size="tiny"
+            size="small"
             secondary
             :disabled="loading || applying"
             @click="goThisWeek"
@@ -751,7 +796,7 @@ onUnmounted(() => {
         <NAlert v-if="conflictError" type="warning" :bordered="false" title="本周排程基线已变化">
           <div class="alert-row">
             <span>{{ conflictError }}。请重新加载最新预览后再确认，当前手动调整不会自动覆盖服务端数据。</span>
-            <NButton size="tiny" @click="reloadAfterConflict">重新加载预览</NButton>
+            <NButton size="small" @click="reloadAfterConflict">重新加载预览</NButton>
           </div>
         </NAlert>
 
@@ -783,7 +828,7 @@ onUnmounted(() => {
             <ul v-else class="diff-list">
               <li v-for="entry in diff.entries" :key="`${entry.kind}-${entry.allocation_id}`" class="diff-item">
                 <NTag
-                  size="tiny"
+                  size="small"
                   :bordered="false"
                   :type="
                     entry.kind === 'added'
@@ -890,7 +935,7 @@ onUnmounted(() => {
                 <div class="focus-main">
                   <div class="focus-title-row">
                     <strong class="focus-title">{{ item.title }}</strong>
-                    <NTag size="tiny" :bordered="false">{{ item.estimated_minutes }}m</NTag>
+                    <NTag size="small" :bordered="false">{{ item.estimated_minutes }}m</NTag>
                   </div>
                   <span v-if="item.goal_title" class="focus-goal">{{ item.goal_title }}</span>
                   <span class="focus-reason">{{ item.reason }}</span>
@@ -997,7 +1042,7 @@ onUnmounted(() => {
                 >
                   <span class="info-title">
                     {{ goal.title }}
-                    <NTag size="tiny" :bordered="false" :type="goal.is_overdue ? 'error' : 'warning'">
+                    <NTag size="small" :bordered="false" :type="goal.is_overdue ? 'error' : 'warning'">
                       {{ goal.is_overdue ? '已逾期' : `剩 ${goal.days_left} 天` }}
                     </NTag>
                   </span>
@@ -1025,7 +1070,7 @@ onUnmounted(() => {
           <section class="wp-section">
             <div class="wp-section-head">
               <h3 class="wp-subtitle">周排程调整（跨日拖动 / 选择移动日期）</h3>
-              <span class="muted-text">拖动卡片到其他日期，或使用卡片内「移至」选择日期（手机与键盘等效）；已过去日期和固定日程不可修改</span>
+              <span class="muted-text">拖动卡片到其他日期，或使用卡片内「移至」选择日期与时间按钮调整时段（手机与键盘等效）；已过去日期和固定日程不可修改</span>
             </div>
 
             <div v-if="isMobileViewport" class="mobile-day-tabs" role="tablist" aria-label="选择日期查看排程">
@@ -1071,13 +1116,13 @@ onUnmounted(() => {
                     </div>
                     <NTag
                       v-if="(loadByDate.get(date)?.overMinutes ?? 0) > 0"
-                      size="tiny"
+                      size="small"
                       type="error"
                       :bordered="false"
                     >
                       超 {{ loadByDate.get(date)?.overMinutes }}m
                     </NTag>
-                    <NTag v-else-if="date < todayStr" size="tiny" :bordered="false">已过去</NTag>
+                    <NTag v-else-if="date < todayStr" size="small" :bordered="false">已过去</NTag>
                   </div>
 
                   <div class="day-col-focus">
@@ -1088,9 +1133,9 @@ onUnmounted(() => {
                     <span v-else class="muted-text">未设置每日重点</span>
                   </div>
 
-                  <div v-if="(fixedEventsByDate.get(date) ?? []).length > 0" class="day-fixed-list">
+                  <div v-if="(fixedEventsByDate.get(date) ?? []).filter(isFixedEventBlocking).length > 0" class="day-fixed-list">
                     <div
-                      v-for="ev in fixedEventsByDate.get(date) ?? []"
+                      v-for="ev in (fixedEventsByDate.get(date) ?? []).filter(isFixedEventBlocking)"
                       :key="ev.event_id"
                       class="fixed-chip"
                     >
@@ -1124,17 +1169,31 @@ onUnmounted(() => {
                   >
                     <div class="alloc-head">
                       <span class="alloc-time tabular-nums">{{ alloc.start_time }}-{{ alloc.end_time }}</span>
-                      <button
-                        type="button"
-                        class="star-btn"
-                        :class="{ active: alloc.is_focus }"
-                        :disabled="alloc.date < todayStr || applying"
-                        :aria-pressed="alloc.is_focus"
-                        :aria-label="alloc.is_focus ? `取消「${alloc.title}」每日重点` : `设为「${alloc.title}」每日重点`"
-                        @click="handleToggleFocus(alloc.allocation_id)"
-                      >
-                        <Star :size="12" :fill="alloc.is_focus ? 'currentColor' : 'none'" aria-hidden="true" />
-                      </button>
+                      <span class="alloc-head-btns">
+                        <button
+                          type="button"
+                          class="time-btn"
+                          :class="{ active: openTimeEditId === alloc.allocation_id }"
+                          :disabled="alloc.date < todayStr || applying"
+                          :aria-expanded="openTimeEditId === alloc.allocation_id"
+                          :aria-label="`调整「${alloc.title}」时间`"
+                          title="调整时间"
+                          @click="openTimeEditId = openTimeEditId === alloc.allocation_id ? null : alloc.allocation_id"
+                        >
+                          <Clock :size="12" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          class="star-btn"
+                          :class="{ active: alloc.is_focus }"
+                          :disabled="alloc.date < todayStr || applying"
+                          :aria-pressed="alloc.is_focus"
+                          :aria-label="alloc.is_focus ? `取消「${alloc.title}」每日重点` : `设为「${alloc.title}」每日重点`"
+                          @click="handleToggleFocus(alloc.allocation_id)"
+                        >
+                          <Star :size="12" :fill="alloc.is_focus ? 'currentColor' : 'none'" aria-hidden="true" />
+                        </button>
+                      </span>
                     </div>
                     <div class="alloc-title">{{ alloc.title }}</div>
                     <div v-if="alloc.goal_title || alloc.goal_id" class="alloc-goal">
@@ -1147,7 +1206,7 @@ onUnmounted(() => {
                       <NSelect
                         :value="alloc.date"
                         :options="moveDateOptions"
-                        size="tiny"
+                        size="small"
                         class="move-select"
                         :disabled="alloc.date < todayStr || applying"
                         aria-label="移动排程日期"
@@ -1162,6 +1221,31 @@ onUnmounted(() => {
                       >
                         <Trash2 :size="12" aria-hidden="true" />
                       </button>
+                    </div>
+                    <div v-if="openTimeEditId === alloc.allocation_id" class="alloc-time-edit">
+                      <NTimePicker
+                        :formatted-value="alloc.start_time"
+                        size="small"
+                        format="HH:mm"
+                        value-format="HH:mm"
+                        :minutes="5"
+                        :disabled="alloc.date < todayStr || applying"
+                        class="time-picker"
+                        aria-label="开始时间"
+                        @update:formatted-value="(value: string | null) => handleTimeChange(alloc.allocation_id, value ?? alloc.start_time, alloc.end_time)"
+                      />
+                      <span class="time-sep">–</span>
+                      <NTimePicker
+                        :formatted-value="alloc.end_time"
+                        size="small"
+                        format="HH:mm"
+                        value-format="HH:mm"
+                        :minutes="5"
+                        :disabled="alloc.date < todayStr || applying"
+                        class="time-picker"
+                        aria-label="结束时间"
+                        @update:formatted-value="(value: string | null) => handleTimeChange(alloc.allocation_id, alloc.start_time, value ?? alloc.end_time)"
+                      />
                     </div>
                   </article>
                 </div>
@@ -1184,7 +1268,7 @@ onUnmounted(() => {
               <li v-for="item in plan.deferred" :key="item.item_id" class="deferred-item">
                 <div class="deferred-head">
                   <strong>{{ item.title }}</strong>
-                  <NTag size="tiny" :bordered="false">{{ item.estimated_minutes }}m</NTag>
+                  <NTag size="small" :bordered="false">{{ item.estimated_minutes }}m</NTag>
                 </div>
                 <span class="deferred-reason">{{ item.reason_text }}</span>
                 <span class="deferred-impact tabular-nums">
@@ -1207,7 +1291,7 @@ onUnmounted(() => {
             <ul class="suggestion-list">
               <li v-for="(item, idx) in previousSuggestions" :key="item.id || idx" class="suggestion-item">
                 <NTag
-                  size="tiny"
+                  size="small"
                   :bordered="false"
                   :type="item.priority === 'high' ? 'error' : item.priority === 'medium' ? 'warning' : 'default'"
                 >
@@ -1267,7 +1351,7 @@ onUnmounted(() => {
               >
                 预览调整方案
               </NButton>
-              <NButton size="tiny" quaternary @click="pendingTrigger = null">取消</NButton>
+              <NButton size="small" quaternary @click="pendingTrigger = null">取消</NButton>
             </div>
           </section>
         </template>
@@ -1881,6 +1965,56 @@ onUnmounted(() => {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.alloc-head-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  flex-shrink: 0;
+}
+
+.time-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.time-btn.active,
+.time-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--accent);
+}
+
+.time-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.alloc-time-edit {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-top: 2px;
+  min-width: 0;
+}
+
+.alloc-time-edit .time-picker {
+  flex: 1;
+  min-width: 0;
+}
+
+.time-sep {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
 }
 
 .alloc-mins {

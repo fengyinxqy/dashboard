@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type {
   DecompositionDraftTask,
+  DecompositionFirstWeekPlanItem,
   GoalDecomposeApplyResponse,
   GoalDecompositionDraft,
   GoalDetail,
@@ -10,6 +11,7 @@ import type {
 import {
   buildDecompositionApplyKey,
   formatGoalStatus,
+  getBusinessToday,
   getMondayOf,
   GOAL_PRIORITY_LABELS,
   GOAL_STATUS_LABELS,
@@ -54,7 +56,6 @@ import {
 } from 'naive-ui';
 import { computed, ref, watch } from 'vue';
 import { api } from '@/api/endpoints';
-import { formatLocalDate } from '@/utils/date';
 
 const props = defineProps<{ show: boolean }>();
 
@@ -83,6 +84,10 @@ const createdResult = ref<GoalDecomposeApplyResponse | null>(null);
 const selectedDelegations = ref<string[]>([]);
 const delegatedTaskIds = ref<string[]>([]);
 const delegationError = ref<string | null>(null);
+
+let previewRequestSeq = 0;
+let previewAbort: AbortController | null = null;
+const delegationRequestIds = new Map<string, string>();
 
 const periodTypeOptions = [
   { label: '年度', value: 'year' as const },
@@ -150,7 +155,37 @@ function milestoneTaskOptions() {
   }));
 }
 
+function newRequestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function invalidatePreviewRequest(): void {
+  previewRequestSeq += 1;
+  if (previewAbort) {
+    previewAbort.abort();
+    previewAbort = null;
+  }
+  loading.value = false;
+}
+
+function syncFirstWeekFlags(target: GoalDecompositionDraft | null = draft.value): void {
+  if (!target) return;
+  const ids = new Set(target.first_week_plan.items.map((item) => item.temp_id));
+  for (const task of target.tasks) {
+    task.first_week = ids.has(task.temp_id);
+  }
+}
+
+function isTaskInFirstWeek(tempId: string): boolean {
+  return Boolean(draft.value?.first_week_plan.items.some((item) => item.temp_id === tempId));
+}
+
 function resetState(): void {
+  invalidatePreviewRequest();
+  delegationRequestIds.clear();
   text.value = '';
   useAi.value = false;
   loading.value = false;
@@ -173,13 +208,17 @@ function resetState(): void {
 watch(
   () => props.show,
   (visible) => {
-    if (visible) resetState();
+    if (visible) {
+      resetState();
+    } else {
+      invalidatePreviewRequest();
+    }
   },
   { immediate: true },
 );
 
 async function generatePreview(): Promise<void> {
-  if (loading.value || applying.value) return;
+  if (applying.value) return;
   const trimmed = text.value.trim();
   if (trimmed.length < 1) {
     message.warning('请先用自然语言描述目标');
@@ -189,24 +228,34 @@ async function generatePreview(): Promise<void> {
     message.warning('描述过长，请控制在 5000 字以内');
     return;
   }
+  invalidatePreviewRequest();
+  const seq = previewRequestSeq;
+  const controller = new AbortController();
+  previewAbort = controller;
   loading.value = true;
   error.value = null;
   unavailable.value = false;
   conflictError.value = null;
   createdResult.value = null;
   try {
-    const res = await v14Api.previewDecomposition({
-      text: trimmed,
-      use_ai: useAi.value,
-      week_start: getMondayOf(formatLocalDate()),
-    });
+    const res = await v14Api.previewDecomposition(
+      {
+        text: trimmed,
+        use_ai: useAi.value,
+        week_start: getMondayOf(getBusinessToday()),
+      },
+      controller.signal,
+    );
+    if (seq !== previewRequestSeq || !props.show || controller.signal.aborted) return;
     const cloned = cloneDraft(res.draft);
+    syncFirstWeekFlags(cloned);
     draft.value = cloned;
     baselineJson.value = JSON.stringify(recalcFirstWeekTotal(cloned));
     warnings.value = res.warnings ?? [];
     method.value = res.method;
     aiMessage.value = res.ai?.message ?? null;
   } catch (err) {
+    if (seq !== previewRequestSeq || !props.show || controller.signal.aborted) return;
     draft.value = null;
     if (isEndpointUnavailableError(err)) {
       unavailable.value = true;
@@ -214,7 +263,10 @@ async function generatePreview(): Promise<void> {
       error.value = describeV14Error(err, '生成目标拆解草稿失败');
     }
   } finally {
-    loading.value = false;
+    if (seq === previewRequestSeq) {
+      loading.value = false;
+      if (previewAbort === controller) previewAbort = null;
+    }
   }
 }
 
@@ -279,23 +331,38 @@ function removeTask(index: number): void {
   draft.value.first_week_plan.items = draft.value.first_week_plan.items.filter(
     (item) => item.temp_id !== removed.temp_id,
   );
+  syncFirstWeekFlags();
 }
 
-function toggleFirstWeekTask(task: DecompositionDraftTask): void {
+function handleTaskFirstWeekChange(task: DecompositionDraftTask, event: Event): void {
   if (!draft.value) return;
+  const checked = (event.target as HTMLInputElement | null)?.checked ?? false;
   const plan = draft.value.first_week_plan;
   const idx = plan.items.findIndex((item) => item.temp_id === task.temp_id);
-  if (task.first_week) {
-    if (idx >= 0) return;
-    const preferredDate = weekDates.value.find((d) => d >= formatLocalDate()) ?? plan.week_start;
-    plan.items.push({
-      temp_id: task.temp_id,
-      date: preferredDate || plan.week_start,
-      suggested_minutes: Math.min(task.estimated_minutes || 30, 240),
-    });
+  if (checked) {
+    if (idx < 0) {
+      const preferredDate = weekDates.value.find((d) => d >= getBusinessToday()) ?? plan.week_start;
+      plan.items.push({
+        temp_id: task.temp_id,
+        date: preferredDate || plan.week_start,
+        suggested_minutes: Math.min(Math.max(task.estimated_minutes || 30, 5), 1440),
+      });
+    }
   } else if (idx >= 0) {
     plan.items.splice(idx, 1);
   }
+  syncFirstWeekFlags();
+}
+
+function handleFirstWeekItemTaskChange(item: DecompositionFirstWeekPlanItem, tempId: string): void {
+  if (!draft.value || !tempId) return;
+  const plan = draft.value.first_week_plan;
+  if (plan.items.some((other) => other !== item && other.temp_id === tempId)) {
+    message.warning('该任务已在首周计划中，不能重复排入');
+    return;
+  }
+  item.temp_id = tempId;
+  syncFirstWeekFlags();
 }
 
 function addFirstWeekItem(): void {
@@ -308,22 +375,20 @@ function addFirstWeekItem(): void {
     message.info('所有任务都已在首周计划中');
     return;
   }
-  const preferredDate = weekDates.value.find((d) => d >= formatLocalDate()) ?? plan.week_start;
+  const preferredDate = weekDates.value.find((d) => d >= getBusinessToday()) ?? plan.week_start;
   plan.items.push({
     temp_id: available.temp_id,
     date: preferredDate || plan.week_start,
     suggested_minutes: Math.min(Math.max(available.estimated_minutes || 30, 5), 1440),
   });
-  available.first_week = true;
+  syncFirstWeekFlags();
 }
 
 function removeFirstWeekItem(index: number): void {
   if (!draft.value) return;
   const [removed] = draft.value.first_week_plan.items.splice(index, 1);
   if (!removed) return;
-  const stillUsed = draft.value.first_week_plan.items.some((item) => item.temp_id === removed.temp_id);
-  const task = draft.value.tasks.find((t) => t.temp_id === removed.temp_id);
-  if (task && !stillUsed) task.first_week = false;
+  syncFirstWeekFlags();
 }
 
 function moveMilestone(index: number, delta: number): void {
@@ -347,6 +412,7 @@ async function applyDecomposition(): Promise<void> {
     message.warning(`请先修正 ${validation.value.errors.length} 项草稿问题`);
     return;
   }
+  syncFirstWeekFlags();
   applying.value = true;
   error.value = null;
   conflictError.value = null;
@@ -356,6 +422,7 @@ async function applyDecomposition(): Promise<void> {
       draft: normalized,
       idempotency_key: key,
     });
+    delegationRequestIds.clear();
     createdResult.value = result;
     selectedDelegations.value = [];
     delegatedTaskIds.value = [];
@@ -401,6 +468,15 @@ const pendingDelegations = computed(() =>
   ),
 );
 
+function getDelegationRequestId(taskId: string): string {
+  let requestId = delegationRequestIds.get(taskId);
+  if (!requestId) {
+    requestId = newRequestId();
+    delegationRequestIds.set(taskId, requestId);
+  }
+  return requestId;
+}
+
 async function confirmDelegations(): Promise<void> {
   if (delegating.value) return;
   const targets = pendingDelegations.value;
@@ -408,22 +484,32 @@ async function confirmDelegations(): Promise<void> {
   delegating.value = true;
   delegationError.value = null;
   const succeeded: string[] = [];
+  let reused = 0;
   try {
     for (const task of targets) {
-      await api.createAiDelegation({
+      const res = await api.createAiDelegation({
+        request_id: getDelegationRequestId(task.id),
         source_task_id: task.id,
         title: task.title,
         description: task.description || `来自目标「${createdResult.value?.goal.title ?? ''}」的任务：${task.title}`,
         expected_deliverable: task.hint || `完成「${task.title}」并回传可验收结果`,
       });
+      if (!res.created) reused += 1;
       succeeded.push(task.id);
       delegatedTaskIds.value = [...delegatedTaskIds.value, task.id];
     }
-    message.success(`已单独确认委派 ${succeeded.length} 项 AI 任务`);
+    if (reused > 0) {
+      message.success(`已确认委派 ${succeeded.length} 项 AI 任务（其中 ${reused} 项复用已有委派记录，未重复创建）`);
+    } else {
+      message.success(`已单独确认委派 ${succeeded.length} 项 AI 任务`);
+    }
     selectedDelegations.value = selectedDelegations.value.filter(
       (id) => !delegatedTaskIds.value.includes(id),
     );
   } catch (err) {
+    selectedDelegations.value = selectedDelegations.value.filter(
+      (id) => !delegatedTaskIds.value.includes(id),
+    );
     delegationError.value = describeV14Error(err, '创建 AI 委派失败');
   } finally {
     delegating.value = false;
@@ -885,7 +971,11 @@ function methodTagType(m: 'local' | 'ai' | 'fallback'): 'success' | 'info' | 'wa
                   />
                 </label>
                 <label class="gd-check">
-                  <input v-model="task.first_week" type="checkbox" @change="toggleFirstWeekTask(task)" />
+                  <input
+                    :checked="isTaskInFirstWeek(task.temp_id)"
+                    type="checkbox"
+                    @change="handleTaskFirstWeekChange(task, $event)"
+                  />
                   <span>纳入首周计划</span>
                 </label>
                 <label class="gd-check">
@@ -924,11 +1014,12 @@ function methodTagType(m: 'local' | 'ai' | 'fallback'): 'success' | 'info' | 'wa
           <ul v-else class="edit-list">
             <li v-for="(item, idx) in draft.first_week_plan.items" :key="`${item.temp_id}-${idx}`" class="edit-row fw-row">
               <NSelect
-                v-model:value="item.temp_id"
+                :value="item.temp_id"
                 size="small"
                 :options="milestoneTaskOptions()"
                 class="grow"
                 placeholder="选择任务"
+                @update:value="(value: string) => handleFirstWeekItemTaskChange(item, value)"
               />
               <NSelect
                 v-model:value="item.date"

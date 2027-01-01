@@ -3,13 +3,13 @@ import type { Goal, GoalDetail, GoalPeriodType, GoalPriority, GoalProgressMode }
 import {
   buildPeriodPresets,
   formatGoalStatus,
+  getBusinessToday,
   resolveGoalPeriod,
   validateDeadlineInPeriod,
 } from '@/modules/goals/engine';
 import { NButton, NDatePicker, NForm, NFormItem, NInput, NInputNumber, NModal, NSelect, NSpace, useMessage } from 'naive-ui';
 import { computed, reactive, ref, watch } from 'vue';
 import { useGoalsStore } from '@/stores/goals';
-import { formatLocalDate } from '@/utils/date';
 
 const props = defineProps<{
   show: boolean;
@@ -52,7 +52,7 @@ const form = reactive<{
 });
 
 const isEdit = computed(() => Boolean(props.goal));
-const presets = computed(() => buildPeriodPresets(formatLocalDate()));
+const presets = computed(() => buildPeriodPresets(getBusinessToday()));
 
 const periodOptions = [
   { label: '年度', value: 'year' },
@@ -132,8 +132,8 @@ watch(
       form.title = '';
       form.description = '';
       form.period_type = 'quarter';
-      form.period_start = preset?.start ?? formatLocalDate();
-      form.period_end = preset?.end ?? formatLocalDate();
+      form.period_start = preset?.start ?? getBusinessToday();
+      form.period_end = preset?.end ?? getBusinessToday();
       form.deadline = null;
       form.priority = 'medium';
       form.progress_mode = 'task_completion';

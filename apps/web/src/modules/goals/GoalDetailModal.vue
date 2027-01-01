@@ -68,6 +68,9 @@ const linkOptionsLoading = ref(false);
 const linkCandidates = ref<Array<{ id: string; label: string }>>([]);
 const addingLink = ref(false);
 
+let detailRequestSeq = 0;
+let linkRequestSeq = 0;
+
 const goal = computed(() => (store.detail && store.detail.id === props.goalId ? store.detail : null));
 const progress = computed(() => (goal.value ? formatGoalProgress(goal.value) : null));
 const percent = computed(() => clampPercent(progress.value?.percent));
@@ -111,45 +114,59 @@ const availableLinkOptions = computed(() =>
 );
 
 async function loadDetail(): Promise<void> {
-  if (!props.goalId) return;
+  const goalId = props.goalId;
+  if (!goalId) return;
+  const seq = ++detailRequestSeq;
   loadError.value = null;
   try {
-    await store.fetchDetail(props.goalId);
+    await store.fetchDetail(goalId);
   } catch (err) {
+    if (seq !== detailRequestSeq || props.goalId !== goalId || !props.show) return;
     loadError.value = err instanceof Error ? err.message : '加载目标详情失败';
   }
 }
 
 async function loadLinkCandidates(type: GoalLinkTargetType): Promise<void> {
+  const seq = ++linkRequestSeq;
   linkOptionsLoading.value = true;
   linkTargetId.value = null;
+  linkCandidates.value = [];
   try {
+    let next: Array<{ id: string; label: string }> = [];
     if (type === 'task') {
       const res = await api.listTasks({ scope: 'all', limit: 300 });
       const tasks: Task[] = res.data;
-      linkCandidates.value = tasks
+      next = tasks
         .filter((t) => t.status !== 'cancelled')
         .map((t) => ({ id: t.id, label: `${t.title}（${t.status === 'done' ? '已完成' : '待办'}）` }));
     } else if (type === 'habit') {
       const habits: HabitWithStats[] = await api.listHabits({ include_archived: false });
-      linkCandidates.value = habits.map((h) => ({ id: h.id, label: h.name }));
+      next = habits.map((h) => ({ id: h.id, label: h.name }));
     } else {
       const res = await api.listAiDelegations({ limit: 200 });
       const list: AiDelegation[] = res.data;
-      linkCandidates.value = list.map((d) => ({ id: d.id, label: `${d.title}（${d.status}）` }));
+      next = list.map((d) => ({ id: d.id, label: `${d.title}（${d.status}）` }));
     }
+    if (seq !== linkRequestSeq || linkType.value !== type || !props.show) return;
+    linkCandidates.value = next;
   } catch (err) {
+    if (seq !== linkRequestSeq || linkType.value !== type || !props.show) return;
     linkCandidates.value = [];
     message.error(err instanceof Error ? err.message : '加载可关联记录失败');
   } finally {
-    linkOptionsLoading.value = false;
+    if (seq === linkRequestSeq) linkOptionsLoading.value = false;
   }
 }
 
 watch(
   () => [props.show, props.goalId] as const,
   ([visible, id]) => {
-    if (!visible || !id) return;
+    if (!visible || !id) {
+      detailRequestSeq += 1;
+      linkRequestSeq += 1;
+      linkOptionsLoading.value = false;
+      return;
+    }
     milestoneTitle.value = '';
     milestoneDue.value = null;
     linkTargetId.value = null;
@@ -162,7 +179,7 @@ watch(
 );
 
 watch(linkType, (type) => {
-  if (props.show) void loadLinkCandidates(type);
+  if (props.show && props.goalId) void loadLinkCandidates(type);
 });
 
 async function handleStatus(action: 'pause' | 'resume' | 'complete' | 'archive'): Promise<void> {

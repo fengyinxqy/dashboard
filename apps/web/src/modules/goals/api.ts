@@ -55,7 +55,7 @@ export const V14_ENDPOINTS = {
  */
 export function isEndpointUnavailableError(err: unknown): boolean {
   if (err instanceof ApiError) {
-    if ([405, 501, 502, 503, 504].includes(err.status)) return true;
+    if ([405, 500, 501, 502, 503, 504].includes(err.status)) return true;
     if (err.status === 404) {
       if (err.message.includes('接口不存在')) return true;
       if (/route .* not found/i.test(err.message)) return true;
@@ -168,10 +168,14 @@ export const v14Api = {
   },
 
   // ---------- 自然语言拆解 ----------
-  previewDecomposition(input: GoalDecomposePreviewInput): Promise<GoalDecomposePreviewResponse> {
+  previewDecomposition(
+    input: GoalDecomposePreviewInput,
+    signal?: AbortSignal,
+  ): Promise<GoalDecomposePreviewResponse> {
     return request<GoalDecomposePreviewResponse>(V14_ENDPOINTS.decomposePreview, {
       method: 'POST',
       body: JSON.stringify(input),
+      ...(signal ? { signal } : {}),
     });
   },
 

@@ -14,14 +14,18 @@ import {
   computeWeeklyGoalOverview,
   deriveDailyFocusFromAllocations,
   diffAllocations,
+  findFixedEventOverlap,
   formatGoalProgress,
   formatRatePercent,
+  getBusinessToday,
   getMondayOf,
   getWeekDateList,
   hasDependencyCycle,
   moveAllocationToDate,
   recalcFirstWeekTotal,
   resolveGoalPeriod,
+  toggleAllocationFocus,
+  updateAllocationTime,
   validateDeadlineInPeriod,
   validateDecompositionDraft,
   validateWeeklyPlanEdits,
@@ -341,11 +345,170 @@ describe('goals v1.4 engine', () => {
     expect(input1.write_daily_plans).toBe(true);
   });
 
-  it('omits empty items when all allocations removed to satisfy backend min(1)', () => {
+  it('blocks applying when all allocations are removed instead of silently falling back to recommendations', () => {
     const plan = makePlan([makeAllocation()]);
-    const input = buildWeeklyApplyInput(plan, [], []);
-    expect(input.items).toBeUndefined();
-    expect(input.daily_focus).toEqual([]);
+    const focus = deriveDailyFocusFromAllocations([], getWeekDateList(plan.week_start));
+    const validation = validateWeeklyPlanEdits(plan, [], focus, '2026-01-06');
+    expect(validation.errors.some((e) => e.includes('至少保留 1 项排程'))).toBe(true);
+    expect(() => buildWeeklyApplyInput(plan, [], focus)).toThrow(/已移除全部排程/);
+    // 原计划本身没有排程时仍可正常构造（此时不会写入任何排程项）
+    const emptyPlan = makePlan([]);
+    const emptyInput = buildWeeklyApplyInput(emptyPlan, [], []);
+    expect(emptyInput.items).toBeUndefined();
+    expect(emptyInput.daily_focus).toEqual([]);
+  });
+
+  it('adjusts allocation time with validation, work-hour bounds and minute recalculation', () => {
+    const allocations = [
+      makeAllocation({
+        allocation_id: 'a1',
+        task_id: 't1',
+        date: '2026-01-06',
+        start_time: '09:00',
+        end_time: '10:00',
+        minutes: 60,
+      }),
+      makeAllocation({
+        allocation_id: 'a2',
+        task_id: 't2',
+        title: '任务二',
+        date: '2026-01-06',
+        start_time: '13:00',
+        end_time: '14:00',
+        minutes: 60,
+        is_focus: false,
+      }),
+      makeAllocation({
+        allocation_id: 'past',
+        task_id: 't3',
+        title: '已过去任务',
+        date: '2026-01-05',
+        start_time: '09:00',
+        end_time: '10:00',
+        minutes: 60,
+        is_focus: false,
+      }),
+    ];
+    const fixedEvents = [
+      { event_id: 'ev-1', title: '周会', date: '2026-01-07', start_time: '14:00', end_time: '15:00', all_day: false, task_id: null, minutes: 60, fixed: true },
+    ];
+    const options = {
+      today: '2026-01-06',
+      weekStart: '2026-01-05',
+      weekEnd: '2026-01-11',
+      fixedEvents,
+      workStart: '09:00',
+      workEnd: '18:00',
+    };
+    const ok = updateAllocationTime(allocations, 'a1', '2026-01-06', '10:30', '12:00', options);
+    expect(ok.ok).toBe(true);
+    expect(ok.allocations.find((a) => a.allocation_id === 'a1')).toMatchObject({
+      date: '2026-01-06',
+      start_time: '10:30',
+      end_time: '12:00',
+      minutes: 90,
+    });
+    expect(allocations.find((a) => a.allocation_id === 'a1')?.minutes).toBe(60);
+
+    const badFormat = updateAllocationTime(allocations, 'a1', '2026-01-06', '25:00', '26:00', options);
+    expect(badFormat.ok).toBe(false);
+    expect(badFormat.error).toContain('HH:mm');
+
+    const reversed = updateAllocationTime(allocations, 'a1', '2026-01-06', '12:00', '11:00', options);
+    expect(reversed.ok).toBe(false);
+    expect(reversed.error).toContain('晚于开始时间');
+
+    const outsideWork = updateAllocationTime(allocations, 'a1', '2026-01-06', '08:00', '09:30', options);
+    expect(outsideWork.ok).toBe(false);
+    expect(outsideWork.error).toContain('可工作时段');
+
+    const overlap = updateAllocationTime(allocations, 'a1', '2026-01-06', '13:30', '14:30', options);
+    expect(overlap.ok).toBe(false);
+    expect(overlap.error).toContain('重叠');
+
+    const fixedConflict = updateAllocationTime(allocations, 'a1', '2026-01-07', '14:30', '15:30', options);
+    expect(fixedConflict.ok).toBe(false);
+    expect(fixedConflict.error).toContain('固定日程');
+    expect(fixedConflict.error).toContain('周会');
+    expect(findFixedEventOverlap(fixedEvents, '2026-01-07', '14:30', '15:30')?.event_id).toBe('ev-1');
+    expect(findFixedEventOverlap(fixedEvents, '2026-01-07', '13:00', '14:00')).toBeNull();
+    // 已排任务日程（fixed=false）不是固定日程，不阻止同任务换时/已应用后重新预览
+    const taskEvent = { ...fixedEvents[0]!, event_id: 'ev-2', title: '已排任务', fixed: false, task_id: 't9' };
+    expect(findFixedEventOverlap([taskEvent], '2026-01-07', '14:30', '15:30')).toBeNull();
+
+    const past = updateAllocationTime(allocations, 'past', '2026-01-05', '09:30', '10:30', options);
+    expect(past.ok).toBe(false);
+    expect(past.error).toContain('已过去');
+  });
+
+  it('rejects cross-day moves into fixed events or days that already have 3 focus tasks', () => {
+    const fixedEvents = [
+      { event_id: 'ev-1', title: '客户会议', date: '2026-01-07', start_time: '09:30', end_time: '10:30', all_day: false, task_id: null, minutes: 60, fixed: true },
+    ];
+    const allocations = [
+      makeAllocation({ allocation_id: 'moving', task_id: 't-move', title: '待移动', date: '2026-01-06', start_time: '09:00', end_time: '10:00', is_focus: true }),
+      makeAllocation({ allocation_id: 'f1', task_id: 't1', title: '重点一', date: '2026-01-08', start_time: '09:00', end_time: '10:00', is_focus: true }),
+      makeAllocation({ allocation_id: 'f2', task_id: 't2', title: '重点二', date: '2026-01-08', start_time: '10:00', end_time: '11:00', is_focus: true }),
+      makeAllocation({ allocation_id: 'f3', task_id: 't3', title: '重点三', date: '2026-01-08', start_time: '11:00', end_time: '12:00', is_focus: true }),
+    ];
+    const options = { today: '2026-01-06', weekStart: '2026-01-05', weekEnd: '2026-01-11', fixedEvents };
+    const fixedMove = moveAllocationToDate(allocations, 'moving', '2026-01-07', options);
+    expect(fixedMove.ok).toBe(false);
+    expect(fixedMove.error).toContain('固定日程');
+    expect(fixedMove.error).toContain('客户会议');
+    expect(fixedMove.allocations.find((a) => a.allocation_id === 'moving')?.date).toBe('2026-01-06');
+
+    const focusMove = moveAllocationToDate(allocations, 'moving', '2026-01-08', options);
+    expect(focusMove.ok).toBe(false);
+    expect(focusMove.error).toContain('最多选择 3 个重点任务');
+    expect(focusMove.allocations.find((a) => a.allocation_id === 'moving')?.date).toBe('2026-01-06');
+
+    // 非重点任务移动到已有 3 个重点的日期不受重点上限影响（但需避开固定日程与占用时段）
+    const nonFocus = allocations.map((a) => (a.allocation_id === 'moving' ? { ...a, is_focus: false } : a));
+    const nonFocusMove = moveAllocationToDate(nonFocus, 'moving', '2026-01-09', options);
+    expect(nonFocusMove.ok).toBe(true);
+    expect(nonFocusMove.allocations.find((a) => a.allocation_id === 'moving')?.date).toBe('2026-01-09');
+  });
+
+  it('does not silently truncate daily focus and rejects more than 3 focus tasks', () => {
+    const allocations = [
+      makeAllocation({ allocation_id: 'a1', task_id: 't1', title: '一', date: '2026-01-06', start_time: '09:00', end_time: '10:00', is_focus: true }),
+      makeAllocation({ allocation_id: 'a2', task_id: 't2', title: '二', date: '2026-01-06', start_time: '10:00', end_time: '11:00', is_focus: true }),
+      makeAllocation({ allocation_id: 'a3', task_id: 't3', title: '三', date: '2026-01-06', start_time: '11:00', end_time: '12:00', is_focus: true }),
+      makeAllocation({ allocation_id: 'a4', task_id: 't4', title: '四', date: '2026-01-06', start_time: '13:00', end_time: '14:00', is_focus: true }),
+      makeAllocation({ allocation_id: 'a5', task_id: 't5', title: '五', date: '2026-01-06', start_time: '14:00', end_time: '15:00', is_focus: false }),
+    ];
+    const focus = deriveDailyFocusFromAllocations(allocations, getWeekDateList('2026-01-05'));
+    expect(focus.find((row) => row.date === '2026-01-06')?.focus_task_ids).toEqual(['t1', 't2', 't3', 't4']);
+    const validation = validateWeeklyPlanEdits(makePlan(allocations), allocations, focus, '2026-01-06');
+    expect(validation.errors.some((e) => e.includes('最多选择 3 个重点任务'))).toBe(true);
+
+    // 前 3 个为焦点时，切换第 4 个应被拒绝且不改动原数组
+    const threeFocus = allocations.slice(0, 4).map((a) => ({ ...a }));
+    threeFocus[3]!.is_focus = false;
+    const rejected = toggleAllocationFocus(threeFocus, 'a4', getWeekDateList('2026-01-05'));
+    expect(rejected.ok).toBe(false);
+    expect(rejected.error).toContain('最多选择 3 个重点任务');
+    expect(rejected.allocations.find((a) => a.allocation_id === 'a4')?.is_focus).toBe(false);
+  });
+
+  it('validates fixed-event conflicts in existing allocations before apply', () => {
+    const allocations = [
+      makeAllocation({ allocation_id: 'a1', title: '冲突任务', date: '2026-01-07', start_time: '09:00', end_time: '10:00' }),
+    ];
+    const plan = makePlan(allocations);
+    plan.summary.fixed_events = [
+      { event_id: 'ev-1', title: '体检', date: '2026-01-07', start_time: '09:30', end_time: '10:30', all_day: false, task_id: null, minutes: 60, fixed: true },
+    ];
+    const focus = deriveDailyFocusFromAllocations(allocations, getWeekDateList(plan.week_start));
+    const validation = validateWeeklyPlanEdits(plan, allocations, focus, '2026-01-06');
+    expect(validation.errors.some((e) => e.includes('冲突任务') && e.includes('固定日程') && e.includes('体检'))).toBe(true);
+  });
+
+  it('computes business date in UTC+8', () => {
+    expect(getBusinessToday(Date.UTC(2026, 0, 5, 15, 59, 59))).toBe('2026-01-05');
+    expect(getBusinessToday(Date.UTC(2026, 0, 5, 16, 0, 0))).toBe('2026-01-06');
+    expect(getBusinessToday(Date.UTC(2026, 0, 6, 15, 59, 59))).toBe('2026-01-06');
   });
 
   it('builds deterministic replan apply input with baseline and trigger', () => {
@@ -430,6 +593,7 @@ describe('goals v1.4 engine', () => {
     expect(isEndpointUnavailableError(new ApiError(404, 'NOT_FOUND', '接口不存在'))).toBe(true);
     expect(isEndpointUnavailableError(new ApiError(404, 'NOT_FOUND', '目标不存在'))).toBe(false);
     expect(isEndpointUnavailableError(new ApiError(503, 'UNAVAILABLE', 'busy'))).toBe(true);
+    expect(isEndpointUnavailableError(new ApiError(500, 'INTERNAL_ERROR', 'boom'))).toBe(true);
     expect(isEndpointUnavailableError(new TypeError('fetch failed'))).toBe(true);
     expect(isConflictError(new ApiError(409, 'CONFLICT', '基线变化'))).toBe(true);
     expect(isConflictError(new ApiError(400, 'BAD_REQUEST', 'bad'))).toBe(false);
@@ -510,6 +674,67 @@ describe('goals v1.4 api adapter', () => {
     }
     expect(isConflictError(caught)).toBe(true);
     expect(describeV14Error(caught, '应用失败')).toContain('基线版本不匹配');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('posts explicit edited items and recalculated focus in weekly apply request body', async () => {
+    const plan = makePlan([
+      makeAllocation({ allocation_id: 'a1', task_id: 't1', date: '2026-01-06', start_time: '09:00', end_time: '10:00', minutes: 60 }),
+    ]);
+    const allocations = [
+      makeAllocation({ allocation_id: 'a1', task_id: 't1', date: '2026-01-06', start_time: '10:30', end_time: '12:00', minutes: 90 }),
+    ];
+    const focus = deriveDailyFocusFromAllocations(allocations, getWeekDateList(plan.week_start));
+    const input = buildWeeklyApplyInput(plan, allocations, focus);
+    const fetchMock = vi.fn(async () => jsonResponse({ data: { plan, events_created: 1, daily_plans_updated: 1, deduplicated: false } }));
+    vi.stubGlobal('fetch', fetchMock);
+    await v14Api.applyWeeklyPlan('plan-1', input);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const call = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(call[0]).toBe('/api/weekly-plans/plan-1/apply');
+    const body = JSON.parse(String(call[1].body)) as Record<string, unknown>;
+    expect(body).toMatchObject({
+      baseline_version: plan.baseline_version,
+      write_events: true,
+      write_daily_plans: true,
+      items: [{ task_id: 't1', date: '2026-01-06', start_time: '10:30', end_time: '12:00' }],
+    });
+    const focusRows = body.daily_focus as Array<{ date: string; focus_task_ids: string[] }>;
+    expect(focusRows.find((row) => row.date === '2026-01-06')?.focus_task_ids).toEqual(['t1']);
+  });
+
+  it('surfaces 400 apply validation failures without retrying', async () => {
+    const fetchMock = vi.fn(async () =>
+      jsonResponse({ error: { code: 'VALIDATION_ERROR', message: 'items 不能为空' } }, 400),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    let caught: unknown;
+    try {
+      await v14Api.applyWeeklyPlan('plan-1', {
+        baseline_version: 'a'.repeat(64),
+        idempotency_key: 'weekly-2026-01-05-test',
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(ApiError);
+    expect(isConflictError(caught)).toBe(false);
+    expect(isEndpointUnavailableError(caught)).toBe(false);
+    expect(describeV14Error(caught, '应用失败')).toContain('items 不能为空');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('forwards abort signal to decomposition preview request', async () => {
+    const controller = new AbortController();
+    const fetchMock = vi.fn(async () => jsonResponse({ data: { draft: makeDraft(), warnings: [], method: 'local' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    await v14Api.previewDecomposition(
+      { text: '上线个人工作台', use_ai: false, week_start: '2026-01-05' },
+      controller.signal,
+    );
+    const call = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(call[0]).toBe('/api/goals/decompose/preview');
+    expect(call[1].signal).toBe(controller.signal);
   });
 
   it('builds goal detail, milestone and link endpoints with encoded ids', async () => {
